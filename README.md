@@ -95,7 +95,7 @@ CI=true pytest -q -rs          # use a migrated test database and fail on skippe
 node scripts/check-visual-tokens.cjs
 ```
 
-The Chromium guest journey covers sample creation, citations, a dropped save response, session recovery, mobile controls, source selection, chat history and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
+The Chromium guest journey covers sample creation, citations, dropped note and chat responses, offline Markdown export, browser Back, session recovery, mobile controls, source selection, chat history and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
 
 ```bash
 LLM_PROVIDER=fake uvicorn api.main:app --host 127.0.0.1 --port 8000
