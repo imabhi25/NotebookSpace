@@ -1059,6 +1059,11 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     }, 0);
   };
 
+  // Filenames need not be unique. Use the saved ID whenever a citation has one.
+  const sourceForCitation = (cit: Citation) => cit.source_id
+    ? sources.find((s) => s.id === cit.source_id)
+    : sources.find((s) => normalizeFileName(s.file_name) === normalizeFileName(cit.file) || s.title === cit.file);
+
   const handleSelectCitation = (cit: Citation, messageId: string, options?: { keepOpener?: boolean }) => {
     const active = document.activeElement;
     if (!options?.keepOpener) {
@@ -1067,9 +1072,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     const activeCit: ActiveCitation = { ...cit, messageId };
     setSelectedCitation(activeCit);
 
-    const matchingSource = cit.source_id
-      ? sources.find((s) => s.id === cit.source_id)
-      : sources.find((s) => normalizeFileName(s.file_name) === normalizeFileName(cit.file) || s.title === cit.file);
+    const matchingSource = sourceForCitation(cit);
 
     const fallbackSrc: Source = {
       id: cit.source_id || 'removed-source',
@@ -1130,7 +1133,9 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
       const file = r.file || r.file_name;
       const pg = r.page !== undefined ? r.page : r.page_number;
       const t = r.text || r.chunk_text;
-      return Boolean(file) && normalizeFileName(file as string) === normalizeFileName(cit.file) && pg === reader.page && typeof t === 'string' && t.trim().length > 0;
+      const matches = r.source_id && cit.source_id ? r.source_id === cit.source_id
+        : !!file && normalizeFileName(file) === normalizeFileName(cit.file);
+      return matches && pg === reader.page && typeof t === 'string' && t.trim().length > 0;
     });
     if (chunks.length) return chunks.map((r) => ({ text: (r.text || r.chunk_text) as string, kind: 'passage' as const }));
     return cit.excerpt && cit.page === reader.page ? [{ text: cit.excerpt, kind: 'excerpt' as const }] : [];
@@ -1959,7 +1964,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                       {answerMenu?.id === msg.id && answerMenu.kind === 'sources' && (
                                         <div className="answer-sources-menu" role="menu" aria-label="Sources for this answer">
                                           {(msg.citations || []).map((c, cIdx) => {
-                                            const src = sources.find((x) => x.id === c.source_id || normalizeFileName(x.file_name) === normalizeFileName(c.file));
+                                            const src = sourceForCitation(c);
                                             const label = src?.title || c.file?.replace(/\.(pdf|md|txt)$/i, '') || 'Source';
                                             const state = citationStateOf(c);
                                             if (state === 'removed') {

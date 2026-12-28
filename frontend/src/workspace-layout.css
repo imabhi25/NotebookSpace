@@ -1142,6 +1142,23 @@
 }
 .workspace-layout .cross-source-pill:hover { background: transparent; text-decoration: underline; color: var(--color-accent); }
 
+@media (max-width: 720px) {
+  .workspace-layout .cross-source-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .workspace-layout .cross-source-row::before,
+  .workspace-layout .cross-source-row .cross-source-file::after { content: none; }
+  .workspace-layout .cross-source-file { display: block; }
+  .workspace-layout .cross-source-pill {
+    min-height: 40px;
+    padding: 0 4px;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+}
+
 /* Evidence inspector */
 .workspace-layout .study-evidence-body { display: flex; flex-direction: column; min-height: 0; }
 .workspace-layout .study-evidence-body .evidence-source-summary { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
@@ -2585,16 +2602,6 @@ body .source-row-menu.notebook-overflow-menu .menu-item-danger:hover { backgroun
   padding-top: 0 !important;
   border-top: 0 !important;
   flex-wrap: nowrap !important;
-  opacity: 0.45 !important;
-  transition: opacity 0.18s cubic-bezier(0.16, 1, 0.3, 1) !important;
-}
-
-.workspace-layout .thread-turn:hover .answer-action-toolbar,
-.workspace-layout .thread-turn:focus-within .answer-action-toolbar,
-.workspace-layout .assistant-message:hover .answer-action-toolbar,
-.workspace-layout .assistant-message:focus-within .answer-action-toolbar,
-.workspace-layout .answer-action-toolbar:hover,
-.workspace-layout .answer-action-toolbar:focus-within {
   opacity: 1 !important;
 }
 
@@ -4244,6 +4251,14 @@ body .source-row-menu.notebook-overflow-menu .menu-item-danger:hover { backgroun
 :root[data-theme="dark"] .workspace-layout .answer-action-toolbar .answer-action-btn.answer-action-btn:hover { background: rgba(255, 255, 255, 0.1) !important; color: #FFFFFF !important; }
 .answer-toolbar svg,
 .workspace-layout .answer-action-toolbar .answer-action-btn svg { width: 18px !important; height: 18px !important; }
+@media (max-width: 720px), (pointer: coarse) {
+  .workspace-layout .answer-action-toolbar .answer-action-btn.answer-action-btn {
+    width: 40px !important;
+    height: 40px !important;
+    min-width: 40px !important;
+    min-height: 40px !important;
+  }
+}
 
 /* ==========================================================================
    ChatGPT-style center column: one 680px column shared by thread + composer,
