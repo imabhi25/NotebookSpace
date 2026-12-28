@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import App from './App';
 import { setToken } from './api';
 import { renderFormattedAnswer } from './components/AssistantMessage';
@@ -205,6 +205,7 @@ describe('NotebookSpace UI', () => {
     });
 
     expect(screen.getByRole('alert')).toHaveTextContent(/Server returned status 500/i);
+    expect(screen.getByRole('textbox', { name: /Ask a question/i })).toHaveValue('Trigger an error?');
   });
 
   it('renders rate limit detail message when /ask returns 429 with detail', async () => {
@@ -388,6 +389,43 @@ describe('NotebookSpace UI', () => {
 
     expect(screen.queryByText(/Stale syllabus text/)).not.toBeInTheDocument();
     expect(screen.getByTestId('passage-pane')).toHaveTextContent('grading.pdf • Page 3');
+  });
+
+  it('lets a new demo chat ask immediately and ignores an old answer even if its fetch resolves late', async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    let asks = 0;
+    const reply = (answer: string, citations: { file: string; page: number }[] = []) =>
+      ({ ok: true, json: async () => ({ answer, citations, abstained: false, conflicts: [], retrieved: [] }) } as Response);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('/ask')) return ++asks === 1 ? pending : reply('New answer');
+      return { ok: true, json: async () => [] } as Response;
+    });
+    render(<App />);
+    const input = () => screen.getByRole('textbox', { name: /Ask a question/i });
+    const send = () => fireEvent.click(screen.getByRole('button', { name: /Ask Question/i }));
+    fireEvent.change(input(), { target: { value: 'Old question' } });
+    send();
+    fireEvent.click(screen.getByRole('button', { name: /New chat/i }));
+    expect(input()).toBeEnabled();
+    fireEvent.change(input(), { target: { value: 'New question' } });
+    send();
+    expect(await screen.findByText('New answer')).toBeInTheDocument();
+    await act(async () => finish(reply('Stale answer', [{ file: 'stale.pdf', page: 8 }])));
+    expect(screen.queryByText('Stale answer')).toBeNull();
+    expect(fetchSpy.mock.calls.some(([url]) => String(url).includes('/passages'))).toBe(false);
+  });
+
+  it('distinguishes a failed document list from an empty demo and lets the user retry', async () => {
+    let attempts = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('/documents') && ++attempts === 1) return { ok: false, status: 503 } as Response;
+      return { ok: true, json: async () => [{ file_name: 'sample.pdf', page_count: 2 }] } as Response;
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /retry loading documents/i }));
+    expect(await screen.findByText('sample.pdf')).toBeVisible();
+    expect(screen.queryByText(/could not load documents/i)).toBeNull();
   });
 
   it('clears the thread when New chat is clicked', async () => {

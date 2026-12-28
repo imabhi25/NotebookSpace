@@ -880,20 +880,18 @@ export function App({
   const [demoPassageLoading, setDemoPassageLoading] = useState(false);
   const [isDemoSourceOpen, setIsDemoSourceOpen] = useState(false);
   const [demoDocuments, setDemoDocuments] = useState<DocumentItem[]>([]);
+  const [demoDocumentStatus, setDemoDocumentStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [demoUploadFile, setDemoUploadFile] = useState<File | null>(null);
   const [demoUploading, setDemoUploading] = useState(false);
   const [demoUploadMsg, setDemoUploadMsg] = useState<string | null>(null);
   const [isDemoSidebarOpenMobile, setIsDemoSidebarOpenMobile] = useState(false);
 
   const demoPassageReqId = useRef(0);
+  const demoAsk = useRef<AbortController | null>(null);
+  const demoDocumentRequest = useRef<AbortController | null>(null);
+  const demoTurn = useRef(0);
   const demoThreadBottomRef = useRef<HTMLDivElement>(null);
   const demoLatestTurnRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (route.view === 'demo') {
-      fetchDemoDocuments();
-    }
-  }, [route.view]);
 
   useEffect(() => {
     if (demoLatestTurnRef.current && typeof demoLatestTurnRef.current.scrollIntoView === 'function') {
@@ -902,25 +900,49 @@ export function App({
   }, [demoMessages, demoLoading]);
 
   const fetchDemoDocuments = async () => {
+    demoDocumentRequest.current?.abort();
+    const controller = new AbortController();
+    demoDocumentRequest.current = controller;
+    setDemoDocumentStatus('loading');
     try {
-      const res = await fetch(`${API_BASE_URL}/documents`);
-      if (res.ok) {
-        const data = await res.json();
-        setDemoDocuments(data);
-      }
+      const res = await fetch(`${API_BASE_URL}/documents`, { signal: controller.signal });
+      if (!res.ok) throw new Error('Documents unavailable');
+      const data = await res.json();
+      if (!Array.isArray(data)) throw new Error('Invalid document list');
+      if (controller.signal.aborted) return;
+      setDemoDocuments(data);
+      setDemoDocumentStatus('ready');
     } catch {
-      // ignore
+      if (!controller.signal.aborted) setDemoDocumentStatus('error');
     }
   };
 
-  const handleDemoNewChat = () => {
-    setDemoMessages([]);
-    setDemoQuestion('');
+  const clearDemoSource = () => {
+    ++demoPassageReqId.current;
     setDemoSelectedCitation(null);
     setDemoPassages([]);
+    setDemoPassageLoading(false);
     setIsDemoSourceOpen(false);
+  };
+
+  const handleDemoNewChat = () => {
+    demoAsk.current?.abort();
+    demoAsk.current = null;
+    setDemoLoading(false);
+    setDemoMessages([]);
+    setDemoQuestion('');
+    clearDemoSource();
     setIsDemoSidebarOpenMobile(false);
   };
+
+  useEffect(() => {
+    if (route.view !== 'demo') return;
+    void fetchDemoDocuments();
+    return () => {
+      demoDocumentRequest.current?.abort();
+      handleDemoNewChat();
+    };
+  }, [route.view]);
 
   const loadDemoPassage = async (messageId: string, citation: Citation) => {
     const reqId = ++demoPassageReqId.current;
@@ -947,10 +969,14 @@ export function App({
 
   const executeDemoAsk = async (queryText: string) => {
     const trimmed = queryText.trim();
-    if (!trimmed || demoLoading) return;
+    if (!trimmed || demoAsk.current) return;
 
-    const userMessageId = `user-${Date.now()}`;
-    const assistantMessageId = `asst-${Date.now()}`;
+    const controller = new AbortController();
+    demoAsk.current = controller;
+    clearDemoSource();
+    const turn = ++demoTurn.current;
+    const userMessageId = `user-${turn}`;
+    const assistantMessageId = `asst-${turn}`;
 
     setDemoMessages((prev) => [
       ...prev,
@@ -963,6 +989,7 @@ export function App({
     try {
       const res = await fetch(`${API_BASE_URL}/ask`, {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: trimmed, k: 5 }),
       });
@@ -973,6 +1000,7 @@ export function App({
       }
 
       const data: AskResponse = await res.json();
+      if (controller.signal.aborted) return;
       setDemoMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantMessageId
@@ -1001,6 +1029,8 @@ export function App({
         }
       }
     } catch (err: any) {
+      if (controller.signal.aborted) return;
+      setDemoQuestion((current) => current || trimmed);
       setDemoMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantMessageId
@@ -1009,7 +1039,10 @@ export function App({
         )
       );
     } finally {
-      setDemoLoading(false);
+      if (demoAsk.current === controller) {
+        demoAsk.current = null;
+        setDemoLoading(false);
+      }
     }
   };
 
@@ -1094,6 +1127,8 @@ export function App({
 
           <Sidebar
             documents={demoDocuments}
+            documentStatus={demoDocumentStatus}
+            onRetryDocuments={fetchDemoDocuments}
             isDemoMode={true}
             onNewChat={handleDemoNewChat}
             onUpload={handleDemoUpload}
@@ -1250,10 +1285,7 @@ export function App({
                 handleDemoSelectCitation(cit, targetMsgId);
               }
             }}
-            onClose={() => {
-              setIsDemoSourceOpen(false);
-              setDemoSelectedCitation(null);
-            }}
+            onClose={clearDemoSource}
             isOpen={isDemoSourceOpen}
           />
         </div>
