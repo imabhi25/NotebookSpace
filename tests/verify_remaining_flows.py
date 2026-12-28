@@ -1,201 +1,200 @@
-import asyncio
+"""Complement the guest journey with session management, Stop and source replacement.
+
+Run against the local disposable database and fake provider from the README.
+Only the browser's response delivery is interrupted. The API writes are real.
+"""
 import os
-import time
-import uuid
-from playwright.async_api import async_playwright
+import re
 
-FRONTEND_URL = "http://127.0.0.1:5173"
-BACKEND_URL = "http://127.0.0.1:8000"
-SCREENSHOT_DIR = "tests/screenshots/verification_round2"
+from playwright.sync_api import Page, expect, sync_playwright
 
-os.makedirs(SCREENSHOT_DIR, exist_ok=True)
+from verify_guest_journey import FRONTEND_URL, button, expect_write, snapshot
 
 
-async def main():
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(viewport={"width": 1440, "height": 900})
-        page = await context.new_page()
+def open_session(page: Page, name: str) -> None:
+    button(page, "Conversation history").click()
+    button(page, f"Manage session {name}").click()
+    expect(page.get_by_role("textbox", name="Session name")).to_have_value(name)
 
-        print("\n--- STEP 1: Verify Anonymous Visitor /demo Read-Only & Demo Login Blocked ---")
-        await page.goto(f"{FRONTEND_URL}/demo")
-        await page.wait_for_selector(".demo-pill", timeout=10000)
-        demo_banner = await page.inner_text(".demo-pill")
-        assert "Public demo" in demo_banner
-        uploads_disabled = await page.inner_text(".sidebar-demo-upload-note")
-        assert "Uploads are disabled" in uploads_disabled
-        await page.screenshot(path=f"{SCREENSHOT_DIR}/01_demo_readonly.png")
-        print("✓ /demo is strictly read-only with uploads disabled.")
 
-        print("\n--- STEP 2: Register a Personal Account & Create Subject ---")
-        unique_email = f"student_{uuid.uuid4().hex[:8]}@university.edu"
-        await page.click(".btn-sign-in")
-        await page.wait_for_selector(".modal-content-sm")
+def rename_session(page: Page, old: str, new: str) -> None:
+    open_session(page, old)
+    dialog = page.get_by_role("dialog", name="Manage session")
+    dialog.get_by_role("textbox", name="Session name").fill(new)
+    dialog.get_by_role("button", name="Save", exact=True).click()
+    expect(dialog).to_have_count(0)
+    expect(button(page, "Conversation history")).to_be_focused()
 
-        # Verify Demo Login button is NOT visible when allow_demo_login is false
-        demo_btn_count = await page.locator(".btn-demo-auth").count()
-        assert demo_btn_count == 0, "Demo button should not be rendered when allow_demo_login is false"
-        print("✓ Verified Demo Login button is disabled and hidden in production UI.")
 
-        # Switch to Register tab
-        await page.click("button:has-text('Create one')")
-        await page.fill("input[type='email']", unique_email)
-        await page.fill("input[type='password']", "SecurePass123!")
-        await page.click("button:has-text('Create Account')")
+def check_sessions(page: Page) -> None:
+    composer = page.get_by_role("textbox", name="Ask a question about your course materials")
+    composer.fill("Unsent question in the first session")
+    rename_session(page, "New Conversation", "Memory basics")
+    button(page, "Conversation history").click()
+    with expect_write(page, "/conversations") as created:
+        button(page, "New session").click()
+    assert created.value.ok
+    expect(composer).to_have_value("")
+    rename_session(page, "New Conversation", "C pointers")
+    composer.fill("Current session draft")
 
-        # Wait for Dashboard
-        await page.wait_for_selector(".dashboard-header-container", timeout=10000)
-        print("✓ Registered and logged into personal isolated workspace.")
+    page.set_viewport_size({"width": 320, "height": 740})
+    button(page, "Conversation history").click()
+    history = page.get_by_role("dialog", name="Conversation history")
+    expect(button(page, "C pointers")).to_have_attribute("aria-current", "true")
+    expect(button(page, "Manage session Memory basics")).to_be_in_viewport()
+    assert history.evaluate("el => el.scrollWidth <= el.clientWidth")
+    snapshot(page, "sessions_01_history_mobile")
+    button(page, "Manage session Memory basics").click()
+    dialog = page.get_by_role("dialog", name="Manage session")
+    expect(dialog).to_be_visible()
+    snapshot(page, "sessions_02_manage_mobile")
+    button(page, "Delete session").click()
+    warning = page.get_by_role("dialog", name="Delete session?")
+    expect(warning).to_contain_text("unsent question")
+    expect(warning.get_by_role("button", name="Cancel")).to_be_focused()
+    snapshot(page, "sessions_03_confirm_mobile")
+    page.keyboard.press("Escape")
+    expect(warning).to_have_count(0)
+    open_session(page, "Memory basics")
+    button(page, "Delete session").click()
+    button(page, "Delete session").click()
+    expect(warning).to_have_count(0)
+    expect(composer).to_have_value("Current session draft")
+    button(page, "Conversation history").click()
+    expect(button(page, "Memory basics")).to_have_count(0)
+    expect(button(page, "C pointers")).to_have_attribute("aria-current", "true")
+    page.keyboard.press("Escape")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.reload()
+    expect(composer).to_have_value("Current session draft")
+    button(page, "Conversation history").click()
+    expect(button(page, "C pointers")).to_have_attribute("aria-current", "true")
+    expect(button(page, "Memory basics")).to_have_count(0)
+    page.keyboard.press("Escape")
+    print("Session rename, mobile cancel and deletion, draft and reload passed.")
 
-        # Create Subject
-        await page.click(".btn-new-subject")
-        await page.wait_for_selector(".modal-content")
-        await page.fill("#create-subj-name", "EECS 2031 — Software Tools")
-        await page.fill("#create-subj-code", "EECS 2031")
-        await page.fill("#create-subj-desc", "Unix systems programming, shell scripting, and C")
-        await page.click("button:has-text('Create Notebook')")
 
-        # Wait for Subject Workspace
-        await page.wait_for_selector(".workspace-header", timeout=10000)
-        subject_url = page.url
-        print(f"✓ Created EECS 2031 notebook at {subject_url}")
+def check_stop(page: Page) -> None:
+    """Finish the API request but hold its response until Stop is pressed."""
+    held = []
+    path = "**/subjects/*/conversations/*/messages"
+    page.route(path, lambda route: held.append(route) if route.request.method == "POST" else route.continue_())
+    composer = page.get_by_role("textbox", name="Ask a question about your course materials")
+    question = "What do pointers store?"
+    composer.fill(question)
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/messages")):
+        button(page, "Ask Question").click()
+    stop = button(page, "Stop generation")
+    expect(stop).to_be_visible()
+    response = held[0].fetch(timeout=90_000)
+    assert response.ok
+    # Move past the guard against accidental double-clicks on the send button.
+    page.clock.fast_forward(600)
+    with expect_write(page, "/stop") as stopped:
+        stop.click()
+    assert stopped.value.ok and stopped.value.json()["id"] == response.json()["id"]
+    held[0].fulfill(response=response)
+    page.unroute(path)
+    expect(composer).to_be_enabled()
+    expect(stop).to_have_count(0)
+    expect(page.get_by_role("heading", name=question, exact=True)).to_have_count(1)
+    page.reload()
+    expect(page.get_by_role("heading", name=question, exact=True)).to_have_count(1)
+    print("Stop preserved an answer already saved by the server.")
 
-        print("\n--- STEP 3: Ingest Initial Text Source & Verify Ready ---")
-        await page.click("button:has-text('Add course materials')")
-        await page.wait_for_selector(".modal-tab-bar")
-        await page.click("button.modal-tab-btn:has-text('Paste Text')")
-        await page.fill("#paste-source-title", "Pointers and Memory in C")
-        await page.fill("#paste-source-text", "Pointers in C store memory addresses. malloc allocates heap memory while free releases it.")
-        await page.click("button[data-testid='submit-add-source-btn']")
 
-        await page.wait_for_selector(".workspace-source-item:has-text('Ready')", timeout=10000)
-        print("✓ Ingested initial text source v1.")
-        await page.screenshot(path=f"{SCREENSHOT_DIR}/02_source_v1_ready.png")
+def check_replacement(page: Page, source: dict) -> None:
+    button(page, f"Options for {source['title']}").click()
+    with page.expect_file_chooser() as picker:
+        page.get_by_role("menuitem", name="Replace", exact=True).click()
+    with expect_write(page, "/replace") as replaced:
+        picker.value.set_files({
+            "name": "pointers-v2.txt", "mimeType": "text/plain",
+            "buffer": b"Pointers hold memory addresses. Dereferencing a pointer accesses the value.",
+        })
+    assert replaced.value.ok
+    after = replaced.value.json()
+    assert after["id"] == source["id"] and after["version"] == source["version"] + 1 and after["status"] == "ready"
+    url = page.url
+    page.reload()
+    expect(page).to_have_url(url)
+    expect(button(page, f"Options for {after['title']}")).to_be_visible()
+    expect(page.get_by_test_id("select-all-sources")).to_be_checked()
+    button(page, "Back to notebooks").click()
+    expect(page.get_by_role("heading", name="My notebooks")).to_be_visible()
+    page.go_back()
+    expect(page).to_have_url(url)
+    expect(button(page, f"Options for {after['title']}")).to_be_visible()
+    page.go_forward()
+    expect(page.get_by_role("heading", name="My notebooks")).to_be_visible()
+    print("Replacement kept the same source, with version and selection preserved across navigation.")
 
-        print("\n--- STEP 4: Conversation Rename & Delete ---")
-        # Switch to Conversations tab in sidebar
-        await page.click("button.nav-tab-btn:has-text('Chats')")
-        await page.wait_for_selector(".workspace-conv-item")
-        
-        # Create a second conversation
-        await page.click(".btn-new-conv")
-        await page.wait_for_timeout(1000)
-        threads = await page.locator(".workspace-conv-item").all()
-        assert len(threads) >= 2, f"Expected at least 2 conversations, got {len(threads)}"
-        print(f"✓ Created second conversation (total conversations: {len(threads)}).")
 
-        # Rename the active conversation with unified dialog handler
-        async def handle_dialog(dialog):
-            if dialog.type == "prompt":
-                await dialog.accept("C Pointers Deep Dive")
-            else:
-                await dialog.accept()
+def check_final_session(page: Page) -> None:
+    """Lose the server response after it has created a replacement for the final chat."""
+    expect(page.get_by_role("heading", name="What do pointers store?")).to_be_visible()
+    created = []
 
-        page.on("dialog", lambda dialog: asyncio.create_task(handle_dialog(dialog)))
-        await page.click(".workspace-conv-item.active button[title='Rename conversation']")
-        await page.wait_for_timeout(1000)
-        
-        active_title = await page.inner_text(".workspace-conv-item.active .conv-title-text")
-        assert "C Pointers Deep Dive" in active_title, f"Expected renamed title, got {active_title}"
-        print(f"✓ Renamed conversation to '{active_title}'.")
-        await page.screenshot(path=f"{SCREENSHOT_DIR}/03_conversation_renamed.png")
+    def drop_reply(route):
+        if route.request.method != "POST":
+            return route.continue_()
+        response = route.fetch()
+        assert response.ok
+        created.append(response.json()["id"])
+        route.abort("failed")
 
-        # Delete the non-active conversation
-        non_active_thread = page.locator(".workspace-conv-item:not(.active)").first
-        await non_active_thread.locator("button[title='Delete conversation']").click()
-        await page.wait_for_timeout(1000)
-        threads_after_delete = await page.locator(".workspace-conv-item").all()
-        assert len(threads_after_delete) == len(threads) - 1
-        print("✓ Deleted conversation thread successfully.")
+    path = "**/subjects/*/conversations"
+    page.route(path, drop_reply)
+    open_session(page, "C pointers")
+    button(page, "Delete session").click()
+    button(page, "Delete session").click()
+    expect(button(page, "Retry new session")).to_be_visible()
+    expect(page.get_by_role("textbox", name="Ask a question about your course materials")).to_be_disabled()
+    page.unroute(path)
+    with expect_write(page, "/conversations", "GET") as sessions:
+        button(page, "Retry new session").click()
+    assert len(created) == 1 and created == [c["id"] for c in sessions.value.json()]
+    expect(page.get_by_test_id("starter-state")).to_be_visible()
+    expect(page.get_by_test_id("select-all-sources")).to_be_checked()
+    button(page, "Conversation history").click()
+    expect(page.locator(".history-row")).to_have_count(1)
+    expect(button(page, "New Conversation")).to_have_attribute("aria-current", "true")
+    print("Deleting the last session and recovering a lost replacement response kept exactly one fresh chat.")
 
-        print("\n--- STEP 5: Stop Generation Verification ---")
-        # Ask a complex question
-        composer_input = page.locator(".composer-input").first
-        await composer_input.fill("Explain dynamic memory allocation, pointer arithmetic, and double pointers with comprehensive examples.")
-        await composer_input.press("Enter")
 
-        # Wait for stop generation button to appear
-        stop_btn = page.locator(".stop-gen-btn, .composer-stop-btn").first
-        await stop_btn.wait_for(state="visible", timeout=8000)
-        print("✓ Generation in progress: 'Stop generation' button rendered.")
-        await page.screenshot(path=f"{SCREENSHOT_DIR}/04_stop_button_active.png")
-
-        # Click Stop generation
-        await stop_btn.click()
-        await page.wait_for_timeout(1500)
-
-        # Verify loading has ceased and composer is re-enabled
-        loading_count = await page.locator(".message-loading").count()
-        assert loading_count == 0, "Loading state should be dismissed after clicking stop"
-        is_disabled = await composer_input.is_disabled()
-        assert not is_disabled, "Composer should be re-enabled after stopping generation"
-        print("✓ Stop generation verified: request aborted, loading cleared, composer re-enabled.")
-        await page.screenshot(path=f"{SCREENSHOT_DIR}/05_generation_stopped.png")
-
-        print("\n--- STEP 6: Source Replacement Verification ---")
-        # Switch back to Sources tab
-        await page.click("button.nav-tab-btn:has-text('Sources')")
-        await page.wait_for_selector(".workspace-source-item")
-
-        # Create updated file for replacement
-        replace_file_path = "tests/test_replacement.txt"
-        with open(replace_file_path, "w") as fp:
-            fp.write("Pointers in C (Updated Edition v2): Pointers hold addresses of memory cells. Dereferencing accesses the value.")
-
-        # Set files on hidden file input
-        file_input = page.locator("input[accept*='.pdf']").first
-        # Trigger replacement for active source
-        await page.click("button[title='Replace file']")
-        await file_input.set_input_files(replace_file_path)
-        await page.wait_for_selector(".workspace-source-item:has-text('Ready')", timeout=10000)
-        print("✓ Source successfully replaced with updated version v2.")
-        await page.screenshot(path=f"{SCREENSHOT_DIR}/06_source_replaced.png")
-
-        print("\n--- STEP 7: Reload Persistence Verification ---")
-        pre_reload_url = page.url
-        pre_reload_subject_title = await page.inner_text(".workspace-subject-name")
-
-        # Reload the page
-        await page.reload()
-        await page.wait_for_selector(".workspace-header", timeout=10000)
-
-        post_reload_url = page.url
-        post_reload_subject_title = await page.inner_text(".workspace-subject-name")
-        assert pre_reload_url == post_reload_url, "URL should persist across reload"
-        assert pre_reload_subject_title == post_reload_subject_title, "Active subject should persist across reload"
-        
-        # Verify sources are preserved
-        sources_count = await page.locator(".workspace-source-item").count()
-        assert sources_count >= 1, "Sources should persist across reload"
-        print(f"✓ Reload persistence verified: subject '{post_reload_subject_title}' and {sources_count} sources preserved.")
-        await page.screenshot(path=f"{SCREENSHOT_DIR}/07_reloaded_workspace.png")
-
-        print("\n--- STEP 8: Browser Back and Forward Navigation ---")
-        # Navigate back to Dashboard via UI link or back button
-        await page.click(".back-btn")
-        await page.wait_for_selector(".dashboard-header-container", timeout=10000)
-        dashboard_url = page.url
-        assert "/subject/" not in dashboard_url
-        print(f"✓ Navigated back to Dashboard: {dashboard_url}")
-        await page.screenshot(path=f"{SCREENSHOT_DIR}/08_dashboard_view.png")
-
-        # Browser Back button (should go back to Subject Workspace)
-        await page.go_back()
-        await page.wait_for_selector(".workspace-header", timeout=10000)
-        assert "/subject/" in page.url
-        print(f"✓ Browser Back navigation returned to Subject Workspace: {page.url}")
-
-        # Browser Forward button (should go back to Dashboard)
-        await page.go_forward()
-        await page.wait_for_selector(".dashboard-header-container", timeout=10000)
-        assert "/subject/" not in page.url
-        print(f"✓ Browser Forward navigation returned to Dashboard: {page.url}")
-
-        await browser.close()
-        print("\n==================================================")
-        print("ALL FLOWS VERIFIED SUCCESSFULLY IN REAL CHROMIUM!")
-        print("==================================================")
+def main() -> None:
+    expect.set_options(timeout=15_000)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CHROMIUM_EXECUTABLE_PATH"))
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.clock.install()
+        page.goto(FRONTEND_URL + "/demo")
+        expect(page.get_by_test_id("demo-pill")).to_have_text("Public demo")
+        expect(page.get_by_text("Uploads are disabled in the public demo.")).to_be_visible()
+        expect(page.get_by_role("button", name=re.compile("sign in|register", re.I))).to_have_count(0)
+        page.goto(FRONTEND_URL)
+        button(page, "Create new notebook").click()
+        page.get_by_label(re.compile("Notebook name")).fill("Systems programming")
+        button(page, "Create Notebook").click()
+        page.get_by_role("button", name=re.compile("Paste lecture text")).click()
+        page.get_by_label(re.compile("Source Title")).fill("Pointers")
+        page.get_by_label(re.compile("Text Content")).fill("Pointers in C store memory addresses. Use free to release allocated memory.")
+        with expect_write(page, "/sources/paste") as pasted:
+            page.get_by_test_id("submit-add-source-btn").click()
+        source = pasted.value.json()
+        assert source["status"] == "ready"
+        expect(page.get_by_test_id("select-all-sources")).to_be_checked()
+        check_sessions(page)
+        check_stop(page)
+        check_replacement(page, source)
+        page.go_back()
+        check_final_session(page)
+        browser.close()
+        assert not errors, errors
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
