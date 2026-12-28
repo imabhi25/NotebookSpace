@@ -713,14 +713,31 @@ export function App({
     await removeMessages(messages.slice(first, first + (pair ? 2 : 1)).map((m) => m.id));
   };
 
-  // Settings
-  const handleUpdateSettings = async (settings: SubjectSettings) => {
-    if (!activeSubject) return;
-    const updated = await api.updateSubject(activeSubject.id, { settings });
-    invalidateNotebook(activeSubject.id);
-    const merge = (item: Subject) => item.id === updated.id ? { ...item, settings: updated.settings } : item;
+  // Each endpoint returns a whole notebook snapshot. Merge only the fields
+  // it wrote, so a delayed rename cannot revert later settings or an archive.
+  const applySubjectUpdate = (
+    updated: Subject,
+    changes: Partial<Pick<Subject, 'name' | 'course_code' | 'description' | 'settings' | 'is_archived'>>
+  ) => {
+    invalidateNotebook(updated.id);
+    const merge = (item: Subject) => {
+      if (item.id !== updated.id) return item;
+      const next = { ...item };
+      if (changes.name !== undefined) next.name = updated.name;
+      if (changes.course_code !== undefined) next.course_code = updated.course_code;
+      if (changes.description !== undefined) next.description = updated.description;
+      if (changes.settings !== undefined) next.settings = updated.settings;
+      if (changes.is_archived !== undefined) next.is_archived = updated.is_archived;
+      if (Date.parse(updated.updated_at) > Date.parse(item.updated_at)) next.updated_at = updated.updated_at;
+      return next;
+    };
     setSubjects((prev) => prev.map(merge));
     setActiveSubject((prev) => prev && merge(prev));
+  };
+
+  const handleUpdateSettings = async (settings: SubjectSettings) => {
+    if (!activeSubject) return;
+    applySubjectUpdate(await api.updateSubject(activeSubject.id, { settings }), { settings });
   };
 
   // Notes
@@ -840,29 +857,19 @@ export function App({
     }
   };
 
-  const applySubjectUpdate = (updated: Subject) => {
-    invalidateNotebook(updated.id);
-    const merge = (item: Subject) => item.id === updated.id
-      ? { ...item, ...updated, source_count: updated.source_count ?? item.source_count ?? 0 }
-      : item;
-    setSubjects((prev) => prev.map(merge));
-    // A rename may finish after another notebook opened.
-    setActiveSubject((prev) => prev && merge(prev));
-  };
-
   const handleUpdateSubject = async (
     subjId: string,
     data: { name?: string; course_code?: string; description?: string }
   ) => {
-    applySubjectUpdate(await api.updateSubject(subjId, data));
+    applySubjectUpdate(await api.updateSubject(subjId, data), data);
   };
 
   const handleArchiveSubject = async (subjId: string) => {
-    applySubjectUpdate(await api.archiveSubject(subjId));
+    applySubjectUpdate(await api.archiveSubject(subjId), { is_archived: true });
   };
 
   const handleRestoreSubject = async (subjId: string) => {
-    applySubjectUpdate(await api.restoreSubject(subjId));
+    applySubjectUpdate(await api.restoreSubject(subjId), { is_archived: false });
   };
 
   const handleDeleteSubject = async (subjId: string) => {

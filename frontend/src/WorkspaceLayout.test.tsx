@@ -486,6 +486,60 @@ describe('Workspace navigation and progressive disclosure', () => {
     expect(screen.getByLabelText('Notebook name')).toHaveFocus();
   });
 
+  it('keeps a failed inline rename available to retry with the dashboard title limit', async () => {
+    mockNotebook();
+    const name = 'Long lecture notes '.repeat(8).trim();
+    const update = vi.spyOn(api, 'updateSubject').mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ ...subject, name });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: subject.name }));
+    const input = screen.getByLabelText('Notebook name');
+    expect(input).toHaveAttribute('maxlength', '200');
+    fireEvent.change(input, { target: { value: name } });
+    fireEvent.blur(input);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not rename this notebook.');
+    expect(screen.getByRole('heading', { name: subject.name })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry rename' }));
+    expect(await screen.findByRole('heading', { name })).toBeVisible();
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(update.mock.calls).toEqual([[subject.id, { name }], [subject.id, { name }]]);
+  });
+
+  it('does not let a delayed rename undo newer chat settings', async () => {
+    mockNotebook();
+    let finish!: (value: Subject) => void;
+    const renamed = { ...subject, name: 'Renamed during settings change' };
+    const update = vi.spyOn(api, 'updateSubject')
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValue({ ...renamed, settings: { ...subject.settings, response_length: 'detailed' } });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: subject.name }));
+    const input = screen.getByLabelText('Notebook name');
+    fireEvent.change(input, { target: { value: renamed.name } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.click(screen.getByRole('button', { name: 'Notebook actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Configure chat/ }));
+    fireEvent.change(screen.getByLabelText('Response Length'), { target: { value: 'detailed' } });
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    await act(async () => finish(renamed));
+    expect(screen.getByLabelText('Response Length')).toHaveValue('detailed');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByRole('heading', { name: renamed.name })).toBeVisible();
+  });
+
+  it('does not save a title while Enter confirms an IME candidate and lets Escape cancel it', () => {
+    const rename = vi.fn();
+    render(React.cloneElement(workspace(), { onRenameSubject: rename }));
+    fireEvent.keyDown(screen.getByRole('button', { name: subject.name }), { key: ' ' });
+    const input = screen.getByLabelText('Notebook name');
+    fireEvent.change(input, { target: { value: '数学' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(input).toBeVisible();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.getByRole('heading', { name: subject.name })).toBeVisible();
+    expect(rename).not.toHaveBeenCalled();
+  });
+
   it('confirms before deleting chat history', async () => {
     const clear = vi.fn(async () => {});
     render(React.cloneElement(workspace(), { onClearChat: clear }));

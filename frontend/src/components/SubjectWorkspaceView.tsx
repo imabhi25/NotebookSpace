@@ -142,7 +142,7 @@ const STARTER_PROMPTS = [
 ];
 
 /** Notebook title that reads as plain text until clicked, then edits in place. Enter/blur saves, Escape cancels. */
-const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => Promise<void>; editSignal?: number }> = ({ name, onRename, editSignal = 0 }) => {
+const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => void; editSignal?: number }> = ({ name, onRename, editSignal = 0 }) => {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -156,22 +156,23 @@ const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => Promi
     doneRef.current = true;
     const next = draft.trim();
     setEditing(false);
-    if (save && next && next !== name) void onRename(next).catch(() => undefined);
+    if (save && next && next !== name) onRename(next);
   };
   return (
     <h1 className="workspace-subject-pill-name notebook-title">
       {editing ? (
-        <input ref={inputRef} className="notebook-title-input" value={draft} aria-label="Notebook name" maxLength={120}
+        <input ref={inputRef} className="notebook-title-input" value={draft} aria-label="Notebook name" maxLength={200}
           size={Math.max(draft.length, 3)}
           onChange={(e) => setDraft(e.target.value)} onBlur={() => finish(true)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) { e.stopPropagation(); return; }
             if (e.key === 'Enter') { e.preventDefault(); finish(true); }
             else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setDraft(name); finish(false); }
           }} />
       ) : (
         <span className="notebook-title-text" role="button" tabIndex={0} title="Click to rename"
           onClick={() => { doneRef.current = false; setDraft(name); setEditing(true); }}
-          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); doneRef.current = false; setDraft(name); setEditing(true); } }}>{name}</span>
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ' || e.key === 'F2') { e.preventDefault(); doneRef.current = false; setDraft(name); setEditing(true); } }}>{name}</span>
       )}
     </h1>
   );
@@ -291,6 +292,17 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const [isContextCollapsed, setIsContextCollapsed] = useState(() => overlayViewport() || !readPanelPref(CONTEXT_PREF_KEY));
   const [renameTick, setRenameTick] = useState(0);
+  const [titleChange, setTitleChange] = useState<{ name: string; status: 'saving' | 'failed' } | null>(null);
+  const renameNotebook = async (name: string) => {
+    if (!onRenameSubject || titleChange?.status === 'saving') return;
+    setTitleChange({ name, status: 'saving' });
+    try {
+      await onRenameSubject(name);
+      setTitleChange(null);
+    } catch {
+      setTitleChange({ name, status: 'failed' });
+    }
+  };
   const contextToggleRef = useRef<HTMLButtonElement>(null);
   const navToggleRef = useRef<HTMLButtonElement>(null);
   const navPanelRef = useRef<HTMLElement>(null);
@@ -1507,8 +1519,9 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               <BrandLogo size={24} />
             </button>
           </div>
-          <div className="workspace-subject-pill workspace-notebook-identity">
-            <NotebookTitle name={subject.name} onRename={onRenameSubject} editSignal={renameTick} />
+          <div className="workspace-subject-pill workspace-notebook-identity" aria-busy={titleChange?.status === 'saving'}>
+            <NotebookTitle name={titleChange?.status === 'saving' ? titleChange.name : subject.name}
+              onRename={onRenameSubject && titleChange?.status !== 'saving' ? renameNotebook : undefined} editSignal={renameTick} />
           </div>
         </div>
         <div className="workspace-top-right workspace-essential-actions">
@@ -1547,6 +1560,15 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
             })} />
         </div>
       </header>
+      {titleChange?.status === 'failed' && (
+        <div role="alert" className="form-error-banner notebook-rename-error">
+          <span>Could not rename this notebook.</span>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => void renameNotebook(titleChange.name)}>
+            Retry rename
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setTitleChange(null)}>Dismiss</button>
+        </div>
+      )}
       {/* ======================================================================
           3-COLUMN WORKSPACE BODY
           ====================================================================== */}
