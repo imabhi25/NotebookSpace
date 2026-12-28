@@ -19,6 +19,8 @@ const TOKEN_KEY = 'notebook_auth_token';
 let volatileToken: string | null | undefined;
 let sessionRevision = 0;
 
+export const hasTemporarySession = (): boolean => typeof volatileToken === 'string';
+
 export class ApiError extends Error {
   constructor(public readonly status: number, message: string) {
     super(message);

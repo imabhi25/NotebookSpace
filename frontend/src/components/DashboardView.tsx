@@ -1,4 +1,5 @@
 import { cancelPrefetch, schedulePrefetch } from '../prefetch';
+import { hasTemporarySession } from '../api';
 import { BackendStatus } from './BackendStatus';
 import { useModalFocus } from '../useModalFocus';
 import { ReferenceIcon } from './ReferenceIcon';
@@ -99,7 +100,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return false;
   });
 
+  const temporary = hasTemporarySession();
+  const [temporaryDismissed, setTemporaryDismissed] = useState(false);
   const handleDismissBanner = () => {
+    if (temporary) {
+      setTemporaryDismissed(true);
+      return;
+    }
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem('notebookspace_privacy_dismissed', 'true');
@@ -422,19 +429,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  const privacyBanner = !isPrivacyBannerDismissed && (
+  const privacyBanner = !(temporary ? temporaryDismissed : isPrivacyBannerDismissed) && (
           <div
             className="guest-workspace-notice guest-workspace-notice-slim"
             data-testid="guest-workspace-banner"
+            role={temporary ? 'status' : undefined}
           >
             <div className="guest-workspace-notice-content">
               <svg className="privacy-lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
                 <path d="M7 11V7a5 5 0 0 1 10 0v4" />
               </svg>
-              <span className="guest-workspace-notice-title">Private Browser Workspace:</span>
+              <span className="guest-workspace-notice-title">
+                {temporary ? 'Temporary workspace' : 'Private Browser Workspace'}
+              </span>
               <span className="guest-workspace-notice-text">
-                Your course notebooks, uploaded materials, and saved notes are private to this browser session and persist across reloads. No sign-in required.
+                {temporary
+                  ? 'Browser storage is unavailable. Reloading or closing this tab will end access to this workspace. Copy any notes you need first.'
+                  : 'Your notebooks, materials and notes are private to this browser session and persist across reloads. No sign-in required.'}
               </span>
             </div>
             <button
