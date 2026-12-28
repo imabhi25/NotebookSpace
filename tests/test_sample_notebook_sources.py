@@ -1,4 +1,6 @@
 """The one-click sample notebook ships a second, newer source that conflicts with the syllabus (no database needed)."""
+from contextlib import nullcontext
+
 from fastapi.testclient import TestClient
 
 import api.main as main
@@ -8,8 +10,8 @@ from api.main import app
 def _client(monkeypatch):
     calls = {"sources": [], "processed": [], "messages": [], "search": []}
     app.dependency_overrides[main.get_current_user_or_404] = lambda: {"id": "user-1"}
-    monkeypatch.setattr(main, "get_subjects_for_user", lambda **kw: [])
-    monkeypatch.setattr(main, "check_user_ask_rate_limit", lambda *a, **kw: None)
+    monkeypatch.setattr(main, "subject_creation", lambda user_id: nullcontext(0))
+    monkeypatch.setattr(main, "_enforce_rate_limit", lambda *a, **kw: None)
     monkeypatch.setattr(main, "create_subject", lambda **kw: {"id": "subj-1"})
 
     def fake_create_source(**kw):

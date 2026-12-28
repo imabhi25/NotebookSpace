@@ -639,10 +639,26 @@ export function App({
 
   // The sample notebook is three real stages; each is shown as it runs so a cold start reads as progress.
   const [sampleProgress, setSampleProgress] = useState<SampleProgressState | null>(null);
-  const sampleRunRef = useRef(0);
-  const handleCreateSampleSubject = async () => {
-    const run = ++sampleRunRef.current;
-    const live = () => sampleRunRef.current === run;
+  const sampleRunRef = useRef<AbortController | null>(null);
+  const sampleReplaceId = useRef<string>();
+  const dismissSampleProgress = () => {
+    sampleRunRef.current?.abort();
+    sampleRunRef.current = null;
+    setSampleProgress(null);
+  };
+  useEffect(() => {
+    setSampleProgress(null);
+    return () => {
+      sampleRunRef.current?.abort();
+      sampleRunRef.current = null;
+    };
+  }, [route]);
+  const handleCreateSampleSubject = async (replaceId?: string) => {
+    if (sampleRunRef.current) return;
+    sampleReplaceId.current = replaceId;
+    const run = new AbortController();
+    sampleRunRef.current = run;
+    const live = () => sampleRunRef.current === run && stillHere();
     const startedAt = Date.now();
     const doneAt: number[] = [];
     let step = 1;
@@ -651,30 +667,32 @@ export function App({
     };
     try {
       show();
-      await backendHealth.whenOnline(); // 1. the host and the ONNX runtime are up
+      await backendHealth.whenReady(run.signal);
+      if (!live()) return;
       doneAt.push(Date.now());
       step = 2;
       show();
-      const subj = await api.createSampleSubject(); // 2. ingest + embed + query pgvector
+      const subj = await api.createSampleSubject(replaceId);
+      if (!live()) return;
       doneAt.push(Date.now());
       step = 3;
       show();
       try {
-        await api.getRetrievalMap(subj.id, {}); // 3. fit the 2D PCA projection so the inspector opens instantly
+        await api.getRetrievalMap(subj.id, { signal: AbortSignal.timeout(2500) });
       } catch {
         // The projection is recomputed when the inspector opens; do not block the notebook on it.
       }
       doneAt.push(Date.now());
       if (!live()) return;
-      setSubjects((prev) => [subj, ...prev]);
+      setSubjects((prev) => [subj, ...prev.filter((s) => s.id !== replaceId && s.id !== subj.id)]);
       setSampleProgress(null);
       navigateTo('workspace', subj.id);
     } catch (err: any) {
-      console.error('Failed to create sample notebook:', err);
       show(err?.message || 'The sample notebook could not be created.');
+    } finally {
+      if (sampleRunRef.current === run) sampleRunRef.current = null;
     }
   };
-  const dismissSampleProgress = () => { sampleRunRef.current++; setSampleProgress(null); };
 
   const handleUpdateSubject = async (
     subjId: string,
@@ -1214,7 +1232,8 @@ export function App({
         </DashboardView>
       )}
       {sampleProgress && (
-        <SampleProgress state={sampleProgress} onDismiss={dismissSampleProgress} onRetry={handleCreateSampleSubject} />
+        <SampleProgress state={sampleProgress} onDismiss={dismissSampleProgress}
+          onRetry={() => { void handleCreateSampleSubject(sampleReplaceId.current); }} />
       )}
     </div>
   );

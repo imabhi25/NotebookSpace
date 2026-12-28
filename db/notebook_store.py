@@ -1,9 +1,10 @@
+from contextlib import contextmanager
 import json
 import logging
 import re
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 from uuid import UUID
-from db.connection import get_connection
+from db.connection import get_connection, transaction
 from db.fuzzy import fuzzy_term_in_text
 from ingestion.chunker import Chunk
 
@@ -116,6 +117,15 @@ def delete_session(token: str, db_url: str | None = None) -> None:
 # ============================================================================
 # SUBJECT (NOTEBOOK) OPERATIONS
 # ============================================================================
+
+@contextmanager
+def subject_creation(user_id: str | UUID) -> Iterator[int]:
+    """Serialize the capacity check and creation for this workspace only."""
+    with transaction() as conn:
+        conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (str(user_id),))
+        row = conn.execute("SELECT count(*) FROM subjects WHERE user_id = %s", (str(user_id),)).fetchone()
+        yield row[0]
+
 
 def create_subject(
     user_id: str | UUID,
@@ -1352,7 +1362,7 @@ def save_message(
                     VALUES (
                         %s, %s, %s, %s, %s,
                         %s::jsonb, %s::jsonb, %s, %s, %s,
-                        %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, COALESCE(%s::timestamptz, CURRENT_TIMESTAMP)
+                        %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, COALESCE(%s::timestamptz, clock_timestamp())
                     )
                     RETURNING id, conversation_id, user_id, role, content, model,
                               citations, conflicts, conflict_detected, abstained, abstain_reason,

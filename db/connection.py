@@ -1,11 +1,16 @@
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Generator
 import psycopg
 from dotenv import load_dotenv
 from pgvector.psycopg import register_vector
 
 load_dotenv()
+
+# Only synchronous groups of store calls opt in. Each ordinary request or
+# worker continues to own its connection. Nested transactions use savepoints.
+_active: ContextVar[psycopg.Connection | None] = ContextVar("notebook_transaction", default=None)
 
 
 def get_database_url() -> str:
@@ -28,6 +33,10 @@ def get_database_url() -> str:
 @contextmanager
 def get_connection(db_url: str | None = None) -> Generator[psycopg.Connection, None, None]:
     """Context manager for obtaining a database connection with pgvector registered."""
+    current = _active.get()
+    if db_url is None and current is not None:
+        yield current
+        return
     url = db_url or get_database_url()
     conn = psycopg.connect(url)
     try:
@@ -36,3 +45,14 @@ def get_connection(db_url: str | None = None) -> Generator[psycopg.Connection, N
         yield conn
     finally:
         conn.close()
+
+
+@contextmanager
+def transaction() -> Generator[psycopg.Connection, None, None]:
+    """Commit all default-database store calls in this scope together, or none."""
+    with get_connection() as conn, conn.transaction():
+        token = _active.set(conn)
+        try:
+            yield conn
+        finally:
+            _active.reset(token)

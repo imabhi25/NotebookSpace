@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { DashboardView } from './components/DashboardView';
 
@@ -69,6 +69,25 @@ describe('Notebook launcher grid', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Archive' }));
     expect(onArchiveSubject).toHaveBeenCalledWith('a');
     expect(onOpenSubject).not.toHaveBeenCalled();
+  });
+
+  it('confirms a sample upgrade and never deletes the existing notebook from the client', async () => {
+    const sample = subject('demo', 'CS 401: Systems Programming (Sample)', { course_code: 'CS 401', source_count: 1 });
+    const replace = vi.fn(noop);
+    const remove = vi.fn(noop);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+      render(<DashboardView {...props} subjects={[sample]} onDeleteSubject={remove} onCreateSampleSubject={replace} />);
+      const upgrade = screen.getByTestId('update-sample-demo');
+      fireEvent.click(upgrade);
+      expect(replace).not.toHaveBeenCalled();
+      fireEvent.click(upgrade);
+      await waitFor(() => expect(upgrade).toBeEnabled());
+      expect(replace).toHaveBeenCalledWith('demo');
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      confirm.mockRestore();
+    }
   });
 
   it('shows the sample card and a new-notebook card in the normal grid when there are no notebooks', () => {

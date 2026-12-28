@@ -32,6 +32,7 @@ from api.auth import (
     hash_password,
     verify_password,
 )
+from db.connection import transaction
 from db.notebook_store import (
     TurnChangedError,
     clear_conversation_messages,
@@ -62,6 +63,7 @@ from db.notebook_store import (
     save_message,
     search_scoped,
     store_source_chunks,
+    subject_creation,
     update_conversation_title,
     update_note,
     update_source_status,
@@ -215,8 +217,16 @@ def get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "127.0.0.1"
 
 
+_rate_limit_lock = threading.Lock()
+
+
 def _enforce_rate_limit(history: dict[str, list[float]], key: str, limit: int, detail: str) -> None:
     """Sliding 60-second window. Raises 429 with a Retry-After header once the limit is reached."""
+    with _rate_limit_lock:
+        _record_request(history, key, limit, detail)
+
+
+def _record_request(history: dict[str, list[float]], key: str, limit: int, detail: str) -> None:
     now = time.time()
     timestamps = [ts for ts in history.get(key, []) if now - ts < RATE_LIMIT_WINDOW_SECONDS]
     if len(history) > 10_000:
@@ -263,6 +273,7 @@ def check_user_ask_rate_limit(user_id: str, limit: int = 15) -> None:
 
 guest_session_history: dict[str, list[float]] = defaultdict(list)
 retrieval_map_history: dict[str, list[float]] = defaultdict(list)
+sample_history: dict[str, list[float]] = defaultdict(list)
 
 
 def get_guest_sessions_limit() -> int:
@@ -292,6 +303,7 @@ def reset_rate_limits() -> None:
     user_ask_history.clear()
     guest_session_history.clear()
     retrieval_map_history.clear()
+    sample_history.clear()
 
 
 # Response settings a notebook may store. Anything else is rejected.
@@ -609,6 +621,8 @@ _HEALTH_DB_TIMEOUT_SECONDS = 2
 _health_lock = threading.Lock()
 _health_db: dict[str, Any] = {"checked_at": 0.0, "state": "unknown"}
 _health_embedding_state = "cold"  # cold -> warming -> ready | error
+_health_embedding_retry_at = 0.0
+_HEALTH_RETRY_SECONDS = 30.0
 
 
 def _embedding_model_loaded() -> bool:
@@ -618,7 +632,7 @@ def _embedding_model_loaded() -> bool:
 
 
 def _warm_embedding_model() -> None:
-    global _health_embedding_state
+    global _health_embedding_state, _health_embedding_retry_at
     try:
         from ingestion.embedder import embed_text
 
@@ -629,21 +643,25 @@ def _warm_embedding_model() -> None:
         state = "error"
     with _health_lock:
         _health_embedding_state = state
+        _health_embedding_retry_at = time.monotonic() + _HEALTH_RETRY_SECONDS if state == "error" else 0.0
 
 
 def _embedding_readiness() -> str:
-    """Report the embedding model state, starting a one-time background warm-up if it is cold."""
+    """Warm the model in the background and retry transient failures after a cooldown."""
     global _health_embedding_state
-    if _embedding_model_loaded():
-        with _health_lock:
-            _health_embedding_state = "ready"
-        return "ready"
     with _health_lock:
         state = _health_embedding_state
-        if state == "cold" and os.getenv("NOTEBOOKSPACE_HEALTH_WARMUP", "1") != "0":
-            _health_embedding_state = state = "warming"
+        if state == "warming" or (state == "error" and time.monotonic() < _health_embedding_retry_at):
+            return state
+        # A cached constructor does not prove that the first inference succeeded.
+        if state != "error" and _embedding_model_loaded():
+            _health_embedding_state = "ready"
+        elif os.getenv("NOTEBOOKSPACE_HEALTH_WARMUP", "1") != "0":
+            _health_embedding_state = "warming"
             threading.Thread(target=_warm_embedding_model, name="embedding-warmup", daemon=True).start()
-        return state
+        else:
+            _health_embedding_state = "cold"
+        return _health_embedding_state
 
 
 def _database_readiness() -> str:
@@ -890,19 +908,23 @@ def create_subject_endpoint(
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
     settings = validate_subject_settings(payload.settings)
-    existing = get_subjects_for_user(user_id=current_user["id"], include_archived=True)
-    if len(existing) >= 10:
+    with subject_creation(current_user["id"]) as count:
+        _check_subject_limit(count)
+        return create_subject(
+            user_id=current_user["id"],
+            name=payload.name,
+            course_code=payload.course_code,
+            description=payload.description,
+            settings=settings,
+        )
+
+
+def _check_subject_limit(count: int) -> None:
+    if count >= 10:
         raise HTTPException(
             status_code=400,
             detail="Portfolio deployment limit reached: maximum 10 subjects per guest workspace.",
         )
-    return create_subject(
-        user_id=current_user["id"],
-        name=payload.name,
-        course_code=payload.course_code,
-        description=payload.description,
-        settings=settings,
-    )
 
 
 @app.get("/subjects/{subject_id}")
@@ -1044,21 +1066,42 @@ _SAMPLE_ANNOUNCEMENT = (
 
 @app.post("/subjects/sample")
 def create_sample_subject_endpoint(
+    replace_subject_id: UUID | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    """Create a one-click sample notebook with one small source and a suggested question with clickable citation."""
-    existing = get_subjects_for_user(user_id=current_user["id"], include_archived=True)
-    if len(existing) >= 10:
-        raise HTTPException(
-            status_code=400,
-            detail="Portfolio deployment limit reached: maximum 10 subjects per guest workspace.",
-        )
+    """Create both sample sources and the cited conversation in one transaction."""
+    user_id = current_user["id"]
+    _enforce_rate_limit(sample_history, user_id, 10, "Too many sample requests. Try again in a minute.")
+    try:
+        with _INGEST_LOCK, subject_creation(user_id) as count:
+            if replace_subject_id:
+                previous = get_subject_by_id(user_id=user_id, subject_id=replace_subject_id)
+                if not previous or previous["name"] != _SAMPLE_NAME or previous["course_code"] != "CS 401":
+                    raise HTTPException(status_code=404, detail="Sample notebook not found.")
+            _check_subject_limit(count - int(replace_subject_id is not None))
+            result = _build_sample(current_user)
+            if not result or result["source_count"] != 2:
+                raise RuntimeError("Sample sources incomplete")
+            if replace_subject_id and not delete_subject(user_id=user_id, subject_id=replace_subject_id):
+                raise HTTPException(status_code=409, detail="The sample changed. Refresh the notebook list.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to prepare sample notebook")
+        raise HTTPException(status_code=503, detail="Could not prepare the sample notebook. Please try again.") from exc
+    if replace_subject_id:
+        invalidate_retrieval_map_cache(str(replace_subject_id))
+    return result
 
-    check_user_ask_rate_limit(current_user["id"], limit=10)
+
+_SAMPLE_NAME = "CS 401: Systems Programming (Sample)"
+
+
+def _build_sample(current_user: dict[str, Any]) -> dict[str, Any]:
 
     subj = create_subject(
         user_id=current_user["id"],
-        name="CS 401: Systems Programming (Sample)",
+        name=_SAMPLE_NAME,
         course_code="CS 401",
         description="Sample course materials with interactive citations and 2D retrieval projection.",
     )
@@ -1249,24 +1292,26 @@ def _process_and_store_source(
         chunks = chunk_pages(pages)
         chunk_texts = [c.text for c in chunks]
         embeddings = embed_batch(chunk_texts)
-        store_source_chunks(
-            user_id=user_id,
-            subject_id=subject_id,
-            source_id=source_id,
-            source_version=version,
-            chunks=chunks,
-            embeddings=embeddings,
-        )
-        total_words = sum(c.word_count for c in chunks)
-        full_content = "\n\n".join(f"--- Page {p[1]} ---\n{p[2]}" for p in pages)
-        update_source_status(
-            source_id=source_id,
-            status="ready",
-            page_count=len(pages),
-            word_count=total_words,
-            raw_content=full_content,
-            version=version,
-        )
+        # Never publish only the chunks or only the matching source metadata.
+        with transaction():
+            store_source_chunks(
+                user_id=user_id,
+                subject_id=subject_id,
+                source_id=source_id,
+                source_version=version,
+                chunks=chunks,
+                embeddings=embeddings,
+            )
+            total_words = sum(c.word_count for c in chunks)
+            full_content = "\n\n".join(f"--- Page {p[1]} ---\n{p[2]}" for p in pages)
+            update_source_status(
+                source_id=source_id,
+                status="ready",
+                page_count=len(pages),
+                word_count=total_words,
+                raw_content=full_content,
+                version=version,
+            )
         invalidate_retrieval_map_cache(subject_id)
 
 

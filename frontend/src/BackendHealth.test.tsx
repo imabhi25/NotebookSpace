@@ -103,6 +103,49 @@ describe('HealthMonitor readiness', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
+  it('waits for both services before starting sample ingestion', async () => {
+    const ping = vi.fn()
+      .mockResolvedValueOnce({ database: 'down', embedding: 'ready' })
+      .mockResolvedValueOnce({ database: 'ready', embedding: 'warming' })
+      .mockResolvedValueOnce({ database: 'ready', embedding: 'ready' });
+    const m = new HealthMonitor(ping);
+    const start = vi.fn();
+    const ready = m.whenReady().then(start);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(start).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2000);
+    await ready;
+    expect(start).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('allows cancellation and times out without leaving listeners or a stuck poll', async () => {
+    const m = new HealthMonitor(async () => ({ database: 'down', embedding: 'error' }));
+    const cancel = new AbortController();
+    const first = expect(m.whenReady(cancel.signal)).rejects.toThrow('Cancelled');
+    cancel.abort();
+    await first;
+    const second = expect(m.whenReady(undefined, 5000)).rejects.toThrow(/try again/i);
+    await vi.advanceTimersByTimeAsync(5000);
+    await second;
+    m.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ignores a readiness poll that finishes after stop', async () => {
+    let release!: (value: object) => void;
+    const ping = vi.fn().mockResolvedValueOnce({ embedding: 'warming' })
+      .mockImplementation(() => new Promise((resolve) => { release = resolve; }));
+    const m = new HealthMonitor(ping);
+    m.start();
+    await vi.advanceTimersByTimeAsync(2200);
+    m.stop();
+    release({ embedding: 'ready' });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(m.getState().embedding).toBe('warming');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('stays online but reports a warming model, then ready once /health says so', async () => {
     let calls = 0;
     const m = new HealthMonitor(async () => (++calls < 3 ? { database: 'ready', embedding: 'warming' } : { database: 'ready', embedding: 'ready' }), () => Date.now());

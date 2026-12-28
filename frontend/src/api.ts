@@ -110,7 +110,9 @@ async function isSessionLost(tokenUsed: string | null): Promise<boolean> {
   // Another request already replaced the session: retry with the current one, no probe needed.
   if (getToken() !== tokenUsed) return true;
   try {
-    const me = await fetch(`${API_BASE_URL}/auth/me`, { headers: { Authorization: `Bearer ${tokenUsed}` } });
+    const me = await fetch(`${API_BASE_URL}/auth/me`, {
+      headers: { Authorization: `Bearer ${tokenUsed}` }, signal: AbortSignal.timeout?.(15_000),
+    });
     return me.status === 401;
   } catch {
     return false;
@@ -127,7 +129,11 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     if (!headers['Content-Type'] && options.body && !(options.body instanceof FormData)) {
       headers['Content-Type'] = 'application/json';
     }
-    return fetch(url, { ...options, headers });
+    // Allow for an idle API host to start. Bound reads, session checks and
+    // sample setup without interrupting long document uploads or chat streams.
+    const bounded = !options.method || options.method === 'GET' || !needsSession || endpoint.startsWith('/subjects/sample');
+    const signal = options.signal ?? (bounded ? AbortSignal.timeout?.(90_000) : undefined);
+    return fetch(url, { ...options, headers, signal });
   };
   const tokenUsed = getToken();
   let res = await send();
@@ -177,10 +183,11 @@ async function apiFetch<T>(endpoint: string, options: RequestInit = {}): Promise
   const method = (options.method || 'GET').toUpperCase();
   const isGet = method === 'GET' && !options.body && !options.signal;
 
-  if (!isGet) {
+  if (method !== 'GET') {
     clearInFlightRequests();
-    return rawApiFetch<T>(endpoint, options);
+    return rawApiFetch<T>(endpoint, options).finally(clearInFlightRequests);
   }
+  if (!isGet) return rawApiFetch<T>(endpoint, options);
 
   const key = `GET:${endpoint}`;
   const existing = inFlightRequests.get(key);
@@ -316,6 +323,7 @@ export const api = {
     if (!res.ok) return null;
     try {
       const body = await res.json();
+      if (!body || typeof body !== 'object' || Array.isArray(body) || (body.status && body.status !== 'ok')) return null;
       return {
         database: typeof body?.database === 'string' ? body.database : undefined,
         embedding: typeof body?.embedding === 'string' ? body.embedding : undefined,
@@ -325,8 +333,9 @@ export const api = {
     }
   },
 
-  async createSampleSubject(): Promise<Subject> {
-    return apiFetch<Subject>('/subjects/sample', {
+  async createSampleSubject(replaceId?: string): Promise<Subject> {
+    const query = replaceId ? `?replace_subject_id=${encodeURIComponent(replaceId)}` : '';
+    return apiFetch<Subject>(`/subjects/sample${query}`, {
       method: 'POST',
     });
   },
@@ -540,6 +549,7 @@ export const api = {
       messageId?: string;
       question?: string;
       selectedSourceIds?: string[];
+      signal?: AbortSignal;
     }
   ): Promise<RetrievalMapResponse> {
     const params = new URLSearchParams();
@@ -553,7 +563,7 @@ export const api = {
       }
     }
     const queryStr = params.toString() ? `?${params.toString()}` : '';
-    return await apiFetch<RetrievalMapResponse>(`/subjects/${subjectId}/retrieval-map${queryStr}`);
+    return apiFetch<RetrievalMapResponse>(`/subjects/${subjectId}/retrieval-map${queryStr}`, { signal: options?.signal });
   },
 
   async getPassages(file: string, page: number, subjectId?: string, sourceId?: string): Promise<PassageItem[]> {

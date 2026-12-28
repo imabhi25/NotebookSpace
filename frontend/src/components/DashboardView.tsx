@@ -23,7 +23,7 @@ export interface DashboardViewProps {
   onArchiveSubject: (subjectId: string) => Promise<void>;
   onRestoreSubject: (subjectId: string) => Promise<void>;
   onDeleteSubject: (subjectId: string) => Promise<void>;
-  onCreateSampleSubject?: () => Promise<void>;
+  onCreateSampleSubject?: (replaceId?: string) => Promise<void>;
   onResetWorkspace?: () => Promise<void>;
   isMobileSidebarOpen?: boolean;
   onSetMobileSidebarOpen?: (open: boolean) => void;
@@ -241,14 +241,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   // The sample notebook is recreated from scratch (stale 1-source copies become the 2-source conflict demo).
-  const isSampleNotebook = (s: Subject) => /\(Sample\)\s*$/.test(s.name);
+  const isSampleNotebook = (s: Subject) => s.name === 'CS 401: Systems Programming (Sample)' && s.course_code === 'CS 401';
   const [resettingSampleId, setResettingSampleId] = useState<string | null>(null);
   const handleResetSample = async (s: Subject) => {
     if (!onCreateSampleSubject || resettingSampleId) return;
+    if (!window.confirm('Reset the sample notebook? This replaces all its sources, chats and notes with a fresh copy.')) return;
     setResettingSampleId(s.id);
     try {
-      await onDeleteSubject(s.id);
-      await onCreateSampleSubject();
+      await onCreateSampleSubject(s.id);
     } catch (err: any) {
       alert(err?.message || 'Failed to reset the sample notebook.');
     } finally {
@@ -380,7 +380,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setMenuOpenSubjectId(null);
-                                if (window.confirm('Reset the sample notebook? Its sources, chats and notes are replaced with a fresh copy.')) void handleResetSample(s);
+                                void handleResetSample(s);
                               }}
                             >
                               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
