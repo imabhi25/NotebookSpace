@@ -163,6 +163,28 @@ def check_final_session(page: Page) -> None:
     print("Deleting the last session and recovering a lost replacement response kept exactly one fresh chat.")
 
 
+def check_landscape_menus(page: Page) -> None:
+    """The final control must be reachable without scrolling the notebook behind the menu."""
+    for _ in range(5):
+        with expect_write(page, "/conversations") as new:
+            button(page, "New session").click()
+        assert new.value.ok
+        button(page, "Conversation history").click()
+    expect(page.locator(".history-row")).to_have_count(6)
+    page.keyboard.press("Escape")
+    for width, height in ((640, 360), (680, 340)):
+        page.set_viewport_size({"width": width, "height": height})
+        for label in ("Conversation history", "Notebook actions", "Settings"):
+            button(page, label).click()
+            menu = page.locator(".header-menu")
+            target = menu.get_by_role("button" if label == "Conversation history" else "menuitem").last
+            target.evaluate("el => el.scrollIntoView({ block: 'end', behavior: 'instant' })")
+            expect(target).to_be_in_viewport(ratio=1)
+            expect(menu).to_be_in_viewport(ratio=1)
+            page.keyboard.press("Escape")
+    print("Landscape history, actions and settings stayed inside the viewport.")
+
+
 def main() -> None:
     expect.set_options(timeout=15_000)
     with sync_playwright() as pw:
@@ -192,6 +214,7 @@ def main() -> None:
         check_replacement(page, source)
         page.go_back()
         check_final_session(page)
+        check_landscape_menus(page)
         browser.close()
         assert not errors, errors
 

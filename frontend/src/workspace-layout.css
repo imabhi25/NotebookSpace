@@ -3310,12 +3310,14 @@ body .source-row-menu.notebook-overflow-menu .menu-item-danger:hover { backgroun
 .header-menu {
   position: absolute; top: calc(100% + var(--size-8)); right: 0; z-index: 60;
   box-sizing: border-box; min-width: var(--size-248); max-width: calc(100vw - var(--size-24)); padding: var(--space-1-5);
+  max-height: calc(100dvh - var(--size-140)); overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: var(--space-1-5);
   display: flex; flex-direction: column; gap: var(--size-1);
   background: var(--white); border: var(--border-width) solid var(--black-a6); border-radius: var(--size-14);
   box-shadow: 0 var(--size-12) var(--size-32) var(--black-a9), 0 var(--size-1) var(--size-3) var(--black-a4);
   transform-origin: top right; opacity: 1; transform: scale(1) translateY(0);
   transition: opacity 140ms ease, transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), display 160ms allow-discrete;
 }
+.header-menu > :not(.history-list) { flex-shrink: 0; }
 @starting-style { .header-menu { opacity: 0; transform: scale(0.97) translateY(var(--size-neg-4)); } }
 .header-menu.header-menu-narrow { min-width: var(--size-240); }
 .header-menu-item {
@@ -3849,7 +3851,7 @@ body .source-row-menu.notebook-overflow-menu .menu-item-danger:hover { backgroun
 .history-row-title { font: 500 var(--size-13) var(--font-family-ui); color: var(--zinc-900); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .history-row-sub { font: 400 var(--size-11-5) var(--font-family-ui); color: var(--zinc-500); }
 .history-row-check { flex: none; color: var(--color-brand-navy); }
-.history-list > li { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
+.history-list > li { display: flex; align-items: center; gap: var(--space-1); min-width: 0; flex: none; }
 .history-list .history-row { flex: 1; min-width: 0; }
 .history-list .history-manage {
   flex: none; width: var(--size-36); height: var(--size-36); color: var(--color-text-secondary); border-radius: var(--radius-sm);
@@ -4045,6 +4047,7 @@ body .source-row-menu.notebook-overflow-menu .menu-item-danger:hover { backgroun
   .workspace-layout .header-menu-root { position: static; }
   .workspace-layout .header-menu {
     position: fixed; left: var(--size-12); right: var(--size-12); top: var(--size-96); width: auto; min-width: 0; max-width: none; z-index: 70;
+    max-height: calc(100dvh - var(--size-108));
   }
   /* Search collapses to its 16px icon so brand, title and actions never touch. */
   .workspace-layout .workspace-history-btn[data-testid="open-command-palette"] { width: var(--size-32); min-width: var(--size-32); padding: 0; justify-content: center; gap: 0; }
