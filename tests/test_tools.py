@@ -246,6 +246,20 @@ def test_validate_questions_target_counts(tmp_path: Path):
     assert any("Target count mismatch for 'single_page'" in err for err in errors_strict)
 
 
+def test_empty_custom_seed_directory_is_populated_in_place(tmp_path, monkeypatch):
+    from tools import seed_demo
+    from tools.make_sample_docs import COURSE_DOCUMENTS
+
+    target = tmp_path / "custom"
+    def ingest(path, file_name):
+        assert path == target / file_name and path.is_file()
+        return 1
+
+    monkeypatch.setattr(seed_demo, "ingest_pdf", ingest)
+    names = {name for name, _ in seed_demo.seed_demo_database(target)}
+    assert set(COURSE_DOCUMENTS).issubset(names)
+
+
 def test_make_sample_docs_and_seed_demo(tmp_path: Path):
     from tools.make_sample_docs import (
         HEADER_TEXT,

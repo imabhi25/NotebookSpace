@@ -159,6 +159,45 @@ def test_simultaneous_imports_respect_duplicate_and_capacity_checks(auth_headers
     assert sum(s["status"] == "ready" for s in rows) == 15
 
 
+def test_replacement_and_retry_cannot_duplicate_another_source(auth_headers, test_subject):
+    from db.notebook_store import create_source
+
+    user, sid = auth_headers["X-User-Id"], test_subject["id"]
+    base = f"/subjects/{sid}/sources"
+    body = b"Chapter one about fruit."
+    first = client.post(f"{base}/upload", files={"file": ("fruit.txt", body, "text/plain")}, headers=auth_headers).json()
+    original = client.post(f"{base}/paste", headers=auth_headers, json={"title": "Plants", "text": "Tree roots."}).json()
+    url = f"{base}/{original['id']}"
+    for name, data in [("FRUIT.txt", b"Other text."), ("other.txt", body)]:
+        result = client.post(f"{url}/replace", files={"file": (name, data, "text/plain")}, headers=auth_headers)
+        assert result.status_code == 409
+        unchanged = client.get(url, headers=auth_headers).json()
+        assert unchanged["status"] == "ready" and unchanged["version"] == 1
+        assert "Tree roots." in unchanged["raw_content"]
+    failed = create_source(user, sid, "Old", "fruit.txt", "pasted", status="failed", raw_content="Old notes.")
+    assert client.post(f"{base}/{failed['id']}/retry", headers=auth_headers).status_code == 409
+    # An update may legitimately keep its own name and contents.
+    result = client.post(f"{base}/{first['id']}/replace", files={"file": ("fruit.txt", body)}, headers=auth_headers)
+    assert result.status_code == 200 and result.json()["version"] == 2
+
+
+def test_duplicate_link_does_not_fetch_or_reserve_another_slot(auth_headers, test_subject, monkeypatch):
+    seen = []
+
+    def fetch(url, title):
+        seen.append(url)
+        return title, [(title, 1, "Read the course outline.")]
+
+    monkeypatch.setattr("api.main.fetch_and_parse_url", fetch)
+    base = f"/subjects/{test_subject['id']}/sources"
+    url = "https://example.org/course"
+    for title, status in [("Outline", 200), ("Other label", 409)]:
+        response = client.post(f"{base}/url", headers=auth_headers, json={"url": url, "title": title})
+        assert response.status_code == status
+    assert seen == [url]
+    assert len(client.get(base, headers=auth_headers).json()) == 1
+
+
 def test_replace_source_name_update_rules(auth_headers, test_subject):
     """Bug 3: Replace must update displayed title to replacement's name unless user renamed it."""
     sub_id = test_subject["id"]
@@ -206,10 +245,11 @@ def test_replace_source_name_update_rules(auth_headers, test_subject):
     assert ren_resp.status_code == 200
     assert ren_resp.json()["title"] == "My Custom Notes Title"
 
-    # Now replace it with a new file
+    # Use a distinct document so this exercises title retention, not the
+    # duplicate-content rule covered above.
     rep_resp2 = client.post(
         f"/subjects/{sub_id}/sources/{src2['id']}/replace",
-        files={"file": ("doc_b.txt", content2, "text/plain")},
+        files={"file": ("doc_b.txt", b"Updated notes on sorting.", "text/plain")},
         headers=headers,
     )
     assert rep_resp2.status_code == 200

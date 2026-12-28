@@ -50,6 +50,25 @@ beforeEach(() => { window.innerWidth = 1440; window.localStorage.clear(); window
 afterEach(() => { window.innerWidth = originalWidth; vi.restoreAllMocks(); });
 
 describe('Scope chip reflects real selection and statuses (mocked)', () => {
+  it('keeps an oversized question editable and counts Unicode characters like the API', async () => {
+    const onSend = vi.fn(async () => {});
+    render(<Harness onSend={onSend} />);
+    const input = screen.getByRole('textbox', { name: /Ask a question/i });
+    const send = screen.getByRole('button', { name: /Ask Question/i });
+    const full = '🧪'.repeat(4000);
+    fireEvent.change(input, { target: { value: full + '?' } });
+    expect(input).toHaveAccessibleDescription(/4,000 characters/i);
+    expect(input).toBeEnabled();
+    expect(send).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.submit(input.closest('form')!);
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: full } });
+    expect(send).toBeEnabled();
+    fireEvent.click(send);
+    expect(onSend).toHaveBeenCalledWith(full);
+  });
+
   it('counts only ready, selected materials and reports processing and failed ones', () => {
     render(<Harness initial={['a', 'c', 'd']} />); // c and d are selected ids but cannot be used
     const chip = screen.getByTestId('scope-chip');
@@ -175,6 +194,20 @@ describe('Session drafts (mocked)', () => {
     render(<Harness conv={null} messages={[]} />);
     fireEvent.change(box(), { target: { value: 'first question' } });
     expect(window.sessionStorage.getItem('notebookspace_draft_p1_new')).toBe('first question');
+  });
+
+  it('restores a failed question only to the draft it came from', async () => {
+    let reject!: (error: Error) => void;
+    const send = () => new Promise<void>((_, fail) => { reject = fail; });
+    const { rerender } = render(<Harness conv="c1" onSend={send} />);
+    fireEvent.change(box(), { target: { value: 'First question' } });
+    fireEvent.keyDown(box(), { key: 'Enter' });
+    rerender(<Harness conv="c2" />);
+    fireEvent.change(box(), { target: { value: 'Second draft' } });
+    await act(async () => { reject(new Error('offline')); });
+    expect(box().value).toBe('Second draft');
+    rerender(<Harness conv="c1" />);
+    expect(box().value).toBe('First question');
   });
 });
 

@@ -64,7 +64,11 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  useEffect(() => () => { if (closeTimer.current) clearTimeout(closeTimer.current); }, []);
+  const opening = useRef(0);
+  const cancelAutoClose = () => {
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+    closeTimer.current = null;
+  };
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modalRef = useRef<HTMLDivElement>(null);
 
@@ -75,9 +79,6 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   // URL tab state
   const [urlInput, setUrlInput] = useState('');
   const [urlTitle, setUrlTitle] = useState('');
-  // The panel's link is applied once per opening; the effect below re-runs on every parent render.
-  const appliedUrl = useRef('');
-
   // Submission state
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -85,13 +86,14 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   // Reset the form whenever the dialog closes; apply files or a link passed in on open.
   useEffect(() => {
     if (!isOpen) {
+      setLoading(false);
+      setIsDragging(false);
       setUploadResults(null);
       setSelectedFiles([]);
       setError(null);
       // A link is never a draft worth keeping: stale values once saved a page under another page's title.
       setUrlInput('');
       setUrlTitle('');
-      appliedUrl.current = '';
       return;
     }
 
@@ -99,18 +101,31 @@ export const SourceModal: React.FC<SourceModalProps> = ({
     if (initialFiles && initialFiles.length > 0) {
       setTab('upload');
       setSelectedFiles(initialFiles);
-    } else if (initialUrl && appliedUrl.current !== initialUrl) {
-      appliedUrl.current = initialUrl;
+    } else if (initialUrl) {
       setTab('url');
       setUrlInput(initialUrl);
     }
-
+    return () => {
+      opening.current++;
+      cancelAutoClose();
+    };
   }, [isOpen]);
 
   // Focus moves in on open, Tab stays inside, Escape closes, and focus returns to the opener.
-  useModalFocus<HTMLDivElement>(isOpen, onClose, modalRef);
+  const close = () => {
+    opening.current++;
+    cancelAutoClose();
+    onCloseRef.current();
+  };
+  useModalFocus<HTMLDivElement>(isOpen, close, modalRef);
 
   if (!isOpen) return null;
+
+  const changeTab = (next: typeof tab) => {
+    cancelAutoClose();
+    setTab(next);
+    setError(null);
+  };
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -124,6 +139,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
+    if (loading) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       setSelectedFiles(Array.from(e.dataTransfer.files));
       setUploadResults(null);
@@ -134,11 +150,22 @@ export const SourceModal: React.FC<SourceModalProps> = ({
     if (e.target.files && e.target.files.length > 0) {
       setSelectedFiles(Array.from(e.target.files));
       setUploadResults(null);
+      e.target.value = '';
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
+    cancelAutoClose();
+    if (uploadResults && (tab === 'upload'
+      || (tab === 'paste' && !pasteTitle.trim() && !pasteText.trim())
+      || (tab === 'url' && !urlInput.trim() && !urlTitle.trim()))) {
+      handleDismissDialog();
+      return;
+    }
+    const current = opening.current;
+    const active = () => current === opening.current;
     setError(null);
     setLoading(true);
 
@@ -185,40 +212,40 @@ export const SourceModal: React.FC<SourceModalProps> = ({
               });
             }
           }
+          if (!active()) return;
           setDoneCount(results.length);
         }
 
         setUploadResults(results);
-        if (results.length > 0 && results.every((r) => r.status === 'added')) {
+        if (!pasteTitle && !pasteText && !urlInput && !urlTitle && results.length > 0 && results.every((r) => r.status === 'added')) {
           closeTimer.current = setTimeout(() => {
             closeTimer.current = null;
-            handleDismissDialog();
+            if (active()) handleDismissDialog();
           }, 650);
         }
         return; // Keep dialog open so user sees per-file result rows
       } else if (tab === 'paste') {
         if (!pasteTitle.trim()) throw new Error('Please enter a title for the pasted content.');
         if (!pasteText.trim()) throw new Error('Please enter or paste the text content.');
+        if (pasteText.length > 500000 && Array.from(pasteText.trim()).length > 500000) {
+          throw new Error('Paste up to 500,000 characters at a time.');
+        }
         await onPasteText(pasteTitle.trim(), pasteText.trim());
-        setPasteTitle('');
-        setPasteText('');
-        handleDismissDialog();
+        if (active()) handleDismissDialog();
       } else if (tab === 'url') {
         if (!urlInput.trim()) throw new Error('Please enter a webpage URL.');
         await onAddUrl(urlInput.trim(), urlTitle.trim() || undefined);
-        setUrlInput('');
-        setUrlTitle('');
-        handleDismissDialog();
+        if (active()) handleDismissDialog();
       }
     } catch (err: any) {
-      setError(err.message || 'Failed to add source.');
+      if (active()) setError(err.message || 'Failed to add source.');
     } finally {
-      setLoading(false);
+      if (active()) setLoading(false);
     }
   };
 
   const handleDismissDialog = () => {
-    if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null; }
+    setLoading(false);
     setError(null);
     setUploadResults(null);
     setSelectedFiles([]);
@@ -226,52 +253,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
     setPasteText('');
     setUrlInput('');
     setUrlTitle('');
-    onCloseRef.current();
-  };
-
-  const handleDone = async () => {
-    if (tab === 'paste') {
-      const hasTitle = Boolean(pasteTitle.trim());
-      const hasText = Boolean(pasteText.trim());
-      if (hasTitle && hasText) {
-        setLoading(true);
-        setError(null);
-        try {
-          await onPasteText(pasteTitle.trim(), pasteText.trim());
-          setPasteTitle('');
-          setPasteText('');
-          handleDismissDialog();
-        } catch (err: any) {
-          setError(err.message || 'Failed to add pasted text.');
-        } finally {
-          setLoading(false);
-        }
-        return;
-      } else if (hasTitle && !hasText) {
-        setError('Please enter or paste the text content.');
-        return;
-      } else if (!hasTitle && hasText) {
-        setError('Please enter a title for the pasted content.');
-        return;
-      }
-    } else if (tab === 'url') {
-      if (urlInput.trim()) {
-        setLoading(true);
-        setError(null);
-        try {
-          await onAddUrl(urlInput.trim(), urlTitle.trim() || undefined);
-          setUrlInput('');
-          setUrlTitle('');
-          handleDismissDialog();
-        } catch (err: any) {
-          setError(err.message || 'Failed to add webpage.');
-        } finally {
-          setLoading(false);
-        }
-        return;
-      }
-    }
-    handleDismissDialog();
+    close();
   };
 
   return (
@@ -302,10 +284,8 @@ export const SourceModal: React.FC<SourceModalProps> = ({
           <button
             type="button"
             className={`modal-tab-btn ${tab === 'upload' ? 'active' : ''}`}
-            onClick={() => {
-              setTab('upload');
-              setError(null);
-            }}
+            disabled={loading}
+            onClick={() => changeTab('upload')}
           >
             <svg className="modal-tab-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><polyline points="14 3 14 8 19 8" /></svg>
             File Uploads
@@ -313,10 +293,8 @@ export const SourceModal: React.FC<SourceModalProps> = ({
           <button
             type="button"
             className={`modal-tab-btn ${tab === 'paste' ? 'active' : ''}`}
-            onClick={() => {
-              setTab('paste');
-              setError(null);
-            }}
+            disabled={loading}
+            onClick={() => changeTab('paste')}
           >
             <svg className="modal-tab-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1" /><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2" /></svg>
             Paste Text
@@ -324,10 +302,8 @@ export const SourceModal: React.FC<SourceModalProps> = ({
           <button
             type="button"
             className={`modal-tab-btn ${tab === 'url' ? 'active' : ''}`}
-            onClick={() => {
-              setTab('url');
-              setError(null);
-            }}
+            disabled={loading}
+            onClick={() => changeTab('url')}
           >
             <svg className="modal-tab-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18z" /></svg>
             Webpage URL
@@ -369,13 +345,22 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                     onDragOver={handleDragOver}
                     onDragLeave={handleDragLeave}
                     onDrop={handleDrop}
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={() => { if (!loading) fileInputRef.current?.click(); }}
+                    onKeyDown={(event) => {
+                      if (!loading && (event.key === 'Enter' || event.key === ' ')) {
+                        event.preventDefault();
+                        fileInputRef.current?.click();
+                      }
+                    }}
                     role="button"
-                    tabIndex={0}
+                    aria-disabled={loading}
+                    tabIndex={loading ? -1 : 0}
                   >
                     <input
                       ref={fileInputRef}
                       type="file"
+                      disabled={loading}
+                      onClick={(event) => event.stopPropagation()}
                       multiple
                       accept=".pdf,.txt,.md,.markdown"
                       style={{ display: 'none' }}
@@ -428,6 +413,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                 <label htmlFor="paste-source-title">Source Title *</label>
                 <input
                   id="paste-source-title"
+                  maxLength={200}
                   type="text"
                   required
                   value={pasteTitle}
@@ -456,6 +442,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                 <label htmlFor="url-source-input">Public Webpage URL *</label>
                 <input
                   id="url-source-input"
+                  maxLength={2048}
                   type="url"
                   required
                   value={urlInput}
@@ -467,6 +454,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                 <label htmlFor="url-source-title">Display Title (Optional)</label>
                 <input
                   id="url-source-title"
+                  maxLength={200}
                   type="text"
                   value={urlTitle}
                   onChange={(e) => setUrlTitle(e.target.value)}
@@ -485,14 +473,14 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                 <button
                   type="button"
                   className="btn btn-ghost modal-cancel-btn"
-                  onClick={() => { if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null; } setUploadResults(null); setSelectedFiles([]); }}
+                  onClick={() => { cancelAutoClose(); setUploadResults(null); setSelectedFiles([]); }}
                 >
                   Add more
                 </button>
                 <button
                   type="button"
+                  onClick={handleSubmit}
                   className="btn btn-primary"
-                  onClick={handleDone}
                   disabled={loading}
                   data-testid="upload-results-done-btn"
                 >

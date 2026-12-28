@@ -1,4 +1,5 @@
 from typing import Any
+from db import demo_corpus, store
 from db.connection import get_connection
 from ingestion.embedder import embed_text
 
@@ -50,6 +51,9 @@ def search(
                 (query_vector, query_vector, k),
             )
             rows = cur.fetchall()
+
+    if not rows and demo_corpus.is_demo_mode() and not store.get_all_documents(db_url):
+        return demo_corpus.search(query_vector, k)
 
     results: list[dict[str, Any]] = []
     for row in rows:

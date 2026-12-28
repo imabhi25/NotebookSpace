@@ -165,6 +165,38 @@ def check_edits(page: Page) -> None:
     print("Immediate navigation, reload, title-only note, source selection and mobile controls passed.")
 
 
+def check_offline_note(page: Page) -> None:
+    """Back must not discard an edit, and a local export must still work."""
+    workspace_url = page.url
+    text = "Keep my draft while the API is offline."
+    page.route("**/subjects/*/notes", lambda route: (
+        route.abort("failed") if route.request.method == "POST" else route.continue_()
+    ))
+    page.get_by_test_id("new-note-btn").click()
+    page.get_by_role("textbox", name="Note title").fill("Offline lab plan")
+    body = page.get_by_role("textbox", name="Note body")
+    body.fill(text)
+    page.go_back()
+    expect(button(page, "Retry save")).to_be_visible()
+    expect(page).to_have_url(workspace_url)
+    expect(body).to_have_text(text)
+    button(page, "Notebook actions").click()
+    with page.expect_download() as exported:
+        page.get_by_role("menuitem", name="Export notes", exact=True).click()
+    download = exported.value
+    assert download.suggested_filename.endswith(".md")
+    markdown = download.path().read_text(encoding="utf-8")
+    assert "Offline lab plan" in markdown and text in markdown
+    page.unroute("**/subjects/*/notes")
+    with expect_write(page, "/notes") as saved:
+        button(page, "Retry save").click()
+    assert saved.value.ok
+    button(page, "Notes").click()
+    page.reload()
+    expect(page.get_by_text(text, exact=True)).to_have_count(1)
+    print("Browser Back, offline Markdown export and note recovery passed.")
+
+
 def check_chat(page: Page) -> str:
     button(page, "Create new notebook").click()
     page.get_by_label(re.compile("Notebook name")).fill("Algorithms lab")
@@ -177,11 +209,32 @@ def check_chat(page: Page) -> str:
     source = added.value.json()
     assert source["status"] == "ready"
     expect(page.get_by_test_id("select-all-sources")).to_be_checked()
+    check_offline_note(page)
+    # Simulate losing a reply after the model and database have both finished.
+    committed = []
+
+    def lose_first_answer(route):
+        if route.request.method != "POST":
+            return route.continue_()
+        response = route.fetch()
+        assert response.ok
+        committed.append(response.json()["id"])
+        route.abort("failed")
+
+    pattern = "**/subjects/*/conversations/*/messages"
+    page.route(pattern, lose_first_answer)
     question = "When does the algorithms lab meet?"
-    page.get_by_role("textbox", name="Ask a question about your course materials").fill(question)
+    composer = page.get_by_role("textbox", name="Ask a question about your course materials")
+    composer.fill(question)
+    button(page, "Ask Question").click()
+    expect(button(page, "Retry question")).to_be_visible()
+    expect(composer).to_have_value(question)
+    page.unroute(pattern)
     with expect_write(page, "/messages") as first:
-        button(page, "Ask Question").click()
+        button(page, "Retry question").click()
     answer = first.value.json()
+    assert committed == [answer["id"]]
+    expect(composer).to_have_value("")
     assert first.value.ok and answer["selected_source_ids"] == [source["id"]]
     assert {row["source_id"] for row in answer["retrieved"]} == {source["id"]}
     expect(page.get_by_test_id("answer-view")).to_be_visible()
@@ -201,7 +254,7 @@ def check_chat(page: Page) -> str:
     expect(page.get_by_test_id("chat-history-loading")).to_have_count(0)
     expect(page.get_by_test_id("answer-view")).to_have_count(0)
     expect(page.get_by_role("heading", name=question)).to_have_count(0)
-    print("Manual notebook, text ingestion, scoped retrieval, retry and history clearing passed.")
+    print("Manual notebook, text ingestion, scoped retrieval, lost reply, retry and history clearing passed.")
     return page.url
 
 

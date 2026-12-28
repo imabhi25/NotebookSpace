@@ -4,7 +4,8 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { SubjectWorkspaceView } from './components/SubjectWorkspaceView';
 import App from './App';
 import { DashboardView } from './components/DashboardView';
-import { api } from './api';
+import { api, setToken } from './api';
+import { clearPrefetchCache, prefetchNotebook, takePrefetched } from './prefetch';
 import { MessageItem, Source, Subject } from './types';
 
 const subject: Subject = {
@@ -44,7 +45,7 @@ beforeEach(() => {
   window.localStorage.clear();
   vi.spyOn(api, 'getPassages').mockResolvedValue([]);
 });
-afterEach(() => { window.innerWidth = originalWidth; vi.restoreAllMocks(); });
+afterEach(() => { window.innerWidth = originalWidth; clearPrefetchCache(); vi.restoreAllMocks(); });
 
 describe('Workspace navigation and progressive disclosure', () => {
   it('keeps the old answer visible and offers retry again after a failed retry', async () => {
@@ -116,6 +117,113 @@ describe('Workspace navigation and progressive disclosure', () => {
     vi.spyOn(api, 'getNotes').mockResolvedValue([]);
     vi.spyOn(api, 'getStarterQuestions').mockResolvedValue([]);
   };
+
+  const sendFromComposer = async (text: string) => {
+    const input = await screen.findByRole('textbox', { name: /Ask a question/ });
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.click(screen.getByRole('button', { name: 'Ask Question' }));
+    return input;
+  };
+
+  it.each(['Retry', 'Send'])('replays a lost answer via %s without duplicating the question', async (action) => {
+    mockNotebook();
+    const send = vi.spyOn(api, 'sendMessage').mockRejectedValueOnce(new Error('Response lost'))
+      .mockResolvedValue({ ...message, question_id: 'stored-user' });
+    vi.spyOn(api, 'getMessages').mockRejectedValue(new Error('Refresh failed'));
+    const remove = vi.spyOn(api, 'deleteMessages').mockResolvedValue(undefined);
+    render(<App />);
+    const input = await sendFromComposer('What is the invariant?');
+    const retry = await screen.findByRole('button', { name: 'Retry question' });
+    expect(input).toHaveValue('What is the invariant?');
+    const request = send.mock.calls[0][5]?.request_id;
+    expect(request).toEqual(expect.any(String));
+    fireEvent.click(action === 'Retry' ? retry : screen.getByRole('button', { name: 'Ask Question' }));
+    expect(await screen.findByTestId('answer-view')).toBeVisible();
+    expect(send.mock.calls[1][5]).toMatchObject({ request_id: request, is_retry: false });
+    expect(screen.getAllByRole('heading', { name: 'What is the invariant?' })).toHaveLength(1);
+    await waitFor(() => expect(input).toHaveValue(''));
+    fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+    fireEvent.click(screen.getByText('Remove turn'));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith(subject.id, 'chat', ['stored-user', message.id]));
+  });
+
+  it('stops the original request, then removes only that stored turn', async () => {
+    mockNotebook();
+    const send = vi.spyOn(api, 'sendMessage').mockImplementation((_s, _c, _q, _ids, signal) =>
+      new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new Error('stopped')))));
+    const stop = vi.spyOn(api, 'stopTurn').mockResolvedValue({ id: 'stop-row', question_id: 'question-row', abstain_reason: 'stopped' });
+    const remove = vi.spyOn(api, 'deleteMessages').mockResolvedValue(undefined);
+    render(<App />);
+    await sendFromComposer('Stop this turn');
+    const button = await screen.findByRole('button', { name: 'Stop generation' });
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+    fireEvent.click(button);
+    expect(await screen.findByTestId('delete-turn-btn-stop-row')).toBeVisible();
+    const request = send.mock.calls[0][5]?.request_id;
+    expect(request).toEqual(expect.any(String));
+    expect(stop).toHaveBeenCalledWith(subject.id, 'chat', request);
+    fireEvent.click(screen.getByTestId('delete-turn-btn-stop-row'));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith(subject.id, 'chat', ['question-row', 'stop-row']));
+  });
+
+  it('shows an already saved answer when Stop arrives after the commit', async () => {
+    mockNotebook();
+    vi.spyOn(api, 'sendMessage').mockImplementation((_s, _c, _q, _ids, signal) =>
+      new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new Error('stopped')))));
+    vi.spyOn(api, 'stopTurn').mockResolvedValue({ id: message.id, question_id: 'stored', abstain_reason: null });
+    vi.spyOn(api, 'getMessages').mockResolvedValue([message]);
+    render(<App />);
+    await sendFromComposer('Already answered');
+    const button = await screen.findByRole('button', { name: 'Stop generation' });
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+    fireEvent.click(button);
+    expect(await screen.findByTestId('answer-view')).toBeVisible();
+    expect(screen.queryByTestId('abstained-view')).toBeNull();
+  });
+
+  it('removes an unconfirmed turn by request ID without clearing the chat', async () => {
+    mockNotebook();
+    const send = vi.spyOn(api, 'sendMessage').mockRejectedValue(new Error('Disconnected'));
+    const remove = vi.spyOn(api, 'deleteRequestedTurn').mockResolvedValue(undefined);
+    const clear = vi.spyOn(api, 'deleteMessages').mockResolvedValue(undefined);
+    render(<App />);
+    await sendFromComposer('Disconnected turn');
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove turn' }));
+    await waitFor(() => expect(remove).toHaveBeenCalledWith(subject.id, 'chat', send.mock.calls[0][5]?.request_id));
+    expect(clear).not.toHaveBeenCalled();
+  });
+
+  it('drops an in-flight preview when another workspace becomes active', async () => {
+    mockNotebook();
+    setToken('first');
+    try {
+      prefetchNotebook(subject.id);
+      const pending = takePrefetched(subject.id);
+      expect(pending).not.toBeNull();
+      setToken('second');
+      expect(await pending).toBeNull();
+    } finally {
+      setToken(null);
+    }
+  });
+
+  it('does not open a prefetched copy with the old name after a dashboard rename', async () => {
+    mockNotebook();
+    window.history.replaceState({}, '', '/');
+    const changed = { ...subject, name: 'Renamed notebook' };
+    vi.spyOn(api, 'updateSubject').mockResolvedValue(changed);
+    render(<App />);
+    const card = await screen.findByTestId('subject-card-' + subject.id);
+    prefetchNotebook(subject.id);
+    vi.mocked(api.getSubject).mockResolvedValue(changed);
+    fireEvent.click(within(card).getByRole('button', { name: /Options for/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+    fireEvent.change(screen.getByLabelText(/Notebook name/), { target: { value: changed.name } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await screen.findByText(changed.name);
+    fireEvent.click(card);
+    expect(await screen.findByRole('heading', { name: changed.name })).toBeVisible();
+  });
 
   it('picks up finished imports after reopening a notebook mid-upload', async () => {
     mockNotebook();
@@ -271,9 +379,22 @@ describe('Workspace navigation and progressive disclosure', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     expect(screen.queryByRole('menuitem', { name: /All settings/ })).toBeNull();
     const depth = screen.getByRole('menuitem', { name: /Answer depth/ });
-    expect(depth).toHaveTextContent('Concise');
+    expect(depth).toHaveTextContent('Balanced');
+    expect(screen.getByRole('button', { name: 'Answer depth: Balanced' })).toBeVisible();
     fireEvent.click(depth);
     await waitFor(() => expect(update).toHaveBeenCalledWith({ response_length: 'detailed', response_style: 'learning-guide' }));
+  });
+
+  it('can return from Concise to Balanced in quick settings', async () => {
+    const update = vi.fn(async () => {});
+    render(React.cloneElement(workspace(), { onUpdateSettings: update, subject: {
+      ...subject, settings: { response_length: 'concise', response_style: 'general' },
+    } }));
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    const depth = screen.getByRole('menuitem', { name: /Answer depth/ });
+    expect(depth).toHaveTextContent('Concise');
+    fireEvent.click(depth);
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ response_length: 'default', response_style: 'general' }));
   });
 
   it('shows three starter cards that send their question, and no pills above the composer', () => {

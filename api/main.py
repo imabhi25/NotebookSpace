@@ -34,9 +34,12 @@ from api.auth import (
     verify_password,
 )
 from db.connection import transaction
+from db import demo_corpus
+from db.demo_corpus import is_demo_mode
 from db.notebook_store import (
     NoteRemovedError,
     TurnChangedError,
+    change_requested_turn,
     clear_conversation_messages,
     check_duplicate_source,
     create_conversation,
@@ -172,14 +175,6 @@ async def _read_upload_capped(file: UploadFile, max_bytes: int) -> bytes | None:
 
 # Demo mode in-memory rate limiter tracking timestamps per IP
 ask_rate_limit_history: dict[str, list[float]] = defaultdict(list)
-
-
-def is_demo_mode() -> bool:
-    if os.getenv("DEMO_MODE", "").lower() in ("true", "1", "yes"):
-        return True
-    if os.getenv("ENVIRONMENT", "").lower() == "production" and os.getenv("ALLOW_DEMO_UPLOADS", "").lower() not in ("true", "1"):
-        return True
-    return False
 
 
 def is_demo_login_allowed() -> bool:
@@ -478,6 +473,7 @@ class ConversationRenameRequest(BaseModel):
 
 
 class MessageSendRequest(BaseModel):
+    request_id: UUID | None = None
     question: str = Field(..., max_length=4000)
     selected_source_ids: list[str] = Field(default_factory=list)
     is_retry: bool = False
@@ -610,6 +606,7 @@ class DocumentItem(BaseModel):
     file_name: str
     upload_date: str | None = None
     chunk_count: int
+    page_count: int | None = None
 
 
 class PassageItem(BaseModel):
@@ -711,7 +708,8 @@ def health_check():
 @app.get("/documents", response_model=List[DocumentItem])
 def get_documents_endpoint():
     """List stored documents, their upload dates, and chunk counts."""
-    return get_all_documents()
+    stored = get_all_documents()
+    return demo_corpus.documents() if not stored and is_demo_mode() else stored
 
 
 @app.get("/passages", response_model=List[PassageItem])
@@ -720,6 +718,7 @@ def get_passages_endpoint(
     page: int = Query(..., ge=1, description="Page number"),
     subject_id: Optional[str] = Query(None, description="Optional subject ID to scope passages"),
     source_id: Optional[str] = Query(None, description="Optional source ID to scope passages"),
+    demo: bool = Query(False, description="Read the public demo collection only"),
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
     """Return chunks for a file and page that the caller is allowed to read.
@@ -727,13 +726,17 @@ def get_passages_endpoint(
     A signed-in caller sees their own sources (optionally scoped to subject_id or source_id),
     or the shared demo documents. No credentials, someone else's source and an unknown name all answer the same 404.
     """
+    if demo and (subject_id is not None or source_id is not None):
+        raise HTTPException(status_code=404, detail="Not found.")
     passages = get_passages_for_page(
         file_name=file,
         page_number=page,
-        user_id=current_user["id"],
+        user_id=None if demo else current_user["id"],
         subject_id=subject_id,
         source_id=source_id,
     )
+    if not passages and not subject_id and not source_id and is_demo_mode() and not get_all_documents():
+        passages = demo_corpus.passages(file, page)
     if not passages:
         raise HTTPException(status_code=404, detail="Not found.")
     return passages
@@ -1380,6 +1383,23 @@ def _check_source_limit(count: int | None) -> None:
         raise HTTPException(status_code=400, detail="Portfolio deployment limit reached: maximum 15 materials per subject.")
 
 
+def _check_unique_source(
+    user_id: str, subject_id: str, file_name: str, file_hash: str | None,
+    *, source_url: str | None = None, exclude_source_id: str | None = None,
+) -> None:
+    # Called inside source_allocation so a conflicting writer cannot claim
+    # the same file between this check and the new processing status.
+    duplicate = check_duplicate_source(
+        user_id, subject_id, file_name, file_hash, exclude_source_id=exclude_source_id, source_url=source_url,
+    )
+    if duplicate:
+        kind = "link" if source_url else "name or content"
+        raise HTTPException(
+            status_code=409,
+            detail=f"A source with this {kind} ('{duplicate['title']}') already exists in this subject.",
+        )
+
+
 def _reserve_source(
     user_id: str, subject_id: str, title: str, file_name: str, source_type: str,
     *, file_hash: str | None = None, raw_content: str | None = None, source_url: str | None = None,
@@ -1387,13 +1407,8 @@ def _reserve_source(
 ) -> dict[str, Any]:
     with source_allocation(user_id, subject_id) as count:
         _check_source_limit(count)
-        if file_hash and not error_message:
-            dup = check_duplicate_source(user_id, subject_id, file_name, file_hash)
-            if dup:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"A source with this name or content ('{dup['title']}') already exists in this subject.",
-                )
+        if not error_message:
+            _check_unique_source(user_id, subject_id, file_name, file_hash, source_url=source_url)
         return create_source(
             user_id=user_id, subject_id=subject_id, title=title, file_name=file_name,
             source_type=source_type, source_url=source_url, file_hash=file_hash, raw_content=raw_content,
@@ -1486,10 +1501,10 @@ def url_source_endpoint(
 ):
     user_id = current_user["id"]
     raw_url = payload.url.strip()
-    placeholder = (payload.title or raw_url).strip()
+    placeholder = (payload.title or "").strip() or raw_url
     src = _reserve_source(user_id, subject_id, placeholder, placeholder, "url", source_url=raw_url)
     try:
-        resolved_title, pages = fetch_and_parse_url(url=raw_url, title=payload.title)
+        resolved_title, pages = fetch_and_parse_url(url=raw_url, title=(payload.title or "").strip() or None)
         update_source_title(user_id=user_id, source_id=src["id"], title=resolved_title)
         _process_and_store_source(user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages)
     except Exception as exc:
@@ -1586,6 +1601,10 @@ def retry_source_endpoint(
                 status_code=400,
                 detail="This source has no saved text to retry from. For uploaded files, use Replace.",
             )
+        _check_unique_source(
+            user_id, subject_id, src["file_name"], src["file_hash"],
+            source_url=src["source_url"], exclude_source_id=source_id,
+        )
         update_source_status(source_id=source_id, status="processing")
 
     try:
@@ -1623,6 +1642,8 @@ async def replace_source_endpoint(
         file_hash = hashlib.sha256(content).hexdigest()
         with source_allocation(user_id, subject_id) as count:
             src = _source_for_change(user_id, subject_id, source_id, count)
+            if supported:
+                _check_unique_source(user_id, subject_id, filename, file_hash, exclude_source_id=source_id)
             # A replacement, even an unreadable one, must never retry a previous
             # URL or expose text and passages belonging to the old file.
             update_source_status(
@@ -1774,8 +1795,35 @@ def send_message_endpoint(
         settings=settings,
         is_retry=payload.is_retry,
         retry_message_id=payload.retry_message_id,
+        request_id=payload.request_id,
     )
     return asst_msg
+
+
+@app.post("/subjects/{subject_id}/conversations/{conversation_id}/turns/{request_id}/stop")
+def stop_chat_turn(
+    subject_id: str, conversation_id: str, request_id: UUID,
+    current_user: dict[str, Any] = Depends(get_current_user_or_404),
+):
+    if not _is_uuid(conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    result = change_requested_turn(current_user["id"], subject_id, conversation_id, request_id, remove=False)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Question not found.")
+    return result
+
+
+@app.delete("/subjects/{subject_id}/conversations/{conversation_id}/turns/{request_id}")
+def delete_requested_turn(
+    subject_id: str, conversation_id: str, request_id: UUID,
+    current_user: dict[str, Any] = Depends(get_current_user_or_404),
+):
+    # Keep this separate from the bulk /messages DELETE. An older API must
+    # never mistake a new client's single-turn request for clearing history.
+    conv = get_conversation_by_id(user_id=current_user["id"], conversation_id=conversation_id)
+    if not conv or conv["subject_id"] != subject_id:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return change_requested_turn(current_user["id"], subject_id, conversation_id, request_id, remove=True)
 
 
 @app.delete("/subjects/{subject_id}/conversations/{conversation_id}/messages")

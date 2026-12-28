@@ -1,4 +1,5 @@
 import io
+import json
 from pathlib import Path
 import pytest
 from reportlab.pdfgen import canvas
@@ -28,6 +29,31 @@ def seeded_answering_doc():
     ingest_pdf(buffer, file_name=file_name)
     yield file_name
     delete_document(file_name)
+
+
+@pytest.mark.parametrize("patch", [
+    {"supported": "false"}, {"answer": None}, {"answer": "  "},
+    {"citations": [{"file": "exam.pdf", "page": True}]},
+    {"citations": [{"file": "exam.pdf", "page": 1.9}]},
+])
+def test_malformed_public_reply_cannot_claim_a_supported_answer(monkeypatch, tmp_path, patch):
+    rows = [{"file_name": "exam.pdf", "page_number": 1, "text": "Midterm date", "score": 0.9}]
+    monkeypatch.setattr("answering.answer.search", lambda *a, **kw: rows)
+    payload = {"supported": True, "answer": "September", "citations": [{"file": "exam.pdf", "page": 1}], **patch}
+    client = FakeLLMClient(default_response=json.dumps(payload), cache_dir=tmp_path / "cache")
+    out = answer_question("When?", llm_client=client, log_file=tmp_path / "log.jsonl")
+    assert out["abstained"] and out["citations"] == []
+
+
+def test_demo_citations_use_the_stored_name_and_do_not_repeat_links(monkeypatch, tmp_path):
+    rows = [{"file_name": "Syllabus.pdf", "page_number": 2, "text": "Office hours", "score": 0.9}]
+    monkeypatch.setattr("answering.answer.search", lambda *a, **kw: rows)
+    payload = {"supported": True, "answer": "Wednesday.", "citations": [
+        {"file": "syllabus.pdf", "page": "2"}, {"file": "Syllabus.pdf", "page": 2},
+    ]}
+    client = FakeLLMClient(default_response=json.dumps(payload), cache_dir=tmp_path / "cache")
+    out = answer_question("When?", llm_client=client, log_file=tmp_path / "log.jsonl")
+    assert out["citations"] == [{"file": "Syllabus.pdf", "page": 2}]
 
 
 def test_normal_cited_answer(seeded_answering_doc: str, tmp_path: Path):

@@ -19,6 +19,54 @@ const props = {
 };
 
 describe('Notebook launcher grid', () => {
+  it('ignores surrounding whitespace in a pasted search term', () => {
+    render(<DashboardView {...props} />);
+    fireEvent.change(screen.getByPlaceholderText('Search notebooks…'), { target: { value: '  EECS 3101  ' } });
+    expect(screen.getByTestId('subject-card-a')).toBeVisible();
+    expect(screen.queryByTestId('subject-card-b')).toBeNull();
+  });
+
+  it('lets an editor remove a course code and description without first changing the name', async () => {
+    const save = vi.fn(noop);
+    render(<DashboardView {...props} subjects={[{ ...subjects[0], description: 'Previous term' }]} onUpdateSubject={save} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Algorithms' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+    fireEvent.change(screen.getByLabelText(/Course code/), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText(/Description/), { target: { value: ' ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(screen.queryByText('Edit notebook')).toBeNull());
+    expect(save).toHaveBeenCalledWith('a', { name: 'Algorithms', course_code: '', description: '' });
+  });
+
+  it('keeps focus inside the edit and delete confirmations and labels both dialogs', () => {
+    render(<DashboardView {...props} />);
+    for (const label of ['Rename', 'Delete…']) {
+      const menu = screen.getByRole('button', { name: 'Options for Algorithms' });
+      menu.focus();
+      fireEvent.click(menu);
+      fireEvent.click(screen.getByRole('menuitem', { name: label }));
+      const modal = screen.getByRole('dialog', { name: label === 'Rename' ? 'Edit notebook' : 'Delete notebook?' });
+      expect(modal.contains(document.activeElement)).toBe(true);
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(menu).toHaveFocus();
+    }
+  });
+
+  it.each(['Archive', 'Restore'])('shows a failed %s and lets the user retry', async (action) => {
+    const change = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(undefined);
+    const open = () => fireEvent.click(screen.getByRole('button', {
+      name: action === 'Archive' ? 'Options for Algorithms' : 'Options for Old Course',
+    }));
+    render(<DashboardView {...props} onArchiveSubject={change} onRestoreSubject={change} />);
+    open();
+    fireEvent.click(screen.getByRole('menuitem', { name: action }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/offline/);
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(change).toHaveBeenCalledTimes(2);
+  });
+
   it('shows every notebook as a card with its tag and meta line, and opens one on click', () => {
     const onOpenSubject = vi.fn();
     render(<DashboardView {...props} onOpenSubject={onOpenSubject} />);

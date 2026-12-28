@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { api, ApiError, API_BASE_URL } from './api';
-import { takePrefetched, clearPrefetchCache } from './prefetch';
+import { api, ApiError, apiErrorMessage, API_BASE_URL } from './api';
+import { takePrefetched, clearPrefetchCache, invalidateNotebook } from './prefetch';
 import {
   Subject,
   Source,
@@ -25,7 +25,7 @@ import { Sidebar } from './components/Sidebar';
 import { Composer } from './components/Composer';
 import { AssistantMessage } from './components/AssistantMessage';
 import { SourcePanel } from './components/SourcePanel';
-import { useKeyboardInset } from './viewport';
+import { useKeyboardInset, useMediaQuery } from './viewport';
 
 export interface ChatMessage {
   id: string;
@@ -99,12 +99,27 @@ export function App({
   };
 
   const [route, setRoute] = useState<{ view: 'notebooks' | 'workspace' | 'demo'; subjectId?: string }>(getInitialRoute);
+  const saveBeforeLeave = useRef<(() => Promise<boolean>) | null>(null);
+  const navigation = useRef(0);
 
   // Sync URL changes via browser back / forward
   useEffect(() => {
-    const handlePopState = () => {
+    const handlePopState = async () => {
+      const request = ++navigation.current;
       const path = window.location.pathname;
       const queryDemo = new URLSearchParams(window.location.search).get('demo') === 'true';
+      const current = routeRef.current;
+      const save = saveBeforeLeave.current;
+      if (current.view === 'workspace' && current.subjectId && save) {
+        // popstate runs after the address changed. Keep the current editor
+        // mounted until its last edit is safe, even when the API is offline.
+        const saved = await save();
+        if (request !== navigation.current || current !== routeRef.current) return;
+        if (!saved) {
+          window.history.pushState({}, '', `/subject/${current.subjectId}`);
+          return;
+        }
+      }
       if (queryDemo || path === '/demo') {
         setRoute({ view: 'demo' });
         return;
@@ -118,10 +133,14 @@ export function App({
     };
 
     window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+    return () => {
+      navigation.current++;
+      window.removeEventListener('popstate', handlePopState);
+    };
   }, []);
 
   const navigateTo = (newView: 'notebooks' | 'workspace' | 'demo', subjectId?: string) => {
+    navigation.current++;
     let url = '/';
     if (newView === 'demo') {
       url = '/demo';
@@ -470,11 +489,23 @@ export function App({
 
     try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
 
-    retryInFlight.current = !!options?.is_retry;
-    if (!options?.is_retry) {
+    const last = messages[messages.length - 1];
+    // Sending the restored composer text and clicking Retry both replay the
+    // same interrupted request. A fresh question gets a distinct ID.
+    const repeat = !options?.is_retry && last?.id.startsWith('error-') && last.request_id
+      && messages[messages.length - 2]?.content === trimmed;
+    const target = repeat ? last : messages.find((m) => m.id === options?.retry_message_id);
+    const requestId = target?.request_id ?? (options?.is_retry ? undefined : globalThis.crypto?.randomUUID?.());
+    const localTurn = target?.request_id && /^(error|stopped)-/.test(target.id);
+    const replay = localTurn && target?.id.startsWith('error-')
+      && selectedSourceIds.length === target.selected_source_ids.length
+      && selectedSourceIds.every((id) => target.selected_source_ids.includes(id));
+    retryInFlight.current = !!target || !!options?.is_retry;
+    if (!retryInFlight.current) {
       // Optimistic user turn only if not retrying
       const tempUserMsg: MessageItem = {
-        id: `temp-${Date.now()}`,
+        id: `temp-${requestId ?? Date.now()}`,
+        request_id: requestId,
         conversation_id: activeConversationId,
         user_id: currentUser?.id || '',
         role: 'user',
@@ -504,7 +535,11 @@ export function App({
         trimmed,
         selectedSourceIds,
         controller.signal,
-        options
+        {
+          request_id: requestId,
+          is_retry: localTurn ? !replay : options?.is_retry,
+          retry_message_id: localTurn ? undefined : options?.retry_message_id,
+        }
       );
       if (controller.signal.aborted) return;
       // A failed refresh must not turn a successfully persisted answer into a
@@ -517,17 +552,25 @@ export function App({
       if (msgs) {
         setMessages(msgs);
       } else {
-        setMessages((prev) => options?.retry_message_id
-          ? prev.map((m) => m.id === options.retry_message_id ? answer : m)
-          : [...prev, answer]);
+        setMessages((prev) => {
+          const next = prev.map((m) => {
+            if (m.id === target?.id) return answer;
+            if (requestId && m.role === 'user' && m.request_id === requestId && answer.question_id) {
+              return { ...m, id: answer.question_id };
+            }
+            return m;
+          });
+          return target ? next : [...next, answer];
+        });
       }
       if (convs) setConversations(convs);
     } catch (err: any) {
       if (controller.signal.aborted) return;
-      if (options?.is_retry) throw err;
+      if (options?.is_retry || target) throw err;
       // Inline error on failed question with Retry button
       const errorMsg: MessageItem = {
-        id: `error-${Date.now()}`,
+        id: `error-${requestId ?? Date.now()}`,
+        request_id: requestId,
         conversation_id: activeConversationId,
         user_id: currentUser?.id || '',
         role: 'assistant',
@@ -565,13 +608,17 @@ export function App({
     setChatLoading(false);
     if (retryInFlight.current) return;
     if (activeSubject && activeConversationId) {
-      try {
-        const question = messages[messages.length - 1]?.content;
-        const previousId = messages[messages.length - 2]?.id;
-        localStorage.setItem(`notebookspace_stopped_${activeConversationId}`, JSON.stringify({ question, previousId }));
-      } catch { /* optional */ }
+      const requestId = messages[messages.length - 1]?.request_id;
+      if (!requestId) {
+        try {
+          const question = messages[messages.length - 1]?.content;
+          const previousId = messages[messages.length - 2]?.id;
+          localStorage.setItem(`notebookspace_stopped_${activeConversationId}`, JSON.stringify({ question, previousId }));
+        } catch { /* optional */ }
+      }
       const stoppedMsg: MessageItem = {
-        id: `stopped-${Date.now()}`,
+        id: `stopped-${requestId ?? Date.now()}`,
+        request_id: requestId,
         conversation_id: activeConversationId,
         user_id: currentUser?.id || '',
         role: 'assistant',
@@ -595,6 +642,29 @@ export function App({
         }
         return [...prev, stoppedMsg];
       });
+      if (requestId) {
+        const request = conversationRequest.current;
+        void api.stopTurn(activeSubject.id, activeConversationId, requestId).then(async (result) => {
+          if (request !== conversationRequest.current || !stillHere()) return;
+          // If the API had already finished, reflect its saved answer. Only
+          // reconcile the interrupted pair, never a more recent question.
+          const answer = result.abstain_reason === 'stopped'
+            ? { ...stoppedMsg, id: result.id, request_id: undefined }
+            : (await api.getMessages(activeSubject.id, activeConversationId)).find((m) => m.id === result.id);
+          if (!answer || request !== conversationRequest.current || !stillHere()) return;
+          setMessages((prev) => {
+            if (!prev.some((m) => m.id === stoppedMsg.id)) return prev;
+            return prev.map((m) => {
+              if (m.id === stoppedMsg.id) return answer;
+              if (m.role === 'user' && m.request_id === requestId) return { ...m, id: result.question_id };
+              return m;
+            });
+          });
+        }).catch(() => {
+          // An aborted POST may never have reached the API. Keep the local
+          // placeholder so it can still be removed or retried by request ID.
+        });
+      }
     }
   };
 
@@ -605,7 +675,12 @@ export function App({
     setHistoryLoading(true);
     try {
       const stored = ids?.filter((id) => !/^(temp|stopped|error)-/.test(id));
-      await api.deleteMessages(activeSubject.id, activeConversationId, stored);
+      const pending = ids && messages.find((m) => ids.includes(m.id) && m.id.startsWith('temp-'));
+      if (pending?.request_id) {
+        await api.deleteRequestedTurn(activeSubject.id, activeConversationId, pending.request_id);
+      } else {
+        await api.deleteMessages(activeSubject.id, activeConversationId, stored);
+      }
       if (request !== conversationRequest.current) return;
       setMessages((prev) => ids ? prev.filter((m) => !ids.includes(m.id)) : []);
       if (!ids) {
@@ -630,7 +705,10 @@ export function App({
   const handleUpdateSettings = async (settings: SubjectSettings) => {
     if (!activeSubject) return;
     const updated = await api.updateSubject(activeSubject.id, { settings });
-    if (stillHere()) setActiveSubject(updated);
+    invalidateNotebook(activeSubject.id);
+    const merge = (item: Subject) => item.id === updated.id ? { ...item, settings: updated.settings } : item;
+    setSubjects((prev) => prev.map(merge));
+    setActiveSubject((prev) => prev && merge(prev));
   };
 
   // Notes
@@ -687,6 +765,7 @@ export function App({
   // Subject CRUD for Dashboard
   const handleCreateSubject = async (data: { name: string; course_code?: string; description?: string; settings?: Record<string, any> }) => {
     const subj = await api.createSubject(data);
+    if (!stillHere()) return;
     setSubjects((prev) => [subj, ...prev]);
     navigateTo('workspace', subj.id);
   };
@@ -727,6 +806,7 @@ export function App({
       step = 2;
       show();
       const subj = await api.createSampleSubject(replaceId);
+      if (replaceId) invalidateNotebook(replaceId);
       if (!live()) return;
       doneAt.push(Date.now());
       step = 3;
@@ -748,61 +828,29 @@ export function App({
     }
   };
 
+  const applySubjectUpdate = (updated: Subject) => {
+    invalidateNotebook(updated.id);
+    const merge = (item: Subject) => item.id === updated.id
+      ? { ...item, ...updated, source_count: updated.source_count ?? item.source_count ?? 0 }
+      : item;
+    setSubjects((prev) => prev.map(merge));
+    // A rename may finish after another notebook opened.
+    setActiveSubject((prev) => prev && merge(prev));
+  };
+
   const handleUpdateSubject = async (
     subjId: string,
     data: { name?: string; course_code?: string; description?: string }
   ) => {
-    const updated = await api.updateSubject(subjId, data);
-    setSubjects((prev) =>
-      prev.map((s) =>
-        s.id === subjId
-          ? { ...s, ...updated, source_count: updated.source_count ?? s.source_count ?? 0 }
-          : s
-      )
-    );
-    if (activeSubject?.id === subjId) {
-      setActiveSubject((prev) =>
-        prev
-          ? { ...prev, ...updated, source_count: updated.source_count ?? prev.source_count ?? 0 }
-          : null
-      );
-    }
+    applySubjectUpdate(await api.updateSubject(subjId, data));
   };
 
   const handleArchiveSubject = async (subjId: string) => {
-    const updated = await api.archiveSubject(subjId);
-    setSubjects((prev) =>
-      prev.map((s) =>
-        s.id === subjId
-          ? { ...s, ...updated, source_count: updated.source_count ?? s.source_count ?? 0 }
-          : s
-      )
-    );
-    if (activeSubject?.id === subjId) {
-      setActiveSubject((prev) =>
-        prev
-          ? { ...prev, ...updated, source_count: updated.source_count ?? prev.source_count ?? 0 }
-          : null
-      );
-    }
+    applySubjectUpdate(await api.archiveSubject(subjId));
   };
 
   const handleRestoreSubject = async (subjId: string) => {
-    const updated = await api.restoreSubject(subjId);
-    setSubjects((prev) =>
-      prev.map((s) =>
-        s.id === subjId
-          ? { ...s, ...updated, source_count: updated.source_count ?? s.source_count ?? 0 }
-          : s
-      )
-    );
-    if (activeSubject?.id === subjId) {
-      setActiveSubject((prev) =>
-        prev
-          ? { ...prev, ...updated, source_count: updated.source_count ?? prev.source_count ?? 0 }
-          : null
-      );
-    }
+    applySubjectUpdate(await api.restoreSubject(subjId));
   };
 
   const handleDeleteSubject = async (subjId: string) => {
@@ -833,22 +881,27 @@ export function App({
   const [demoSelectedCitation, setDemoSelectedCitation] = useState<ActiveCitation | null>(null);
   const [demoPassages, setDemoPassages] = useState<PassageItem[]>([]);
   const [demoPassageLoading, setDemoPassageLoading] = useState(false);
+  const [demoPassageFailed, setDemoPassageFailed] = useState(false);
   const [isDemoSourceOpen, setIsDemoSourceOpen] = useState(false);
   const [demoDocuments, setDemoDocuments] = useState<DocumentItem[]>([]);
+  const [demoDocumentStatus, setDemoDocumentStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [demoUploadFile, setDemoUploadFile] = useState<File | null>(null);
   const [demoUploading, setDemoUploading] = useState(false);
   const [demoUploadMsg, setDemoUploadMsg] = useState<string | null>(null);
   const [isDemoSidebarOpenMobile, setIsDemoSidebarOpenMobile] = useState(false);
-
-  const demoPassageReqId = useRef(0);
-  const demoThreadBottomRef = useRef<HTMLDivElement>(null);
-  const demoLatestTurnRef = useRef<HTMLDivElement>(null);
+  const demoSidebarIsDrawer = useMediaQuery('(max-width: 1024px)');
+  const demoPassageIsSheet = useMediaQuery('(max-width: 768px)');
 
   useEffect(() => {
-    if (route.view === 'demo') {
-      fetchDemoDocuments();
-    }
-  }, [route.view]);
+    if (!demoSidebarIsDrawer) setIsDemoSidebarOpenMobile(false);
+  }, [demoSidebarIsDrawer]);
+
+  const demoPassageReqId = useRef(0);
+  const demoAsk = useRef<AbortController | null>(null);
+  const demoDocumentRequest = useRef<AbortController | null>(null);
+  const demoTurn = useRef(0);
+  const demoThreadBottomRef = useRef<HTMLDivElement>(null);
+  const demoLatestTurnRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (demoLatestTurnRef.current && typeof demoLatestTurnRef.current.scrollIntoView === 'function') {
@@ -857,30 +910,56 @@ export function App({
   }, [demoMessages, demoLoading]);
 
   const fetchDemoDocuments = async () => {
+    demoDocumentRequest.current?.abort();
+    const controller = new AbortController();
+    demoDocumentRequest.current = controller;
+    setDemoDocumentStatus('loading');
     try {
-      const res = await fetch(`${API_BASE_URL}/documents`);
-      if (res.ok) {
-        const data = await res.json();
-        setDemoDocuments(data);
-      }
+      const res = await fetch(`${API_BASE_URL}/documents`, { signal: controller.signal });
+      if (!res.ok) throw new Error('Documents unavailable');
+      const data = await res.json();
+      if (!Array.isArray(data)) throw new Error('Invalid document list');
+      if (controller.signal.aborted) return;
+      setDemoDocuments(data);
+      setDemoDocumentStatus('ready');
     } catch {
-      // ignore
+      if (!controller.signal.aborted) setDemoDocumentStatus('error');
     }
   };
 
-  const handleDemoNewChat = () => {
-    setDemoMessages([]);
-    setDemoQuestion('');
+  const clearDemoSource = () => {
+    ++demoPassageReqId.current;
     setDemoSelectedCitation(null);
     setDemoPassages([]);
+    setDemoPassageLoading(false);
+    setDemoPassageFailed(false);
     setIsDemoSourceOpen(false);
+  };
+
+  const handleDemoNewChat = () => {
+    demoAsk.current?.abort();
+    demoAsk.current = null;
+    setDemoLoading(false);
+    setDemoMessages([]);
+    setDemoQuestion('');
+    clearDemoSource();
     setIsDemoSidebarOpenMobile(false);
   };
 
+  useEffect(() => {
+    if (route.view !== 'demo') return;
+    void fetchDemoDocuments();
+    return () => {
+      demoDocumentRequest.current?.abort();
+      handleDemoNewChat();
+    };
+  }, [route.view]);
+
   const loadDemoPassage = async (messageId: string, citation: Citation) => {
     const reqId = ++demoPassageReqId.current;
-    setDemoSelectedCitation({ messageId, file: citation.file, page: citation.page });
+    setDemoSelectedCitation({ ...citation, messageId });
     setDemoPassageLoading(true);
+    setDemoPassageFailed(false);
     try {
       const data = await api.getPassages(citation.file, citation.page);
       if (reqId !== demoPassageReqId.current) return;
@@ -888,6 +967,7 @@ export function App({
     } catch {
       if (reqId !== demoPassageReqId.current) return;
       setDemoPassages([]);
+      setDemoPassageFailed(true);
     } finally {
       if (reqId === demoPassageReqId.current) setDemoPassageLoading(false);
     }
@@ -902,10 +982,14 @@ export function App({
 
   const executeDemoAsk = async (queryText: string) => {
     const trimmed = queryText.trim();
-    if (!trimmed || demoLoading) return;
+    if (!trimmed || demoAsk.current) return;
 
-    const userMessageId = `user-${Date.now()}`;
-    const assistantMessageId = `asst-${Date.now()}`;
+    const controller = new AbortController();
+    demoAsk.current = controller;
+    clearDemoSource();
+    const turn = ++demoTurn.current;
+    const userMessageId = `user-${turn}`;
+    const assistantMessageId = `asst-${turn}`;
 
     setDemoMessages((prev) => [
       ...prev,
@@ -918,16 +1002,18 @@ export function App({
     try {
       const res = await fetch(`${API_BASE_URL}/ask`, {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: trimmed, k: 5 }),
       });
 
       if (!res.ok) {
         const errData = typeof res.json === 'function' ? await res.json().catch(() => ({})) : {};
-        throw new Error(errData?.detail || `Server returned status ${res.status}`);
+        throw new Error(apiErrorMessage(errData?.detail, `Server returned status ${res.status}`));
       }
 
       const data: AskResponse = await res.json();
+      if (controller.signal.aborted) return;
       setDemoMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantMessageId
@@ -936,26 +1022,14 @@ export function App({
         )
       );
 
-      if (data.citations && data.citations.length > 0 && !data.abstained) {
-        if (typeof window !== 'undefined' && window.innerWidth > 768) {
-          setIsDemoSourceOpen(true);
-        }
-        loadDemoPassage(assistantMessageId, data.citations[0]);
-      } else if (
-        !data.abstained &&
-        data.conflict_detected &&
-        data.conflicts &&
-        data.conflicts.length > 0
-      ) {
-        const firstClaim = data.conflicts[0]?.claims?.[0];
-        if (firstClaim) {
-          if (typeof window !== 'undefined' && window.innerWidth > 768) {
-            setIsDemoSourceOpen(true);
-          }
-          loadDemoPassage(assistantMessageId, { file: firstClaim.file, page: firstClaim.page });
-        }
+      const first = data.citations?.[0] ?? (data.conflict_detected ? data.conflicts?.[0]?.claims?.[0] : undefined);
+      if (first && !data.abstained && window.innerWidth > 768) {
+        setIsDemoSourceOpen(true);
+        void loadDemoPassage(assistantMessageId, first);
       }
     } catch (err: any) {
+      if (controller.signal.aborted) return;
+      setDemoQuestion((current) => current || trimmed);
       setDemoMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantMessageId
@@ -964,7 +1038,10 @@ export function App({
         )
       );
     } finally {
-      setDemoLoading(false);
+      if (demoAsk.current === controller) {
+        demoAsk.current = null;
+        setDemoLoading(false);
+      }
     }
   };
 
@@ -988,7 +1065,7 @@ export function App({
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData?.detail || 'Upload failed');
+        throw new Error(apiErrorMessage(errData?.detail, 'Upload failed'));
       }
       const data = await res.json();
       setDemoUploadMsg(`Successfully uploaded ${data.file_name}: stored ${data.chunks_stored} chunk(s).`);
@@ -1049,6 +1126,8 @@ export function App({
 
           <Sidebar
             documents={demoDocuments}
+            documentStatus={demoDocumentStatus}
+            onRetryDocuments={fetchDemoDocuments}
             isDemoMode={true}
             onNewChat={handleDemoNewChat}
             onUpload={handleDemoUpload}
@@ -1068,6 +1147,7 @@ export function App({
                   className="btn-icon mobile-menu-btn"
                   onClick={() => setIsDemoSidebarOpenMobile(true)}
                   aria-label="Open sidebar menu"
+                  aria-expanded={isDemoSidebarOpenMobile}
                 >
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <line x1="3" y1="12" x2="21" y2="12" />
@@ -1130,15 +1210,15 @@ export function App({
                       type="button"
                       className="starter-chip-btn"
                       onClick={() => {
-                        setDemoQuestion('Do the syllabi disagree on any policies or dates?');
-                        executeDemoAsk('Do the syllabi disagree on any policies or dates?');
+                        executeDemoAsk('What is the midterm examination date according to the syllabus and the announcement?');
                       }}
                     >
-                      Do the syllabi disagree?
+                      Midterm date change
                     </button>
                   </div>
                   <Composer
                     question={demoQuestion}
+                    placeholder="Ask about this course…"
                     setQuestion={setDemoQuestion}
                     onSubmit={(e) => {
                       e.preventDefault();
@@ -1182,6 +1262,7 @@ export function App({
                 </main>
                 <Composer
                   question={demoQuestion}
+                  placeholder="Ask about this course…"
                   setQuestion={setDemoQuestion}
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -1193,11 +1274,16 @@ export function App({
             )}
           </div>
 
+          {isDemoSourceOpen && demoPassageIsSheet && (
+            <div className="sidebar-overlay" aria-hidden="true" onClick={clearDemoSource} />
+          )}
           <SourcePanel
+            modal={demoPassageIsSheet}
             selectedCitation={demoSelectedCitation}
             citations={demoActiveCitations}
             passages={demoPassages}
             passageLoading={demoPassageLoading}
+            passageFailed={demoPassageFailed}
             retrieved={demoActiveRetrieved as any}
             onSelectCitation={(cit) => {
               const targetMsgId = demoSelectedCitation?.messageId || demoActiveMessage?.id;
@@ -1205,10 +1291,7 @@ export function App({
                 handleDemoSelectCitation(cit, targetMsgId);
               }
             }}
-            onClose={() => {
-              setIsDemoSourceOpen(false);
-              setDemoSelectedCitation(null);
-            }}
+            onClose={clearDemoSource}
             isOpen={isDemoSourceOpen}
           />
         </div>
@@ -1243,6 +1326,7 @@ export function App({
             /* Selected Notebook Workspace View */
             <SubjectWorkspaceView
               key={activeSubject.id}
+              saveBeforeLeave={saveBeforeLeave}
               subject={activeSubject}
               sources={sources}
               conversations={conversations}

@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useModalFocus } from '../useModalFocus';
-import { exportAllNotes } from '../exportNotes';
 import { getReadingFont, setReadingFont, ReadingFont } from '../readingFont';
 import { shortcutLabel } from '../commandPalette';
+import { AnswerDepth, depthOption, depths } from '../answerDepth';
 
 const svgProps = {
   width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
@@ -65,7 +65,9 @@ const HeaderMenu: React.FC<{
   );
 };
 
-const Confirm: React.FC<{ title: string; body: string; action: string; onConfirm: () => void; onCancel: () => void }> = ({ title, body, action, onConfirm, onCancel }) => {
+const Confirm: React.FC<{
+  title: string; body: string; action: string; onConfirm: () => void; onCancel: () => void; danger?: boolean;
+}> = ({ title, body, action, onConfirm, onCancel, danger = true }) => {
   const ref = useModalFocus<HTMLDivElement>(true, onCancel);
   return createPortal(
     <div className="modal-backdrop" onClick={onCancel}>
@@ -74,7 +76,7 @@ const Confirm: React.FC<{ title: string; body: string; action: string; onConfirm
         <div className="modal-body-p">{body}</div>
         <div className="modal-actions">
           <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
-          <button type="button" className="btn btn-danger" onClick={onConfirm}>{action}</button>
+          <button type="button" className={danger ? 'btn btn-danger' : 'btn btn-primary'} onClick={onConfirm}>{action}</button>
         </div>
       </div>
     </div>, document.body);
@@ -102,26 +104,47 @@ const ShortcutsDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
 export interface WorkspaceHeaderMenusProps {
   hasChat: boolean;
-  answerDepth: 'concise' | 'detailed';
-  onAnswerDepth: (depth: 'concise' | 'detailed') => void;
+  answerDepth: AnswerDepth;
+  onAnswerDepth: (depth: AnswerDepth) => void;
   onConfigureChat: () => void;
   onCustomize: () => void;
   onRetrievalAnalytics: () => void;
   onExportNotes: () => void;
+  onExportWorkspace: () => Promise<boolean>;
   onClearChat?: () => Promise<void> | void;
   onResetWorkspace?: () => Promise<void> | void;
 }
 
 export const WorkspaceHeaderMenus: React.FC<WorkspaceHeaderMenusProps> = ({
-  hasChat, answerDepth, onAnswerDepth, onConfigureChat, onCustomize, onRetrievalAnalytics, onExportNotes, onClearChat, onResetWorkspace,
+  hasChat, answerDepth, onAnswerDepth, onConfigureChat, onCustomize, onRetrievalAnalytics, onExportNotes,
+  onExportWorkspace, onClearChat, onResetWorkspace,
 }) => {
   const [font, setFont] = useState<ReadingFont>(getReadingFont);
   const [dialog, setDialog] = useState<null | 'clear' | 'reset' | 'help'>(null);
   const close = () => setDialog(null);
+  const [exporting, setExporting] = useState(false);
+  const currentDepth = depthOption(answerDepth);
+  const nextDepth = depths[(depths.indexOf(currentDepth) + 1) % depths.length];
+  const [exportError, setExportError] = useState<{ all: boolean; message: string } | null>(null);
+  const startExport = async (all: boolean) => {
+    if (exporting) return;
+    setExporting(true);
+    setExportError(null);
+    try {
+      if (!all) onExportNotes();
+      else if (!await onExportWorkspace()) {
+        setExportError({ all, message: 'Save the latest edit first or export this notebook from Notebook actions.' });
+      }
+    } catch {
+      setExportError({ all, message: 'Check your connection and browser download settings, then try again.' });
+    } finally {
+      setExporting(false);
+    }
+  };
   const row = (icon: React.ReactNode, text: React.ReactNode, onClick: () => void, o: { disabled?: boolean; danger?: boolean; value?: string } = {}) => (
     <button type="button" role="menuitem" className={`header-menu-item${o.danger ? ' is-danger' : ''}`} disabled={o.disabled} onClick={onClick}>
       {icon}<span className="header-menu-text">{text}</span>
-      {o.value && <span className="header-menu-value" aria-hidden="true">{o.value}</span>}
+      {o.value && <span className="header-menu-value">{o.value}</span>}
     </button>
   );
   return (
@@ -131,7 +154,7 @@ export const WorkspaceHeaderMenus: React.FC<WorkspaceHeaderMenusProps> = ({
           {row(Icon.sliders, 'Configure chat', () => { done(); onConfigureChat(); })}
           {row(Icon.pencil, 'Customize notebook', () => { done(); onCustomize(); })}
           {row(Icon.activity, 'Retrieval analytics', () => { done(); onRetrievalAnalytics(); })}
-          {row(Icon.download, 'Export notes', () => { done(); onExportNotes(); })}
+          {row(Icon.download, 'Export notes', () => { done(); void startExport(false); }, { disabled: exporting })}
           <div className="header-menu-divider" role="separator" />
           {row(Icon.trash, <><span>Delete chat history</span><small>Chat history is private to you.</small></>,
             () => { done(); setDialog('clear'); }, { disabled: !hasChat || !onClearChat })}
@@ -141,20 +164,23 @@ export const WorkspaceHeaderMenus: React.FC<WorkspaceHeaderMenusProps> = ({
         {(done) => (<>
           {row(Icon.type, 'Reading font', () => { const next = font === 'sans' ? 'serif' : 'sans'; setFont(next); setReadingFont(next); },
             { value: font === 'sans' ? 'Sans' : 'Serif' })}
-          {row(Icon.sliders, 'Answer depth', () => onAnswerDepth(answerDepth === 'concise' ? 'detailed' : 'concise'),
-            { value: answerDepth === 'concise' ? 'Concise' : 'Detailed' })}
+          {row(Icon.sliders, 'Answer depth', () => onAnswerDepth(nextDepth.value), { value: currentDepth.label })}
           {row(Icon.help, 'Help & shortcuts', () => { done(); setDialog('help'); })}
-          {row(Icon.download, 'Export notes', () => { done(); void exportAllNotes().catch(() => undefined); })}
+          {row(Icon.download, exporting ? 'Preparing export…' : 'Export all notes', () => { done(); void startExport(true); }, { disabled: exporting })}
           <div className="header-menu-divider" role="separator" />
           {row(Icon.reset, 'Reset workspace', () => { done(); setDialog('reset'); }, { danger: true, disabled: !onResetWorkspace })}
         </>)}
       </HeaderMenu>
+      {exportError && (
+        <Confirm title="Could not export notes" body={exportError.message} action="Try again" danger={false}
+          onCancel={() => setExportError(null)} onConfirm={() => { void startExport(exportError.all); }} />
+      )}
       {dialog === 'clear' && (
         <Confirm title="Delete chat history?" body="This removes every question and answer in this chat. Notes and sources are kept. This cannot be undone."
           action="Delete history" onCancel={close} onConfirm={() => { close(); void onClearChat?.(); }} />
       )}
       {dialog === 'reset' && (
-        <Confirm title="Reset Workspace?" body="Start a new guest workspace? This creates a fresh workspace for this browser, clearing all local notebooks, documents, and notes."
+        <Confirm title="Reset Workspace?" body="Start a new guest workspace? This browser will lose access to your current notebooks, sources, chats and notes. Export your notes first if you want to keep a copy."
           action="Reset Workspace" onCancel={close} onConfirm={() => { close(); void onResetWorkspace?.(); }} />
       )}
       {dialog === 'help' && <ShortcutsDialog onClose={close} />}

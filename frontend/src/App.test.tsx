@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import App from './App';
 import { setToken } from './api';
 import { renderFormattedAnswer } from './components/AssistantMessage';
@@ -14,6 +14,37 @@ describe('NotebookSpace UI', () => {
   afterEach(() => {
     setToken(null);
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('on phones, waits to load citations and returns keyboard focus after closing either panel', async () => {
+    vi.stubGlobal('innerWidth', 390);
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.startsWith('(max-width:'), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    const load = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const data = String(url).endsWith('/ask')
+        ? { answer: 'Wednesday', citations: [{ file: 'class.pdf', page: 1 }], conflicts: [], retrieved: [] }
+        : [];
+      return { ok: true, json: async () => data } as Response;
+    });
+    render(<App />);
+    const menu = screen.getByRole('button', { name: 'Open sidebar menu' });
+    menu.focus();
+    fireEvent.click(menu);
+    expect(screen.getByRole('button', { name: 'Close sidebar' })).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(menu).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'Lecture room' }));
+    const cite = await screen.findByTestId('citation-chip-0');
+    expect(load.mock.calls.some(([url]) => String(url).includes('/passages'))).toBe(false);
+    cite.focus();
+    fireEvent.click(cite);
+    expect(await screen.findByTestId('passage-content')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Close source panel' })).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(cite).toHaveFocus();
+    expect(screen.queryByTestId('passage-pane')).toBeNull();
   });
 
   it('renders normal answer and citation chips', async () => {
@@ -66,6 +97,29 @@ describe('NotebookSpace UI', () => {
 
     expect(screen.getByText(/Office hours are held on Wednesdays/i)).toBeInTheDocument();
     expect(screen.getByTestId('citation-chip-0')).toHaveTextContent('syllabus.pdf p.2');
+  });
+
+  it('lets the visitor reload a failed demo passage without generating another answer', async () => {
+    let asks = 0;
+    let reads = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('/ask')) {
+        asks++;
+        return { ok: true, json: async () => ({
+          answer: 'Wednesday.', citations: [{ file: 'syllabus.pdf', page: 1 }], conflicts: [], retrieved: [],
+        }) } as Response;
+      }
+      if (String(url).includes('/passages')) {
+        if (++reads === 1) return { ok: false, status: 503, json: async () => ({}) } as Response;
+        return { ok: true, json: async () => [{ text: 'Wednesday afternoon.', page_number: 1 }] } as Response;
+      }
+      return { ok: true, json: async () => [] } as Response;
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Lecture room' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry loading page' }));
+    expect(await screen.findByText('Wednesday afternoon.')).toBeInTheDocument();
+    expect(asks).toBe(1);
   });
 
   it('renders abstention state with plain explanation and what was searched', async () => {
@@ -205,6 +259,7 @@ describe('NotebookSpace UI', () => {
     });
 
     expect(screen.getByRole('alert')).toHaveTextContent(/Server returned status 500/i);
+    expect(screen.getByRole('textbox', { name: /Ask a question/i })).toHaveValue('Trigger an error?');
   });
 
   it('renders rate limit detail message when /ask returns 429 with detail', async () => {
@@ -388,6 +443,43 @@ describe('NotebookSpace UI', () => {
 
     expect(screen.queryByText(/Stale syllabus text/)).not.toBeInTheDocument();
     expect(screen.getByTestId('passage-pane')).toHaveTextContent('grading.pdf • Page 3');
+  });
+
+  it('lets a new demo chat ask immediately and ignores an old answer even if its fetch resolves late', async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    let asks = 0;
+    const reply = (answer: string, citations: { file: string; page: number }[] = []) =>
+      ({ ok: true, json: async () => ({ answer, citations, abstained: false, conflicts: [], retrieved: [] }) } as Response);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('/ask')) return ++asks === 1 ? pending : reply('New answer');
+      return { ok: true, json: async () => [] } as Response;
+    });
+    render(<App />);
+    const input = () => screen.getByRole('textbox', { name: /Ask a question/i });
+    const send = () => fireEvent.click(screen.getByRole('button', { name: /Ask Question/i }));
+    fireEvent.change(input(), { target: { value: 'Old question' } });
+    send();
+    fireEvent.click(screen.getByRole('button', { name: /New chat/i }));
+    expect(input()).toBeEnabled();
+    fireEvent.change(input(), { target: { value: 'New question' } });
+    send();
+    expect(await screen.findByText('New answer')).toBeInTheDocument();
+    await act(async () => finish(reply('Stale answer', [{ file: 'stale.pdf', page: 8 }])));
+    expect(screen.queryByText('Stale answer')).toBeNull();
+    expect(fetchSpy.mock.calls.some(([url]) => String(url).includes('/passages'))).toBe(false);
+  });
+
+  it('distinguishes a failed document list from an empty demo and lets the user retry', async () => {
+    let attempts = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('/documents') && ++attempts === 1) return { ok: false, status: 503 } as Response;
+      return { ok: true, json: async () => [{ file_name: 'sample.pdf', page_count: 2 }] } as Response;
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /retry loading documents/i }));
+    expect(await screen.findByText('sample.pdf')).toBeVisible();
+    expect(screen.queryByText(/could not load documents/i)).toBeNull();
   });
 
   it('clears the thread when New chat is clicked', async () => {
@@ -574,7 +666,7 @@ describe('NotebookSpace UI', () => {
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Grade breakdown' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Lecture room' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Do the syllabi disagree?' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Midterm date change' })).toBeInTheDocument();
     expect(screen.getAllByText('NotebookSpace').length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/Independent student project/)).toBeNull();
   });

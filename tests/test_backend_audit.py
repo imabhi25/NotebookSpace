@@ -90,6 +90,50 @@ def test_wrong_notebook_cannot_edit_or_delete_a_note(nb):
     assert note["title"] == "SYNTHETIC note"
 
 
+def test_notebook_optional_fields_can_be_cleared_or_left_unchanged(nb):
+    url = f"/subjects/{nb['sid']}"
+    data = {"course_code": "TEST 101", "description": "Previous term"}
+    assert client.put(url, headers=nb["h"], json=data).status_code == 200
+    renamed = client.put(url, headers=nb["h"], json={"name": "Renamed"}).json()
+    assert all(renamed[k] == v for k, v in data.items())
+    cleared = client.put(url, headers=nb["h"], json={"course_code": "", "description": "  "}).json()
+    assert cleared["name"] == "Renamed"
+    assert cleared["course_code"] is None and cleared["description"] is None
+
+
+def test_recent_notebooks_follow_real_edits_but_not_a_replayed_save(nb):
+    h, base = nb["h"], f"/subjects/{nb['sid']}"
+
+    def recent():
+        return [(s["id"], s["updated_at"]) for s in client.get("/subjects", headers=h).json()]
+
+    def check_write(method, path, **kwargs):
+        before = dict(recent())[nb["sid"]]
+        response = client.request(method, base + path, headers=h, **kwargs)
+        assert response.status_code == 200
+        first_id, last_edit = recent()[0]
+        assert first_id == nb["sid"] and last_edit > before
+        assert client.get(base, headers=h).json()["updated_at"] == last_edit
+        return response.json()
+
+    client.put(f"/subjects/{nb['other_sid']}", headers=h, json={"name": "Most recent"})
+    assert recent()[0][0] == nb["other_sid"]
+    draft = {"title": "A reminder", "content": "Bring handout", "request_id": str(uuid.uuid4())}
+    note = check_write("POST", "/notes", json=draft)
+    saved = recent()
+    assert client.post(base + "/notes", headers=h, json=draft).json()["id"] == note["id"]
+    assert recent() == saved
+    updated = check_write("PUT", f"/notes/{note['id']}", json={"content": "Read handout"})
+    assert updated["title"] == draft["title"]
+    check_write("DELETE", f"/notes/{note['id']}")
+    check_write("PUT", f"/sources/{nb['src']}", json={"title": "Revised label"})
+    conversation = f"/conversations/{nb['conv']}"
+    check_write("PUT", conversation, json={"title": "Planning"})
+    check_write("POST", conversation + "/messages", json={"question": "Review", "selected_source_ids": []})
+    check_write("DELETE", conversation + "/messages")
+    check_write("DELETE", conversation)
+
+
 def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
     url = f"/subjects/{nb['sid']}/notes"
     data = {"request_id": str(uuid.uuid4()), "title": "Same title", "content": "First"}
@@ -205,6 +249,95 @@ def test_oversized_page_stops_downloading_at_the_limit(monkeypatch):
     with pytest.raises(ValueError, match="5 MB"):
         parsers.fetch_and_parse_url("https://example.org/huge")
     assert pulled["n"] <= 6
+
+
+def test_lost_chat_response_and_repeat_questions_are_different_turns(nb):
+    base = f"/subjects/{nb['sid']}/conversations/{nb['conv']}"
+    url, h = base + "/messages", nb["h"]
+    body = {"question": "Same wording?", "selected_source_ids": [], "request_id": str(uuid.uuid4())}
+    first = client.post(url, headers=h, json=body).json()
+    replay = client.post(url, headers=h, json=body)
+    assert replay.status_code == 200 and replay.json()["id"] == first["id"]
+    changed = {**body, "question": "Another question?"}
+    assert client.post(url, headers=h, json=changed).status_code == 409
+    # If the first transmission never arrived, a retry with a fresh request
+    # must not replace an earlier question with identical text.
+    second = {**body, "request_id": str(uuid.uuid4()), "is_retry": True, "retry_message_id": "error-local"}
+    next_answer = client.post(url, headers=h, json=second).json()
+    rows = client.get(url, headers=h).json()
+    assert len(rows) == 4 and rows[1]["id"] == first["id"] and rows[3]["id"] == next_answer["id"]
+    assert rows[0]["id"] == first["question_id"] and rows[2]["id"] == next_answer["question_id"]
+    turn = f"{base}/turns/{body['request_id']}"
+    assert client.delete(turn.replace(nb['sid'], nb['other_sid']), headers=h).status_code == 404
+    assert client.delete(turn, headers=h).json() == {"deleted": 2}
+    assert client.delete(turn, headers=h).json() == {"deleted": 0}
+    assert [m["id"] for m in client.get(url, headers=h).json()] == [m["id"] for m in rows[2:]]
+
+
+def test_stopping_an_inflight_turn_survives_reload_and_blocks_a_late_reply(nb):
+    from db.notebook_store import TurnChangedError, question_id_for_request, save_message
+
+    uid = client.get("/auth/me", headers=nb["h"]).json()["id"]
+    request_id = uuid.uuid4()
+    base = f"/subjects/{nb['sid']}/conversations/{nb['conv']}"
+    turn = f"{base}/turns/{request_id}"
+    kw = {"user_id": uid, "conversation_id": nb["conv"]}
+    q = save_message(**kw, role="user", content="Stop this turn", request_id=request_id)
+    assert q["id"] == str(question_id_for_request(nb["conv"], request_id))
+    followup = save_message(**kw, role="user", content="Next turn")
+    a = save_message(**kw, role="assistant", content="Next answer", reply_to_id=followup["id"])
+    result = client.post(turn + "/stop", headers=nb["h"])
+    assert result.status_code == 200 and result.json()["abstain_reason"] == "stopped"
+    assert client.post(turn + "/stop", headers=nb["h"]).json()["id"] == result.json()["id"]
+    with pytest.raises(TurnChangedError):
+        save_message(**kw, role="assistant", content="Late reply", reply_to_id=q["id"])
+    rows = client.get(base + "/messages", headers=nb["h"]).json()
+    assert [m["id"] for m in rows] == [q["id"], result.json()["id"], followup["id"], a["id"]]
+    assert client.delete(turn, headers=nb["h"]).json()["deleted"] == 2
+    assert client.post(turn + "/stop", headers=nb["h"]).status_code == 404
+
+
+def test_replay_does_not_start_another_call_and_stop_wins_while_generating(nb, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from answering.llm import LLMResponse
+
+    generating, finish = Event(), Event()
+    calls = []
+
+    class SlowProvider:
+        model = "test"
+
+        def generate(self, system, user):
+            calls.append("generate")
+            generating.set()
+            assert finish.wait(15)
+            return LLMResponse('{"supported":true,"answer":"Later answer","citations":[]}', 1, 1, 0.2)
+
+    monkeypatch.setattr("answering.notebook_answer.get_llm_client", lambda: SlowProvider())
+    h = nb["h"]
+    base = f"/subjects/{nb['sid']}/conversations/{nb['conv']}"
+    data = {"question": "What are heaps?", "selected_source_ids": [nb["src"]], "request_id": str(uuid.uuid4())}
+    url = base + "/messages"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        original = pool.submit(client.post, url, headers=h, json=data)
+        try:
+            assert generating.wait(10)
+            assert client.post(url, headers=h, json=data).status_code == 409
+            stop = client.post(f"{base}/turns/{data['request_id']}/stop", headers=h)
+            assert stop.json()["abstain_reason"] == "stopped"
+        finally:
+            finish.set()
+        assert original.result(timeout=10).status_code == 409
+    assert len(calls) == 1
+    saved = client.get(url, headers=h).json()
+    assert len(saved) == 2 and saved[1]["id"] == stop.json()["id"]
+    assert client.post(url, headers=h, json=data).json()["abstain_reason"] == "stopped"
+    retry = client.post(url, headers=h, json={**data, "is_retry": True})
+    assert retry.json()["content"] == "Later answer" and len(calls) == 2
+    assert len(client.get(url, headers=h).json()) == 2
+    # A delayed stop must not delete the completed answer.
+    assert client.post(f"{base}/turns/{data['request_id']}/stop", headers=h).json()["id"] == retry.json()["id"]
 
 
 def test_clear_is_scoped_atomic_and_independent_of_question_limits(nb):

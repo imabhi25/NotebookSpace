@@ -155,6 +155,26 @@ describe('CrossSourceCheck', () => {
 });
 
 describe('crossSourceCheck: one source arriving with and without an id', () => {
+  it('keeps distinct saved source IDs separate even if their filenames match', () => {
+    const c = crossSourceCheck({
+      ...base,
+      citations: [base.citations[0], { file: 'syllabus.pdf', page: 2, source_id: 'b' }],
+      retrieved: [...base.retrieved, { file_name: 'syllabus.pdf', source_id: 'b', page_number: 2, text: 'New late policy.' }],
+    });
+    expect(c?.sources.map((s) => s.open.source_id)).toEqual(['a', 'b']);
+    expect(c?.sources[1].excerpt).toBe('New late policy.');
+  });
+
+  it('only quotes the cited page and version when the saved excerpt is missing', () => {
+    const c = crossSourceCheck({
+      ...base, citations: [{ file: 'syllabus.pdf', source_id: 'a', source_version: 1, page: 1 },
+        { file: 'other', source_id: 'b', page: 3, source_version: 2 }],
+      retrieved: [...base.retrieved, { file: 'other', source_id: 'b', page: 3, source_version: 1, text: 'Obsolete.' }],
+    })!;
+    expect(c.sources[0].excerpt).toBe('Welcome.');
+    expect(c.sources[1].excerpt).toBe('');
+  });
+
   it('does not split a source into two cards when a conflict claim lacks the source id', () => {
     const c = crossSourceCheck({
       ...base, citations: [base.citations[0], { file: 'announcement_week4.md', page: 1, source_id: 'b' }], conflict_detected: true,

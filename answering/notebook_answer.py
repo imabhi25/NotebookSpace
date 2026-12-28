@@ -2,16 +2,18 @@ from collections import defaultdict
 import json
 import logging
 import os
-from pathlib import Path
+import re
 import time
 from typing import Any
 from uuid import UUID
 
 import copy
 
+from answering.citations import citation_page, inline_citations, match_passage
 from answering.llm import BaseCachedLLMClient, LLMClient, LLMServiceError, get_llm_client, with_question_budget
 from db.notebook_store import (
     TurnChangedError,
+    question_id_for_request,
     search_scoped,
     save_message,
     get_messages_for_conversation,
@@ -167,6 +169,7 @@ def answer_notebook_question(
     db_url: str | None = None,
     is_retry: bool = False,
     retry_message_id: str | None = None,
+    request_id: UUID | None = None,
 ) -> dict[str, Any]:
     start_time = time.perf_counter()
     settings = settings or {}
@@ -175,7 +178,24 @@ def answer_notebook_question(
     history = get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id, db_url=db_url)
     replaced = None
     question_row = None
-    if is_retry:
+    if request_id and not retry_message_id:
+        question_id = str(question_id_for_request(conversation_id, request_id))
+        idx = next((i for i, m in enumerate(history) if str(m["id"]) == question_id), None)
+        if idx is not None:
+            question_row = history[idx]
+            if question_row["role"] != "user" or question_row["content"] != question:
+                raise TurnChangedError
+            following = history[idx + 1] if idx + 1 < len(history) else None
+            if following and following["role"] == "assistant":
+                if not is_retry:
+                    return {**following, "question_id": question_id}
+                replaced = following
+            elif not is_retry:
+                # The first attempt is still generating. Never start two model
+                # calls for a duplicate network submission.
+                raise TurnChangedError
+            history = history[:idx]
+    elif is_retry:
         # Keep the old answer until its replacement can commit. A retry in the
         # middle of a thread must not see the answer itself or any later turns.
         target = next((i for i, m in enumerate(history) if str(m["id"]) == retry_message_id), None)
@@ -199,6 +219,7 @@ def answer_notebook_question(
     if question_row is None:
         question_row = save_message(
             user_id=user_id, conversation_id=conversation_id, role="user", content=question, db_url=db_url,
+            request_id=request_id,
         )
 
     def persist(**kwargs):
@@ -210,7 +231,10 @@ def answer_notebook_question(
                     raise RetryUnavailable(kwargs["content"])
             kwargs["created_at"] = replaced["created_at"]
             kwargs["replace_message_id"] = str(replaced["id"])
-        return save_message(reply_to_id=question_row.get("id"), **kwargs)
+        answer = save_message(reply_to_id=question_row.get("id"), **kwargs)
+        if request_id:
+            return {**answer, "question_id": question_row["id"]}
+        return answer
 
     # Resolve the current selection against this notebook before using prior
     # passages. Deleted, failed and superseded versions are never evidence.
@@ -498,43 +522,9 @@ def answer_notebook_question(
         )
 
     # 6. Validate Citations Server-Side
-    # Helper to match citations/claims against retrieved passages flexibly (by ID, title, filename)
-    def match_retrieved_passage(file_str: str, page_num: int) -> dict[str, Any] | None:
-        target_name = Path(str(file_str).strip()).name.lower()
-        target_raw = str(file_str).strip().lower()
-
-        for r in retrieved:
-            r_page = int(r.get("page_number", r.get("page", 0)))
-            if r_page != page_num:
-                continue
-
-            # 1. Match by stable source_id directly
-            r_src_id = str(r.get("source_id", "")).lower()
-            if r_src_id and (r_src_id == target_raw or r_src_id == target_name):
-                return r
-
-            # 2. Match by file_name, title, or alias
-            r_file = Path(str(r.get("file_name", ""))).name.lower()
-            r_title = Path(str(r.get("title", ""))).name.lower()
-            r_alias = Path(str(r.get("file", ""))).name.lower()
-            r_title_raw = str(r.get("title", "")).strip().lower()
-
-            if target_name in (r_file, r_title, r_alias) or target_raw in (r_file, r_title, r_alias, r_title_raw):
-                return r
-
-            # 3. Match by file stem (without extension)
-            if Path(target_name).stem in (Path(r_file).stem, Path(r_title).stem, Path(r_alias).stem):
-                return r
-
-        return None
-
-    # Also extract bracketed citations from answer text [file p.N] if raw_citations missed them
-    import re
-    # Provider JSON occasionally includes nulls or non-numeric pages. Collect
-    # inline references as well, then validate and deduplicate once by source ID.
+    # Provider JSON may omit references or contain invalid page values.
     raw_citations = list(raw_citations) if isinstance(raw_citations, list) else []
-    for m in re.finditer(r'\[([^\]\n]{1,512}?)\s+p(?:age|\.)?\s*(\d{1,9})\]', raw_answer, re.IGNORECASE):
-        raw_citations.append({"file": m.group(1).strip(), "page": int(m.group(2))})
+    raw_citations.extend(inline_citations(raw_answer))
 
     top_chunk_score = max(
         (float(r.get("similarity_score", r.get("score", 0.0))) for r in retrieved),
@@ -563,12 +553,11 @@ def answer_notebook_question(
         for cit in raw_citations:
             if not isinstance(cit, dict) or not isinstance(cit.get("file"), str) or not cit["file"].strip():
                 continue
-            page_text = str(cit.get("page", "")).strip()
-            if not re.fullmatch(r"[0-9]{1,9}", page_text):
+            cit_page = citation_page(cit.get("page"))
+            if cit_page is None:
                 continue
-            cit_page = int(page_text)
 
-            match_r = match_retrieved_passage(str(cit["file"]), cit_page)
+            match_r = match_passage(retrieved, str(cit["file"]), cit_page)
             if match_r is not None:
                 # Filter out low-relevance noise chunks
                 if is_noise_chunk(match_r):
@@ -590,9 +579,9 @@ def answer_notebook_question(
                     "excerpt": match_r.get("text", "")[:250],
                 })
 
-    # The model drew on the materials but did not use a formal citation tag we could match: attach the
-    # top retrieved passage so the Citations panel still shows what the answer was grounded in.
-    if supported and not validated_citations and retrieved:
+    # For an untagged overview, offer the top passage. Never replace an
+    # explicit but unavailable source or page with evidence from another one.
+    if supported and not raw_citations and retrieved:
         top = max(retrieved, key=lambda r: r.get("similarity_score", r.get("score", 0.0)))
         source_id_str = str(top.get("source_id")) if top.get("source_id") else None
         file_name_val = top.get("title") or top.get("file_name") or "source"
@@ -626,16 +615,15 @@ def answer_notebook_question(
             for claim in claims:
                 if not isinstance(claim, dict) or "file" not in claim or "page" not in claim or "value" not in claim:
                     continue
-                page_text = str(claim["page"]).strip()
-                if not re.fullmatch(r"[0-9]{1,9}", page_text) or not isinstance(claim["file"], str):
+                c_page = citation_page(claim["page"])
+                if c_page is None or not isinstance(claim["file"], str):
                     continue
-                c_page = int(page_text)
                 c_val = str(claim["value"]).strip() if claim["value"] is not None else ""
 
                 if not c_val:
                     continue
 
-                match_r = match_retrieved_passage(str(claim["file"]), c_page)
+                match_r = match_passage(retrieved, str(claim["file"]), c_page)
                 if match_r is None:
                     continue
 

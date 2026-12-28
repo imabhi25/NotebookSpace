@@ -129,38 +129,56 @@ export function crossSourceCheck(
   if (msg.abstained) return null;
   const conflicts = msg.conflict_detected && msg.conflicts ? msg.conflicts.filter((c) => c.claims?.length) : [];
   const entries = new Map<string, CrossSourceEntry>();
-  const keyOf = (file: string, sourceId?: string | null) => (sourceId ? `id:${sourceId}` : `name:${normalizeFileName(file)}`);
+  // Older claims can lack an ID. Only infer one when the filename has a
+  // single owner in the saved evidence, independent of the order of the rows.
+  const idsByName = new Map<string, string | null>();
+  const remember = (file: string, id?: string | null) => {
+    if (!id || !file) return;
+    const name = normalizeFileName(file);
+    const previous = idsByName.get(name);
+    idsByName.set(name, previous === undefined || previous === id ? id : null);
+  };
+  for (const c of msg.citations ?? []) remember(c.file, c.source_id);
+  for (const claim of conflicts.flatMap((c) => c.claims)) remember(claim.file, claim.source_id);
+  for (const r of msg.retrieved ?? []) remember(r.file || r.file_name || '', r.source_id);
 
-  const retrievedText = (file: string): string => {
-    const hit = (msg.retrieved ?? []).find((r) => normalizeFileName(r.file || r.file_name || '') === normalizeFileName(file));
+  const retrievedText = (entry: CrossSourceEntry, page: number): string => {
+    const hit = (msg.retrieved ?? []).find((r) => {
+      if ((r.page ?? r.page_number) !== page) return false;
+      if (entry.version && r.source_version && entry.version !== r.source_version) return false;
+      const id = entry.open.source_id;
+      if (id && r.source_id) return id === r.source_id;
+      const name = normalizeFileName(entry.file);
+      return idsByName.get(name) !== null && normalizeFileName(r.file || r.file_name) === name;
+    });
     return hit ? (hit.text || hit.chunk_text || '') : '';
   };
-  const entry = (file: string, sourceId?: string | null, version?: number, title?: string | null): CrossSourceEntry => {
-    // The same source can arrive with an id (a citation) and without one (a conflict claim): match on either.
+  const entry = (file: string, page: number, sourceId?: string | null, version?: number, title?: string | null): CrossSourceEntry => {
     const name = normalizeFileName(file);
-    let e = [...entries.values()].find((x) => (sourceId && x.key === `id:${sourceId}`) || normalizeFileName(x.file) === name);
+    const id = sourceId || idsByName.get(name);
+    const key = id ? `id:${id}` : `name:${name}`;
+    let e = entries.get(key);
     if (!e) {
-      const key = keyOf(file, sourceId);
-      e = { key, file, title: title || file, pages: [], version, excerpt: '', claims: [], open: { file, page: 1, source_id: sourceId, source_version: version } };
+      e = { key, file, title: title || file, pages: [], version, excerpt: '', claims: [], open: { file, page, source_id: id, source_version: version } };
       entries.set(key, e);
     }
     return e;
   };
 
   for (const c of msg.citations ?? []) {
-    const e = entry(c.file, c.source_id, c.source_version, c.title);
+    const e = entry(c.file, c.page, c.source_id, c.source_version, c.title);
     if (!e.pages.includes(c.page)) e.pages.push(c.page);
     if (!e.excerpt) {
-      e.excerpt = clip(c.excerpt || retrievedText(c.file));
-      e.open = { file: c.file, page: c.page, source_id: c.source_id, source_version: c.source_version };
+      e.excerpt = clip(c.excerpt || retrievedText(e, c.page));
+      e.open = { ...e.open, file: c.file, page: c.page };
     }
   }
   for (const conflict of conflicts) {
     for (const claim of conflict.claims) {
-      const e = entry(claim.file, claim.source_id, claim.source_version);
+      const e = entry(claim.file, claim.page, claim.source_id, claim.source_version);
       if (!e.pages.includes(claim.page)) e.pages.push(claim.page);
       e.claims.push({ value: claim.value, page: claim.page, topic: conflict.topic });
-      if (!e.excerpt) e.excerpt = clip(retrievedText(claim.file));
+      if (!e.excerpt) e.excerpt = clip(retrievedText(e, claim.page));
     }
   }
 

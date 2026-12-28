@@ -27,6 +27,7 @@ describe('Workspace settings', () => {
     render(<DashboardView {...dashboardProps} onCreateSubject={onCreateSubject} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Workspace settings' }));
+    expect(screen.getByRole('radio', { name: 'Balanced' })).toHaveAttribute('aria-checked', 'true');
     fireEvent.click(screen.getByRole('radio', { name: 'Detailed' }));
     fireEvent.click(screen.getByRole('radio', { name: 'Concise' }));
     expect(readDefaultResponseSettings()).toEqual({ response_length: 'concise', response_style: 'general' });
@@ -51,6 +52,17 @@ describe('Workspace settings', () => {
     fireEvent.submit(screen.getByLabelText(/Notebook Name/i).closest('form')!);
     await waitFor(() => expect(onCreateSubject).toHaveBeenCalled());
     expect(onCreateSubject.mock.calls[0][0]).not.toHaveProperty('settings');
+  });
+
+  it('keeps the selected default in this tab when browser storage rejects a write', () => {
+    render(<SettingsPanel onClose={noop} onRequestReset={noop} />);
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Storage blocked'); });
+    fireEvent.click(screen.getByRole('radio', { name: 'Detailed' }));
+    expect(readDefaultResponseSettings()?.response_length).toBe('detailed');
+    expect(screen.getByText(/only in this tab/i)).toBeVisible();
+    write.mockRestore();
+    fireEvent.click(screen.getByRole('radio', { name: 'Balanced' }));
+    expect(readDefaultResponseSettings()?.response_length).toBe('default');
   });
 
   it('exports every notebook with its notes as a JSON download', async () => {
@@ -86,7 +98,8 @@ describe('Workspace settings', () => {
     render(<DashboardView {...dashboardProps} />);
     fireEvent.click(screen.getByRole('button', { name: 'Workspace settings' }));
     expect(screen.queryByText(/Show privacy notice/)).toBeNull();
-    expect(screen.getByText('Stored locally in your browser. No account required.')).toBeTruthy();
+    expect(screen.getByText(/stores your notebooks.*on the server/i)).toHaveTextContent(/guest access key/);
+    expect(screen.getByText(/Gemini may receive/)).toHaveTextContent('relevant source passages');
     expect(screen.getByLabelText('Reading font')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Reset Workspace/ }));

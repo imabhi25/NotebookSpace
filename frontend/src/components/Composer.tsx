@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Source } from '../types';
+import { AnswerDepth, depthOption, depths } from '../answerDepth';
 
 export interface ComposerScope {
   sources: Source[];
@@ -24,7 +25,7 @@ interface ComposerProps {
   /** Opens the add-sources dialog from a `+` button in the composer. */
   onAddSources?: () => void;
   /** Answer depth picker inside the pill, wired to the notebook's response length. */
-  depth?: { value: 'concise' | 'default' | 'detailed'; onChange: (v: 'concise' | 'default' | 'detailed') => void };
+  depth?: { value: AnswerDepth; onChange: (v: AnswerDepth) => void };
   /** Floating jump-to-latest button above the composer. */
   scrollDown?: { visible: boolean; onClick: () => void };
 }
@@ -147,11 +148,8 @@ function ScopeChip({ scope }: { scope: ComposerScope }) {
   );
 }
 
-const DEPTHS: Array<{ value: 'concise' | 'default' | 'detailed'; label: string }> = [
-  { value: 'concise', label: 'Concise' }, { value: 'default', label: 'Balanced' }, { value: 'detailed', label: 'Detailed' },
-];
 /** Compact answer-depth picker: a small "Concise v" button with a three-item menu above it. */
-function DepthPicker({ value, onChange }: { value: 'concise' | 'default' | 'detailed'; onChange: (v: 'concise' | 'default' | 'detailed') => void }) {
+function DepthPicker({ value, onChange }: { value: AnswerDepth; onChange: (v: AnswerDepth) => void }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -161,7 +159,7 @@ function DepthPicker({ value, onChange }: { value: 'concise' | 'default' | 'deta
     document.addEventListener('mousedown', onDown); window.addEventListener('keydown', onKey, true);
     return () => { document.removeEventListener('mousedown', onDown); window.removeEventListener('keydown', onKey, true); };
   }, [open]);
-  const current = DEPTHS.find((d) => d.value === value) ?? DEPTHS[1];
+  const current = depthOption(value);
   return (
     <div className="composer-depth-wrap" ref={rootRef}>
       <button type="button" className="composer-depth" aria-haspopup="menu" aria-expanded={open} aria-label={`Answer depth: ${current.label}`} onClick={() => setOpen((o) => !o)}>
@@ -170,7 +168,7 @@ function DepthPicker({ value, onChange }: { value: 'concise' | 'default' | 'deta
       </button>
       {open && (
         <div className="composer-depth-menu" role="menu" aria-label="Answer depth">
-          {DEPTHS.map((d) => (
+          {depths.map((d) => (
             <button key={d.value} type="button" role="menuitemradio" aria-checked={d.value === value} className="composer-depth-item"
               onClick={() => { setOpen(false); onChange(d.value); }}>
               {d.label}{d.value === value && <span aria-hidden="true">✓</span>}
@@ -202,6 +200,11 @@ export const Composer: React.FC<ComposerProps> = ({
   const composingRef = useRef(false);
   const compositionEndedAt = useRef(0);
   const submittingRef = useRef(false);
+  const limitId = useId();
+  const trimmed = question.trim();
+  // The notebook API counts code points. A pasted emoji may use two UTF-16 units.
+  const tooLong = !!scope && trimmed.length > 4000 && (trimmed.length > 8000 || Array.from(trimmed).length > 4000);
+  const canSubmit = !loading && !blockedReason && !tooLong && !!trimmed;
 
   useEffect(() => {
     if (loading) {
@@ -218,7 +221,7 @@ export const Composer: React.FC<ComposerProps> = ({
   }, [question]);
 
   const submit = (e: React.FormEvent) => {
-    if (submittingRef.current || blockedReason) return;
+    if (submittingRef.current || !canSubmit) return;
     lastSendTimeRef.current = Date.now();
     submittingRef.current = true;
     const release = () => {
@@ -233,7 +236,7 @@ export const Composer: React.FC<ComposerProps> = ({
       e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current || Date.now() - compositionEndedAt.current < 60;
     if (composing) return; // confirming an IME candidate: neither send nor swallow the key
     e.preventDefault();
-    if (!loading && question.trim()) submit(e);
+    submit(e);
   };
 
   const handleFormSubmit = (e: React.FormEvent) => {
@@ -257,7 +260,7 @@ export const Composer: React.FC<ComposerProps> = ({
         </svg>
       </button>
     ) : (
-      <button type="submit" className="composer-send-btn" disabled={loading || Boolean(blockedReason) || !question.trim()} aria-label="Ask Question">
+      <button type="submit" className="composer-send-btn" disabled={!canSubmit} aria-label="Ask Question">
         <span className="send-btn-icon" aria-hidden="true">
           {loading ? (
             <span className="composer-spinner" />
@@ -285,12 +288,19 @@ export const Composer: React.FC<ComposerProps> = ({
       onCompositionStart={() => { composingRef.current = true; }}
       onCompositionEnd={() => { composingRef.current = false; compositionEndedAt.current = Date.now(); }}
       disabled={loading || Boolean(blockedReason)}
+      aria-invalid={tooLong || undefined}
+      aria-describedby={tooLong ? limitId : undefined}
       aria-label="Ask a question about your course materials"
     />
   );
 
   return (
     <div className="composer-container">
+      {tooLong && (
+        <div className="form-error-banner" id={limitId} role="alert">
+          Shorten your question to 4,000 characters or fewer. You can add longer text as a source.
+        </div>
+      )}
       {scrollDown?.visible && (
         <button type="button" className="scroll-bottom-btn" onClick={scrollDown.onClick} aria-label="Scroll to latest message" data-tooltip="Scroll to latest">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19" /><polyline points="19 12 12 19 5 12" /></svg>

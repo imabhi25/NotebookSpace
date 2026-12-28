@@ -10,6 +10,7 @@ pytest.importorskip("psycopg")
 
 import answering.notebook_answer as na  # noqa: E402
 from answering.llm import FakeLLMClient  # noqa: E402
+from answering.citations import inline_citations, match_passage  # noqa: E402
 
 CHUNK = {
     "id": 1, "source_id": "src-1", "file": "notes.pdf", "file_name": "notes.pdf", "title": "notes.pdf",
@@ -58,6 +59,58 @@ def test_untagged_grounded_answer_gets_top_passage_as_citation(env):
     res = ask("explain the second one", reply)
     assert res["abstained"] is False
     assert res["citations"][0]["source_id"] == "src-1" and res["citations"][0]["page"] == 2
+
+
+def test_exact_file_citations_and_conflicts_win_over_a_same_stem_passage(env, monkeypatch):
+    files = [CHUNK, {**CHUNK, "id": 2, "source_id": "src-2", "file": "notes.md", "file_name": "notes.md",
+                     "title": "notes.md", "text": "A later policy."}]
+    monkeypatch.setattr(na, "search_scoped", lambda **kw: files)
+    monkeypatch.setattr(na, "get_sources_for_subject", lambda **kw: [
+        {"id": row["source_id"], "status": "ready", "version": 1} for row in files
+    ])
+    payload = {"supported": True, "answer": "See the update [notes.md p.2].",
+               "conflicts": [{"topic": "Policy", "claims": [
+                   {"file": "notes.pdf", "page": 2, "value": "old"},
+                   {"file": "notes.md", "page": 2, "value": "new"},
+               ]}]}
+    res = na.answer_notebook_question(
+        question="What changed?", conversation_id="c1", user_id="u1", subject_id="s1",
+        selected_source_ids=["src-1", "src-2"], llm_client=FakeLLMClient(responses=[json.dumps(payload)]),
+    )
+    assert [(c["source_id"], c["page"]) for c in res["citations"]] == [("src-2", 2)]
+    assert res["conflict_detected"]
+    assert [c["source_id"] for c in res["conflicts"][0]["claims"]] == ["src-1", "src-2"]
+
+
+def test_page_lists_preserve_all_retrieved_pages_and_skip_unavailable_ones(env, monkeypatch):
+    pages = [{**CHUNK, "id": n, "page": n, "page_number": n} for n in [1, 2, 4, 5]]
+    monkeypatch.setattr(na, "search_scoped", lambda **kw: pages)
+    reply = json.dumps({"supported": True, "answer": "See [notes.pdf, pp. 2–4, p.5] and [notes.pdf p.2]."})
+    res = ask("Which pages?", reply)
+    assert [c["page"] for c in res["citations"]] == [2, 4, 5]
+
+
+def test_ambiguous_titles_require_a_filename_or_source_id():
+    one = {**CHUNK, "title": "Notes", "file": "Notes"}
+    two = {**one, "id": 2, "source_id": "src-2", "file_name": "notes.md"}
+    assert match_passage([one, two], "Notes", 2) is None
+    assert match_passage([one, two], "src-2", 2) == two
+    assert match_passage([one, two], "notes.md", 2) == two
+    assert match_passage([one, two], "notes.md", 3) is None
+    assert match_passage([one, two], "Notes", 0) is None
+    assert match_passage([CHUNK, {**CHUNK, "id": 3}], "notes", 2) == CHUNK
+
+
+def test_inline_page_ranges_are_bounded_and_preserve_lists():
+    result = list(inline_citations("[File.pdf pp. 1-24, 25, 26] and [Update, pages 3 & 5]"))
+    assert [c["page"] for c in result] == [*range(1, 25), 3, 5]
+    assert result[-1]["file"] == "Update"
+
+
+@pytest.mark.parametrize("label", ["notes.md p.2", "notes.pdf p.8", "missing.pdf p.2"])
+def test_explicit_missing_reference_is_not_replaced_by_another_passage(env, label):
+    res = ask("Where?", json.dumps({"supported": True, "answer": f"See [{label}]."}))
+    assert not res["citations"]
 
 
 def test_bad_page_values_do_not_hide_a_valid_inline_citation(env):

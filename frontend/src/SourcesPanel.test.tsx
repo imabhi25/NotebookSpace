@@ -340,6 +340,78 @@ describe('Note autosave', () => {
     fireEvent.input(body);
   };
 
+  it('keeps an unsaved edit on screen if Back encounters a failed request', async () => {
+    const path = '/subject/' + subject.id;
+    window.history.replaceState({}, '', path);
+    vi.spyOn(api, 'ensureSession').mockResolvedValue({ id: 'guest', email: 'Guest Workspace' });
+    vi.spyOn(api, 'getSubjects').mockResolvedValue([subject]);
+    vi.spyOn(api, 'getSubject').mockResolvedValue(subject);
+    vi.spyOn(api, 'getSources').mockResolvedValue([]);
+    vi.spyOn(api, 'getConversations').mockResolvedValue(chats);
+    vi.spyOn(api, 'getNotes').mockResolvedValue([note]);
+    vi.spyOn(api, 'getStarterQuestions').mockResolvedValue([]);
+    vi.spyOn(api, 'getMessages').mockResolvedValue([]);
+    const update = vi.spyOn(api, 'updateNote').mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ ...note, content: 'Unsent' });
+    render(<App />);
+    fireEvent.click(await screen.findByText('Heaps'));
+    edit('Unsent');
+    const back = () => {
+      window.history.replaceState({}, '', '/');
+      fireEvent(window, new PopStateEvent('popstate'));
+    };
+    back();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/could not be saved/);
+    expect(screen.getByLabelText('Note body')).toHaveTextContent('Unsent');
+    expect(window.location.pathname).toBe(path);
+    back();
+    expect(await screen.findByRole('heading', { name: 'My notebooks' })).toBeVisible();
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(window.location.pathname).toBe('/');
+  });
+
+  it('exports the open draft immediately, once, even before autosave', async () => {
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const download = vi.fn((_blob: Blob) => 'blob:notes');
+    URL.createObjectURL = download;
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      render(React.cloneElement(workspace([], []), { notes: [note] }));
+      fireEvent.click(screen.getByText('Heaps'));
+      edit('<p>Final edit</p><p>Next paragraph</p>');
+      fireEvent.click(screen.getByRole('button', { name: 'Notebook actions' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Export notes' }));
+      await waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+      const contents = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.readAsText(download.mock.calls[0][0]);
+      });
+      expect(contents).toContain('Final edit\n\nNext paragraph');
+      expect(contents).not.toContain('Initial');
+      expect(contents.match(/### Heaps/g)).toHaveLength(1);
+      expect(screen.getByTestId('inline-note-editor')).toBeVisible();
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
+  });
+
+  it('reports a failed all-notes export and never exports stale content after a failed save', async () => {
+    const subjects = vi.spyOn(api, 'getSubjects').mockResolvedValue([]);
+    const onUpdateNote = vi.fn().mockRejectedValue(new Error('offline'));
+    render(React.cloneElement(workspace([], []), { notes: [note], onUpdateNote }));
+    fireEvent.click(screen.getByText('Heaps'));
+    edit('Unsent');
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Export/ }));
+    expect(await screen.findByText(/could not export/i)).toBeVisible();
+    expect(subjects).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('Note body')).toHaveTextContent('Unsent');
+  });
+
   it('flushes an edit before navigating and keeps a failed draft open for retry', async () => {
     const onBackToDashboard = vi.fn();
     const onCreateNote = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(note);

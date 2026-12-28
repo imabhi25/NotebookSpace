@@ -1,5 +1,6 @@
 import React from 'react';
 import { Citation, PassageItem, Source, normalizeFileName } from '../types';
+import { useModalFocus } from '../useModalFocus';
 
 interface SourcePanelProps {
   selectedCitation: {
@@ -13,6 +14,7 @@ interface SourcePanelProps {
   citations: Citation[];
   passages: PassageItem[];
   passageLoading: boolean;
+  passageFailed?: boolean;
   retrieved?: Array<{
     file_name?: string;
     file?: string;
@@ -27,6 +29,7 @@ interface SourcePanelProps {
   onSelectCitation: (cit: Citation) => void;
   onClose: () => void;
   isOpen: boolean;
+  modal?: boolean;
 }
 
 export const SourcePanel: React.FC<SourcePanelProps> = ({
@@ -34,13 +37,16 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
   citations,
   passages,
   passageLoading,
+  passageFailed,
   retrieved = [],
   sources,
   onSelectCitation,
   onClose,
   isOpen,
+  modal = false,
 }) => {
-  if (!isOpen && !selectedCitation) {
+  const panel = useModalFocus<HTMLElement>(modal && isOpen, onClose);
+  if (!isOpen && (modal || !selectedCitation)) {
     return null;
   }
 
@@ -120,6 +126,9 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
 
   return (
     <aside
+      ref={panel}
+      role={modal ? 'dialog' : undefined}
+      aria-modal={modal || undefined}
       className={`source-panel ${isOpen ? 'source-panel-open' : ''}`}
       data-testid="passage-pane"
       aria-label="Cited Document Passage"
@@ -167,6 +176,7 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
           <button
             type="button"
             className="source-panel-close-btn"
+            data-autofocus
             onClick={onClose}
             aria-label="Close source panel"
             title="Close"
@@ -205,6 +215,14 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
           </div>
         ) : selectedCitation ? (
           <div className="passage-content" data-testid="passage-content">
+            {passageFailed && (
+              <div className="form-error-banner" role="alert">
+                Could not load the full page.{' '}
+                <button type="button" className="btn btn-secondary" onClick={() => onSelectCitation(selectedCitation)}>
+                  Retry loading page
+                </button>
+              </div>
+            )}
             <div className="passage-content-banner">
               Showing content from <strong>{selectedCitation.file}</strong> (Page {selectedCitation.page}):
             </div>
@@ -262,7 +280,7 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
                 </div>
               </div>
             ) : (
-              <p className="empty-state">No text chunks found for this page.</p>
+              !passageFailed && <p className="empty-state">No text chunks found for this page.</p>
             )}
           </div>
         ) : (

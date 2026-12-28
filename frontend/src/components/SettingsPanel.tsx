@@ -4,18 +4,20 @@ import { SubjectSettings, User } from '../types';
 import { useModalFocus } from '../useModalFocus';
 import { exportAllNotes } from '../exportNotes';
 import { ReadingFont, getReadingFont, setReadingFont } from '../readingFont';
+import { AnswerDepth, depths, settingsForDepth } from '../answerDepth';
 
 const DEFAULTS_KEY = 'notebookspace_default_response_settings';
-const LENGTHS: SubjectSettings['response_length'][] = ['concise', 'default', 'detailed'];
 const STYLES: SubjectSettings['response_style'][] = ['general', 'learning-guide'];
+let temporaryDefaults: SubjectSettings | null = null;
 
 // Returns the saved defaults for new notebooks, or null when the user has never changed them.
 export const readDefaultResponseSettings = (): SubjectSettings | null => {
+  if (temporaryDefaults) return temporaryDefaults;
   try {
     const raw = window.localStorage.getItem(DEFAULTS_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (LENGTHS.includes(parsed?.response_length) && STYLES.includes(parsed?.response_style)) {
+    if (depths.some((d) => d.value === parsed?.response_length) && STYLES.includes(parsed?.response_style)) {
       return { response_length: parsed.response_length, response_style: parsed.response_style };
     }
   } catch {
@@ -45,6 +47,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ onRequestReset, on
     () => readDefaultResponseSettings() || { response_length: 'default', response_style: 'general' }
   );
   const [font, setFont] = useState<ReadingFont>(getReadingFont);
+  const [temporary, setTemporary] = useState(!!temporaryDefaults);
   const chooseFont = (next: ReadingFont) => {
     setFont(next);
     setReadingFont(next);
@@ -55,8 +58,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ onRequestReset, on
     setDefaults(next);
     try {
       window.localStorage.setItem(DEFAULTS_KEY, JSON.stringify(next));
+      temporaryDefaults = null;
+      setTemporary(false);
     } catch {
-      // ignore
+      temporaryDefaults = next;
+      setTemporary(true);
     }
   };
 
@@ -69,13 +75,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ onRequestReset, on
       setExportState('failed');
     }
   };
-
-  // Answer depth: Concise = brief direct answers, Detailed = in-depth study guide.
-  const depth: 'concise' | 'detailed' = defaults.response_length === 'detailed' ? 'detailed' : 'concise';
-  const chooseDepth = (next: 'concise' | 'detailed') =>
-    saveDefaults(next === 'concise'
-      ? { response_length: 'concise', response_style: 'general' }
-      : { response_length: 'detailed', response_style: 'learning-guide' });
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -104,15 +103,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ onRequestReset, on
             </div>
             <div className="settings-field">
               <span className="settings-field-label" id="answer-depth-label">Answer depth</span>
-              <SettingsSegmented labelledBy="answer-depth-label" value={depth}
-                options={[['concise', 'Concise'], ['detailed', 'Detailed']]} onChange={(v) => chooseDepth(v as 'concise' | 'detailed')} />
+              <SettingsSegmented labelledBy="answer-depth-label" value={defaults.response_length}
+                options={depths.map((d) => [d.value, d.label])} onChange={(v) => saveDefaults(settingsForDepth(v as AnswerDepth))} />
             </div>
             <p className="settings-section-hint">Depth applies to new notebooks. Each notebook can change its own.</p>
+            {temporary && <p role="status" className="settings-section-hint">Storage is unavailable. This default applies only in this tab until you reload.</p>}
           </section>
 
           <section className="settings-section" aria-labelledby="settings-data-title">
             <h3 id="settings-data-title" className="settings-section-title">Privacy &amp; storage</h3>
-            <p className="settings-local-note"><span className="settings-local-dot" aria-hidden="true" />Stored locally in your browser. No account required.</p>
+            <p className="settings-section-hint">
+              NotebookSpace stores your notebooks, sources, chats and notes on the server. This browser holds your guest access key.
+              Clearing site data or resetting your workspace ends access. Export your notes first.
+            </p>
+            <p className="settings-section-hint">When you ask a question, Gemini may receive the question, recent conversation and relevant source passages.</p>
             <div className="settings-rows">
               <div className="settings-row settings-row-static">
                 <span className="settings-row-label">Export all notes</span>

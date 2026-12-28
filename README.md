@@ -67,7 +67,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # edit the database and model settings before continuing
 python db/migrate.py
-python tools/seed_demo.py     # optional: sample course documents
+python tools/seed_demo.py     # optional, stores sample PDFs in the shared collection
 uvicorn api.main:app --reload --port 8000
 ```
 
@@ -95,7 +95,7 @@ CI=true pytest -q -rs          # use a migrated test database and fail on skippe
 node scripts/check-visual-tokens.cjs
 ```
 
-The Chromium guest journey covers sample creation, citations, a dropped save response, session recovery, mobile controls, source selection, chat history and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
+The Chromium guest journey covers sample creation, citations, dropped note and chat responses, offline Markdown export, browser Back, session recovery, mobile controls, source selection, chat history and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
 
 ```bash
 LLM_PROVIDER=fake uvicorn api.main:app --host 127.0.0.1 --port 8000
@@ -112,8 +112,8 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest) | 325 passing |
-| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 319 passing |
+| Frontend tests (Vitest) | 366 passing |
+| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 346 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
 | MDN HTTP Observatory | A+ |
@@ -126,4 +126,6 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 - **Backend:** Render web service from `render.yaml` or the Dockerfile. Set `DATABASE_URL`, `LLM_API_KEY`, `LLM_MODEL` and `ALLOWED_ORIGINS`.
 - **Frontend** — Deploy `frontend/` on Vercel or use the root Netlify configuration. Leave `VITE_API_BASE_URL` unset for the same-origin `/api` proxy. Set a different proxy destination in `frontend/vercel.json` or `frontend/public/_redirects` if you host your own API.
 
-Roll out the API before the frontend so the server understands note request IDs, sample replacement and bulk chat deletion.
+When demo mode is enabled and the shared collection is empty, `/demo` uses the six synthetic course documents from the benchmark. The server builds a read-only index in memory on the first search. This leaves private notebooks and the shared database unchanged. Stored shared documents take precedence.
+
+Roll out the API before the frontend so the server understands request IDs, stopping and deleting turns, public passage selection, and sample replacement.

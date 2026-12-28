@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 from typing import Any
 from dotenv import load_dotenv
+from answering.citations import citation_page
 
 from answering.llm import LLMClient, get_llm_client, with_question_budget
 from answering.logger import log_answer
@@ -177,7 +178,9 @@ def answer_question(
             content = "\n".join(lines).strip()
         try:
             val = json.loads(content)
-            return val if isinstance(val, dict) else None
+            if not isinstance(val, dict) or not isinstance(val.get("answer"), str) or not val["answer"].strip():
+                return None
+            return val
         except Exception:
             return None
 
@@ -204,124 +207,67 @@ def answer_question(
         "total": total_in_tok + total_out_tok,
     }
 
+    def abstain(reason: str) -> dict[str, Any]:
+        return _make_result(
+            question=question,
+            answer="NOT_FOUND",
+            citations=[],
+            abstained=True,
+            abstain_reason=reason,
+            retrieved=retrieved,
+            tokens=token_stats,
+            latency=latency,
+            model=model_name,
+            log_file=log_file,
+        )
+
     if parsed is None:
-        return _make_result(
-            question=question,
-            answer="NOT_FOUND",
-            citations=[],
-            abstained=True,
-            abstain_reason="bad_output",
-            retrieved=retrieved,
-            tokens=token_stats,
-            latency=latency,
-            model=model_name,
-            log_file=log_file,
-        )
+        return abstain("bad_output")
+    raw_answer = parsed["answer"].strip()
+    if parsed.get("supported") is not True or raw_answer == "NOT_FOUND":
+        return abstain("not_found")
 
-    supported = bool(parsed.get("supported", False))
-    raw_answer = str(parsed.get("answer", "")).strip()
-    raw_citations = parsed.get("citations", [])
+    raw_citations = parsed.get("citations")
+    if not isinstance(raw_citations, list) or not raw_citations:
+        return abstain("invalid_citation")
 
-    if not supported or raw_answer == "NOT_FOUND":
-        return _make_result(
-            question=question,
-            answer="NOT_FOUND",
-            citations=[],
-            abstained=True,
-            abstain_reason="not_found",
-            retrieved=retrieved,
-            tokens=token_stats,
-            latency=latency,
-            model=model_name,
-            log_file=log_file,
-        )
+    # A model may change capitalization. Resolve the saved spelling once for
+    # both citations and conflict links so the page lookup can open the file.
+    files: dict[str, set[str]] = {}
+    pages = {}
+    upload_dates = {}
+    for row in retrieved:
+        name = row.get("file_name") or row.get("file") or ""
+        page = row.get("page_number", row.get("page"))
+        files.setdefault(Path(name).name.casefold(), set()).add(name)
+        pages[name, page] = row.get("upload_date")
+        if row.get("upload_date"):
+            upload_dates[name] = row["upload_date"]
 
-    # Step 3: Citation validation
-    # Reject and convert to an abstention any answer whose citations are empty
-    # or point to a file/page not among the retrieved passages. Record abstain_reason = "invalid_citation".
-    if not isinstance(raw_citations, list) or len(raw_citations) == 0:
-        return _make_result(
-            question=question,
-            answer="NOT_FOUND",
-            citations=[],
-            abstained=True,
-            abstain_reason="invalid_citation",
-            retrieved=retrieved,
-            tokens=token_stats,
-            latency=latency,
-            model=model_name,
-            log_file=log_file,
-        )
-
-    retrieved_sources = {
-        (
-            Path(r.get("file_name", r.get("file", ""))).name.lower(),
-            int(r.get("page_number", r.get("page", 0))),
-        )
-        for r in retrieved
-    }
-    file_page_to_upload_date = {
-        (
-            Path(r.get("file_name", r.get("file", ""))).name.lower(),
-            int(r.get("page_number", r.get("page", 0))),
-        ): r.get("upload_date")
-        for r in retrieved
-    }
-    file_to_upload_date = {
-        Path(r.get("file_name", r.get("file", ""))).name.lower(): r.get("upload_date")
-        for r in retrieved
-    }
+    def reference(item: Any) -> tuple[str, int] | None:
+        if not isinstance(item, dict) or not isinstance(item.get("file"), str):
+            return None
+        page = citation_page(item.get("page"))
+        name = item["file"].strip()
+        if not page or not name:
+            return None
+        matches = files.get(Path(name).name.casefold(), set())
+        if name not in matches:
+            if len(matches) != 1:
+                return None
+            name = next(iter(matches))
+        return (name, page) if (name, page) in pages else None
 
     validated_citations: list[dict[str, Any]] = []
-    for cit in raw_citations:
-        if not isinstance(cit, dict) or "file" not in cit or "page" not in cit:
-            return _make_result(
-                question=question,
-                answer="NOT_FOUND",
-                citations=[],
-                abstained=True,
-                abstain_reason="invalid_citation",
-                retrieved=retrieved,
-                tokens=token_stats,
-                latency=latency,
-                model=model_name,
-                log_file=log_file,
-            )
+    seen: set[tuple[str, int]] = set()
+    for item in raw_citations:
+        ref = reference(item)
+        if ref is None:
+            return abstain("invalid_citation")
+        if ref not in seen:
+            validated_citations.append({"file": ref[0], "page": ref[1]})
+            seen.add(ref)
 
-        try:
-            cit_file = Path(str(cit["file"])).name.lower()
-            cit_page = int(cit["page"])
-        except (ValueError, TypeError):
-            return _make_result(
-                question=question,
-                answer="NOT_FOUND",
-                citations=[],
-                abstained=True,
-                abstain_reason="invalid_citation",
-                retrieved=retrieved,
-                tokens=token_stats,
-                latency=latency,
-                model=model_name,
-                log_file=log_file,
-            )
-
-        if (cit_file, cit_page) not in retrieved_sources:
-            return _make_result(
-                question=question,
-                answer="NOT_FOUND",
-                citations=[],
-                abstained=True,
-                abstain_reason="invalid_citation",
-                retrieved=retrieved,
-                tokens=token_stats,
-                latency=latency,
-                model=model_name,
-                log_file=log_file,
-            )
-
-        validated_citations.append({"file": cit["file"], "page": cit_page})
-
-    # Step 2: Conflict validation
     # Each conflict needs at least 2 claims from at least 2 distinct files,
     # and every (file, page) must be among the retrieved passages.
     # Drop invalid conflicts (do not fail the whole answer) and log the drop.
@@ -334,7 +280,7 @@ def answer_question(
                 logger.warning("Dropping conflict: item is not a dict: %s", conflict)
                 continue
 
-            topic = str(conflict.get("topic", "")).strip()
+            topic = conflict["topic"].strip() if isinstance(conflict.get("topic"), str) else ""
             claims = conflict.get("claims", [])
             if not topic:
                 logger.warning("Dropping conflict: missing or empty topic in %s", conflict)
@@ -354,48 +300,21 @@ def answer_question(
             conflict_invalid = False
 
             for claim in claims:
-                if (
-                    not isinstance(claim, dict)
-                    or "file" not in claim
-                    or "page" not in claim
-                    or "value" not in claim
-                ):
-                    logger.warning("Dropping conflict '%s': invalid claim structure %s", topic, claim)
+                ref = reference(claim)
+                if ref is None or not isinstance(claim.get("value"), str) or not claim["value"].strip():
+                    logger.warning("Dropping conflict '%s': invalid claim or missing passage", topic)
                     conflict_invalid = True
                     break
 
-                try:
-                    c_file_clean = Path(str(claim["file"])).name.lower()
-                    c_page = int(claim["page"])
-                    c_val = str(claim["value"]).strip()
-                except (ValueError, TypeError):
-                    logger.warning("Dropping conflict '%s': invalid claim types %s", topic, claim)
-                    conflict_invalid = True
-                    break
-
-                if (c_file_clean, c_page) not in retrieved_sources:
-                    logger.warning(
-                        "Dropping conflict '%s': claim source (%s, %s) not in retrieved passages",
-                        topic,
-                        c_file_clean,
-                        c_page,
-                    )
-                    conflict_invalid = True
-                    break
-
-                if not c_val:
-                    logger.warning("Dropping conflict '%s': empty claim value", topic)
-                    conflict_invalid = True
-                    break
-
-                distinct_files.add(c_file_clean)
-                distinct_values.add(" ".join(c_val.lower().split()))
-                upload_date = file_page_to_upload_date.get((c_file_clean, c_page)) or file_to_upload_date.get(c_file_clean)
+                name, page = ref
+                value = claim["value"].strip()
+                distinct_files.add(name.casefold())
+                distinct_values.add(" ".join(value.casefold().split()))
                 valid_claims.append({
-                    "file": str(claim["file"]),
-                    "page": c_page,
-                    "value": c_val,
-                    "upload_date": upload_date,
+                    "file": name,
+                    "page": page,
+                    "value": value,
+                    "upload_date": pages[ref] or upload_dates.get(name),
                 })
 
             if conflict_invalid:

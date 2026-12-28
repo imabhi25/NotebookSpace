@@ -1,8 +1,11 @@
 import React from 'react';
 import { DocumentItem } from '../types';
+import { useModalFocus } from '../useModalFocus';
 
 interface SidebarProps {
   documents: DocumentItem[];
+  documentStatus?: 'loading' | 'ready' | 'error';
+  onRetryDocuments?: () => void;
   isDemoMode: boolean;
   onNewChat: () => void;
   onUpload: (e: React.FormEvent) => void;
@@ -16,6 +19,8 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({
   documents,
+  documentStatus = 'ready',
+  onRetryDocuments,
   isDemoMode,
   onNewChat,
   onUpload,
@@ -26,8 +31,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isOpenMobile,
   onCloseMobile,
 }) => {
+  const drawer = useModalFocus<HTMLElement>(isOpenMobile, onCloseMobile);
   return (
-    <aside className={`sidebar ${isOpenMobile ? 'sidebar-open' : ''}`} aria-label="Sidebar">
+    <aside ref={drawer} className={`sidebar ${isOpenMobile ? 'sidebar-open' : ''}`} aria-label="Sidebar"
+      role={isOpenMobile ? 'dialog' : undefined} aria-modal={isOpenMobile || undefined}>
       <div className="sidebar-header">
         <div className="app-brand">
           <span className="brand-mark-wrapper" aria-hidden="true">
@@ -144,10 +151,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="sidebar-section documents-section">
         <div className="sidebar-section-header">
           <h2 className="sidebar-section-title">Documents</h2>
-          <span className="doc-count-badge">{documents.length}</span>
+          {documentStatus === 'ready' && <span className="doc-count-badge">{documents.length}</span>}
         </div>
         <div className="documents-list">
-          {documents.length === 0 ? (
+          {documentStatus === 'loading' ? (
+            <p role="status" className="empty-docs-msg">Loading documents…</p>
+          ) : documentStatus === 'error' ? (
+            <div className="empty-docs-msg">
+              <p role="status">Could not load documents.</p>
+              <button type="button" onClick={onRetryDocuments} aria-label="Retry loading documents">Retry</button>
+            </div>
+          ) : documents.length === 0 ? (
             <p className="empty-docs-msg">No documents stored yet.</p>
           ) : (
             <ul className="docs-ul">

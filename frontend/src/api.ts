@@ -122,6 +122,22 @@ async function isSessionLost(tokenUsed: string | null): Promise<boolean> {
 }
 
 // Generic fetch wrapper with error parsing and automatic guest session init
+export function apiErrorMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  // FastAPI also includes the original input and validator context. Never
+  // repeat those fields in a banner or chat, especially for long documents.
+  if (Array.isArray(detail)) {
+    const issue = detail.find((entry) => typeof entry?.msg === 'string' && entry.msg.trim());
+    if (issue) {
+      const field = Array.isArray(issue.loc) ? issue.loc.at(-1) : undefined;
+      const prefix = typeof field === 'string' && /^[a-z][a-z0-9_]{0,39}$/i.test(field)
+        ? field[0].toUpperCase() + field.slice(1).replace(/_/g, ' ') + ': ' : '';
+      return prefix + issue.msg.slice(0, 240);
+    }
+  }
+  return fallback;
+}
+
 async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const url = `${API_BASE_URL}${endpoint}`;
   const needsSession = !endpoint.startsWith('/auth/');
@@ -164,9 +180,7 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     let errorDetail = `Request failed (${res.status})`;
     try {
       const errJson = await res.json();
-      if (errJson.detail) {
-        errorDetail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
-      }
+      errorDetail = apiErrorMessage(errJson?.detail, errorDetail);
     } catch {
       // ignore
     }
@@ -478,7 +492,7 @@ export const api = {
     question: string,
     selectedSourceIds: string[],
     signal?: AbortSignal,
-    options?: { is_retry?: boolean; retry_message_id?: string }
+    options?: { is_retry?: boolean; retry_message_id?: string; request_id?: string }
   ): Promise<MessageItem> {
     return apiFetch<MessageItem>(`/subjects/${subjectId}/conversations/${conversationId}/messages`, {
       method: 'POST',
@@ -486,9 +500,24 @@ export const api = {
       body: JSON.stringify({
         question,
         selected_source_ids: selectedSourceIds,
+        request_id: options?.request_id,
         is_retry: options?.is_retry || false,
         retry_message_id: options?.retry_message_id || null,
       }),
+    });
+  },
+
+  async stopTurn(subjectId: string, conversationId: string, requestId: string): Promise<{
+    id: string; question_id: string; abstain_reason: string | null;
+  }> {
+    return apiFetch(`/subjects/${subjectId}/conversations/${conversationId}/turns/${requestId}/stop`, {
+      method: 'POST',
+    });
+  },
+
+  async deleteRequestedTurn(subjectId: string, conversationId: string, requestId: string): Promise<void> {
+    await apiFetch(`/subjects/${subjectId}/conversations/${conversationId}/turns/${requestId}`, {
+      method: 'DELETE',
     });
   },
 
@@ -571,14 +600,16 @@ export const api = {
 
   async getPassages(file: string, page: number, subjectId?: string, sourceId?: string): Promise<PassageItem[]> {
     // Passages are served only to a signed-in session. A refusal reads as "nothing to show".
-    await getOrInitToken();
-    let url = `${API_BASE_URL}/passages?file=${encodeURIComponent(file)}&page=${page}`;
+    let url = `/passages?file=${encodeURIComponent(file)}&page=${page}`;
+    if (!subjectId && !sourceId) url += '&demo=true';
     if (subjectId) url += `&subject_id=${encodeURIComponent(subjectId)}`;
     if (sourceId) url += `&source_id=${encodeURIComponent(sourceId)}`;
-    const res = await fetch(url, {
-      headers: getAuthHeaders(),
-    });
-    return res.ok ? await res.json() : [];
+    try {
+      return await apiFetch<PassageItem[]>(url);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return [];
+      throw error;
+    }
   },
 
   async legacyAsk(question: string, k = 5): Promise<AskResponse> {
@@ -589,7 +620,7 @@ export const api = {
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || `Server returned ${res.status}`);
+      throw new Error(apiErrorMessage(err?.detail, `Server returned ${res.status}`));
     }
     return res.json();
   },

@@ -59,6 +59,31 @@ const renderWorkspace = (
   );
 
 describe('Notebook settings save', () => {
+  it('combines quick changes without allowing an older save to overwrite the new settings', async () => {
+    let complete!: () => void;
+    const first = new Promise<void>(resolve => { complete = resolve; });
+    const update = vi.fn().mockReturnValueOnce(first).mockResolvedValue(undefined);
+    renderWorkspace(update);
+    fireEvent.click(screen.getByRole('button', { name: 'Notebook actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Configure chat/i }));
+    fireEvent.change(screen.getByLabelText('Response Length'), { target: { value: 'detailed' } });
+    fireEvent.change(screen.getByLabelText('Response Style'), { target: { value: 'learning-guide' } });
+    expect(screen.getByLabelText('Response Length')).toHaveValue('detailed');
+    expect(screen.getByLabelText('Response Style')).toHaveValue('learning-guide');
+    expect(update).toHaveBeenCalledTimes(1);
+    complete();
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update).toHaveBeenLastCalledWith({ response_length: 'detailed', response_style: 'learning-guide' });
+  });
+
+  it('reports a quick settings save failure even when Configure chat is closed', async () => {
+    const update = vi.fn().mockRejectedValue(new Error('Connection lost.'));
+    renderWorkspace(update);
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Answer depth/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Settings were not saved. Connection lost.');
+  });
+
   it('shows a message when the save fails', async () => {
     const onUpdateSettings = vi
       .fn()
@@ -149,6 +174,18 @@ describe('API client and the 404-for-no-access rule', () => {
     expect(calls.some((u) => u.endsWith('/auth/guest-session'))).toBe(false);
   });
 
+  it('retries public citation reads when the demo session has expired', async () => {
+    const text = [{ file_name: 'demo.pdf', page_number: 1, text: 'The correct passage' }];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/auth/me')) return jsonResponse(401, {});
+      if (url.endsWith('/auth/guest-session')) return jsonResponse(200, { token: 'new-session', user: { id: 'new' } });
+      return new Headers(init?.headers).get('Authorization') === 'Bearer new-session'
+        ? jsonResponse(200, text) : jsonResponse(404, {});
+    });
+    await expect(api.getPassages('demo.pdf', 1)).resolves.toEqual(text);
+  });
+
   it('sends the session with passage requests and treats a refusal as empty', async () => {
     const seen: Record<string, string> = {};
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {
@@ -161,6 +198,7 @@ describe('API client and the 404-for-no-access rule', () => {
     expect(passages).toEqual([]);
     const url = Object.keys(seen).find((u) => u.includes('/passages?file=SYNTHETIC%20note&page=1'));
     expect(url).toBeDefined();
+    expect(url).toContain('&demo=true');
     expect(seen[url as string]).toBe('Bearer stale-token');
   });
 });

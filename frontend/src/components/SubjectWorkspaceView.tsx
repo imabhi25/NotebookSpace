@@ -1,7 +1,9 @@
 import { EmptyStateIcon } from './EmptyStateIcon';
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useNoteEditor } from '../useNoteEditor';
+import { downloadFile, exportAllNotes, notebookMarkdown } from '../exportNotes';
 import { api } from '../api';
+import { settingsForDepth } from '../answerDepth';
 import {
   Subject,
   Source,
@@ -177,6 +179,7 @@ const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => Promi
 
 interface SubjectWorkspaceViewProps {
   subject: Subject;
+  saveBeforeLeave?: React.MutableRefObject<(() => Promise<boolean>) | null>;
   sources: Source[];
   conversations?: Conversation[];
   notes: Note[];
@@ -238,6 +241,7 @@ interface ReturnTarget {
 
 export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   subject,
+  saveBeforeLeave,
   sources,
   conversations,
   notes,
@@ -641,27 +645,38 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     void transition.ready.catch(() => undefined);
   };
 
-  useEffect(() => {
-    if (!isSettingsOpen) setSettingsError(null);
-  }, [isSettingsOpen]);
+  const [pendingSettings, setPendingSettings] = useState<SubjectSettings | null>(null);
+  const desiredSettings = useRef<SubjectSettings | null>(null);
+  const responseSettings = pendingSettings ?? subject.settings;
 
-  // Saves one response setting. Only the two known settings are sent, since the server
-  // rejects anything else, and a failed save is shown instead of silently snapping back.
+  // Settings are stored as a pair. Merge edits into the latest choice, then
+  // send one write at a time so an earlier response cannot undo the next one.
   const saveSettings = async (patch: Partial<SubjectSettings>) => {
     const lengths: SubjectSettings['response_length'][] = ['concise', 'default', 'detailed'];
     const styles: SubjectSettings['response_style'][] = ['general', 'learning-guide'];
-    const current = subject.settings;
+    const writing = desiredSettings.current !== null;
+    const current = desiredSettings.current ?? subject.settings;
     const next: SubjectSettings = {
       response_length: current && lengths.includes(current.response_length) ? current.response_length : 'default',
       response_style: current && styles.includes(current.response_style) ? current.response_style : 'general',
       ...patch,
     };
+    desiredSettings.current = next;
+    setPendingSettings(next);
     setSettingsError(null);
-    try {
-      await onUpdateSettings(next);
-    } catch (err: any) {
-      setSettingsError(`Settings were not saved. ${err?.message || 'Please try again.'}`);
+    if (writing) return;
+    while (desiredSettings.current) {
+      const saving: SubjectSettings = desiredSettings.current;
+      try {
+        await onUpdateSettings(saving);
+      } catch (err: any) {
+        if (desiredSettings.current === saving) {
+          setSettingsError(`Settings were not saved. ${err?.message || 'Please try again.'}`);
+        }
+      }
+      if (desiredSettings.current === saving) desiredSettings.current = null;
     }
+    setPendingSettings(null);
   };
 
   const editor = useNoteEditor({ create: onCreateNote, update: onUpdateNote, remove: onDeleteNote });
@@ -671,6 +686,11 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   const noteFormContent = editor.view?.html ?? '';
   const noteSaveStatus = editor.view?.status ?? 'idle';
   const backToNotebooks = () => { void editor.finish(onBackToDashboard); };
+  useLayoutEffect(() => {
+    if (!saveBeforeLeave || !editor.view) return;
+    saveBeforeLeave.current = editor.save;
+    return () => { saveBeforeLeave.current = null; };
+  }, [saveBeforeLeave, editor.view, editor.save]);
 
   // Focus trap refs
   const settingsModalRef = useModalFocus(isSettingsOpen, () => setIsSettingsOpen(false));
@@ -688,7 +708,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     setQuestionState(value);
     writeDraft(draftKeyRef.current, value);
   };
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (draftKeyRef.current === draftKey) return;
     draftKeyRef.current = draftKey;
     setQuestionState(readDraft(draftKey));
@@ -994,17 +1014,14 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
 
   // Downloads the notebook's notes and the open chat as one Markdown file.
   const exportNotes = () => {
-    const parts = [`# ${subject.name}`];
-    if (notes.length) parts.push('## Notes', ...notes.map((n) => `### ${n.title || 'Untitled note'}\n\n${noteToText(n.content)}`));
-    if (messages.length) parts.push('## Chat', ...messages.map((m) => `**${m.role === 'user' ? 'You' : 'Assistant'}:** ${m.content}`));
-    const blob = new Blob([parts.join('\n\n') + '\n'], { type: 'text/markdown' });
-    if (typeof URL.createObjectURL !== 'function') return;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${subject.name.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'notebook'}-notes.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const markdown = notebookMarkdown(subject.name, notes, messages, editor.view);
+    const name = subject.name.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'notebook';
+    downloadFile(new Blob([markdown], { type: 'text/markdown' }), `${name}-notes.md`);
+  };
+  const exportWorkspace = async () => {
+    if (editor.view && !await editor.save()) return false;
+    await exportAllNotes();
+    return true;
   };
 
   const buildPaletteItems = (): CommandItem[] => {
@@ -1064,9 +1081,13 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   };
 
   // Filenames need not be unique. Use the saved ID whenever a citation has one.
-  const sourceForCitation = (cit: Citation) => cit.source_id
-    ? sources.find((s) => s.id === cit.source_id)
-    : sources.find((s) => normalizeFileName(s.file_name) === normalizeFileName(cit.file) || s.title === cit.file);
+  const sourceForCitation = (cit: Citation) => {
+    if (cit.source_id) return sources.find((s) => s.id === cit.source_id);
+    const name = normalizeFileName(cit.file);
+    const files = sources.filter((s) => normalizeFileName(s.file_name) === name);
+    const matches = files.length ? files : sources.filter((s) => normalizeFileName(s.title) === name);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
 
   const handleSelectCitation = (cit: Citation, messageId: string, options?: { keepOpener?: boolean }) => {
     const active = document.activeElement;
@@ -1137,7 +1158,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
       const file = r.file || r.file_name;
       const pg = r.page !== undefined ? r.page : r.page_number;
       const t = r.text || r.chunk_text;
-      const matches = r.source_id && cit.source_id ? r.source_id === cit.source_id
+      if (r.source_version && cit.source_version && r.source_version !== cit.source_version) return false;
+      const matches = r.source_id ? r.source_id === reader.sourceId
         : !!file && normalizeFileName(file) === normalizeFileName(cit.file);
       return matches && pg === reader.page && typeof t === 'string' && t.trim().length > 0;
     });
@@ -1387,6 +1409,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     setRetryingMessageId(message.id);
     try {
       await onSendMessage(previous.content, { is_retry: true, retry_message_id: message.id });
+      // A failed POST restores its text to the composer. A successful retry
+      // consumes that draft only if the user has not started a different one.
+      if (message.id.startsWith('error-') && draftKeyRef.current === draftKey && question.trim() === previous.content) {
+        if (readDraft(draftKey).trim() === previous.content) writeDraft(draftKey, '');
+        setQuestionState((value) => value.trim() === previous.content ? '' : value);
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'Please try again.';
       setActionError({ id: message.id, text: `Could not retry this answer. ${reason}` });
@@ -1406,8 +1434,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
 
   // Whether a cited source has since been removed or replaced, so its marker can say so.
   const citationStateOf = (c: Citation): 'replaced' | 'removed' | undefined => {
-    if (!c.source_id) return undefined;
-    const src = sources.find((x) => x.id === c.source_id);
+    const src = sourceForCitation(c);
     if (!src) return 'removed';
     return typeof c.source_version === 'number' && src.version !== c.source_version ? 'replaced' : undefined;
   };
@@ -1505,16 +1532,17 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
           </div>
           {isDemoMode && <span className="demo-pill" data-testid="demo-pill">Public demo</span>}
           <WorkspaceHeaderMenus hasChat={messages.length > 0}
-            answerDepth={subject.settings?.response_length === 'detailed' ? 'detailed' : 'concise'}
-            onAnswerDepth={(depth) => saveSettings(depth === 'detailed'
-              ? { response_length: 'detailed', response_style: 'learning-guide' }
-              : { response_length: 'concise', response_style: 'general' })}
+            answerDepth={responseSettings?.response_length ?? 'default'}
+            onAnswerDepth={(depth) => saveSettings(settingsForDepth(depth))}
             onConfigureChat={openSettings}
             onCustomize={() => setRenameTick((n) => n + 1)}
             onRetrievalAnalytics={() => { setSelectedRetrievalMessageId(null); openContext('retrieval'); }}
             onExportNotes={exportNotes}
+            onExportWorkspace={exportWorkspace}
             onClearChat={onClearChat}
-            onResetWorkspace={onResetWorkspace} />
+            onResetWorkspace={onResetWorkspace && (async () => {
+              if (!editor.view || await editor.save()) await onResetWorkspace();
+            })} />
         </div>
       </header>
       {/* ======================================================================
@@ -1979,8 +2007,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                             const state = citationStateOf(c);
                                             if (state === 'removed') {
                                               return (
-                                                <span key={`${c.file}-${c.page}-${cIdx}`} className="answer-sources-item is-removed" title={`${label} was removed from the notebook`}>
-                                                  <span className="answer-sources-item-title">{label}</span><span className="answer-sources-item-page">removed</span>
+                                                <span key={`${c.file}-${c.page}-${cIdx}`} className="answer-sources-item is-removed" title={c.source_id ? `${label} was removed from the notebook` : 'This citation could not be matched to a single source.'}>
+                                                  <span className="answer-sources-item-title">{label}</span><span className="answer-sources-item-page">{c.source_id ? 'removed' : 'unavailable'}</span>
                                                 </span>
                                               );
                                             }
@@ -2044,6 +2072,13 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
             </>
           )}
               {/* Pinned Bottom Composer */}
+              {!isSettingsOpen && settingsError && (
+                <div className="form-error-banner" role="alert">
+                  {settingsError}{' '}
+                  <button type="button" className="btn btn-secondary" onClick={openSettings}>Configure chat</button>
+                  <button type="button" className="btn btn-secondary" onClick={() => setSettingsError(null)}>Dismiss</button>
+                </div>
+              )}
               <Composer
                 question={question}
                 setQuestion={setQuestion}
@@ -2052,11 +2087,15 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                   if (question.trim() && !chatLoading) {
                     lastSendTimeRef.current = Date.now();
                     const q = question.trim();
+                    const originalKey = draftKey;
                     try {
                       setQuestion('');
                       await onSendMessage(q);
                     } catch {
-                      setQuestion(q);
+                      if (!readDraft(originalKey)) {
+                        writeDraft(originalKey, q);
+                        if (draftKeyRef.current === originalKey) setQuestionState((value) => value || q);
+                      }
                     }
                   }
                 }}
@@ -2071,8 +2110,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 onAddSources={() => openAddSources()}
                 scrollDown={{ visible: showScrollDown, onClick: scrollThreadToBottom }}
                 depth={{
-                  value: subject.settings?.response_length ?? 'default',
-                  onChange: (v) => saveSettings({ response_length: v, response_style: v === 'detailed' ? 'learning-guide' : 'general' }),
+                  value: responseSettings?.response_length ?? 'default',
+                  onChange: (v) => saveSettings(settingsForDepth(v)),
                 }}
               />
         </section>
@@ -2450,7 +2489,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 <label htmlFor="settings-resp-length">Response Length</label>
                 <select
                   id="settings-resp-length"
-                  value={subject.settings?.response_length || 'default'}
+                  value={responseSettings?.response_length || 'default'}
                   onChange={(e) =>
                     saveSettings({ response_length: e.target.value as SubjectSettings['response_length'] })
                   }
@@ -2465,7 +2504,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 <label htmlFor="settings-resp-style">Response Style</label>
                 <select
                   id="settings-resp-style"
-                  value={subject.settings?.response_style || 'general'}
+                  value={responseSettings?.response_style || 'general'}
                   onChange={(e) =>
                     saveSettings({ response_style: e.target.value as SubjectSettings['response_style'] })
                   }
@@ -2475,8 +2514,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 </select>
               </div>
 
-              <div className="settings-note">
-                Preferences are persisted per notebook for this browser session.
+              <div className="settings-note" role="status">
+                {pendingSettings ? 'Saving settings…' : 'These preferences apply to this notebook.'}
               </div>
 
               <div className="modal-actions">
