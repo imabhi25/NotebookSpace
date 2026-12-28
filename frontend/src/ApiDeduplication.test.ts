@@ -26,6 +26,18 @@ describe('In-flight request deduplication', () => {
     });
   });
 
+  it('bounds session writes but lets the composer control a generated answer', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => jsonResponse(200, {}));
+    await api.createConversation('subject');
+    await api.renameConversation('subject', 'chat', 'Lecture');
+    await api.deleteConversation('subject', 'chat');
+    const controller = new AbortController();
+    await api.sendMessage('subject', 'chat', 'Question', [], controller.signal);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    for (const [, options] of fetch.mock.calls.slice(0, 3)) expect(options?.signal).toBeTruthy();
+    expect(fetch.mock.calls[3][1]?.signal).toBe(controller.signal);
+  });
+
   it('deduplicates concurrent GET /subjects requests into a single network call', async () => {
     const mockSubjects: Subject[] = [
       {

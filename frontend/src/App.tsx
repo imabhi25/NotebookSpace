@@ -243,6 +243,7 @@ function NotebookApp({
   const [chatLoading, setChatLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState(false);
+  const [creatingSession, setCreatingSession] = useState(false);
   const [isMobileNotebooksOpen, setIsMobileNotebooksOpen] = useState(false);
   const chatAbortRef = useRef<AbortController | null>(null);
   const retryInFlight = useRef(false);
@@ -257,7 +258,7 @@ function NotebookApp({
   }, [route]);
   const stillHere = () => routeRef.current === route;
   const conversationRequest = useRef(0);
-  const creatingConversation = useRef<Promise<Conversation> | null>(null);
+  const creatingConversation = useRef<symbol | null>(null);
 
   React.useLayoutEffect(() => watchWorkspaceChange(() => {
     clearPrefetchCache();
@@ -287,6 +288,7 @@ function NotebookApp({
     setActiveConversationId(null);
     setHistoryLoading(false);
     setHistoryError(false);
+    setCreatingSession(false);
     setChatLoading(false);
 
     const load = async () => {
@@ -389,13 +391,30 @@ function NotebookApp({
   };
 
   // Create new conversation
-  const handleCreateConversation = async () => {
+  const handleCreateConversation = async (replaceLast = false) => {
     if (!activeSubject || creatingConversation.current) return;
-    const pending = api.createConversation(activeSubject.id, 'New Conversation');
+    const empty = replaceLast || !activeConversationId;
+    if (empty) {
+      setHistoryLoading(true);
+      setHistoryError(false);
+    }
+    setCreatingSession(true);
+    const pending = Symbol();
     creatingConversation.current = pending;
     const request = conversationRequest.current;
     try {
-      const conv = await pending;
+      if (empty) {
+        // The previous create may have committed before its response was lost.
+        // A second tab could also have started a session in the meantime.
+        const existing = await api.getConversations(activeSubject.id);
+        if (!stillHere() || creatingConversation.current !== pending) return;
+        if (existing.length) {
+          setConversations(existing);
+          if (request === conversationRequest.current) void handleSelectConversation(existing[0].id);
+          return;
+        }
+      }
+      const conv = await api.createConversation(activeSubject.id, 'New Conversation');
       if (!stillHere() || creatingConversation.current !== pending) return;
       setConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
       // A later selection takes precedence even if creation completed last.
@@ -409,40 +428,56 @@ function NotebookApp({
       setActiveConversationId(conv.id);
       setMessages([]);
     } catch (err: any) {
-      if (stillHere() && creatingConversation.current === pending) alert(err.message || 'Failed to create conversation');
+      if (!stillHere() || creatingConversation.current !== pending) return;
+      if (empty && request === conversationRequest.current) {
+        setHistoryLoading(false);
+        setHistoryError(true);
+      } else alert(err.message || 'Failed to create conversation');
     } finally {
-      if (creatingConversation.current === pending) creatingConversation.current = null;
+      if (creatingConversation.current === pending) {
+        creatingConversation.current = null;
+        setCreatingSession(false);
+      }
     }
   };
 
   // Rename conversation
   const handleRenameConversation = async (convId: string, title: string) => {
     if (!activeSubject) return;
-    try {
-      const updated = await api.renameConversation(activeSubject.id, convId, title);
-      setConversations((prev) => prev.map((c) => (c.id === convId ? updated : c)));
-    } catch (err: any) {
-      alert(err.message || 'Failed to rename conversation');
-    }
+    const updated = await api.renameConversation(activeSubject.id, convId, title);
+    if (!stillHere()) return;
+    // The rename endpoint omits message_count. Keep the current session metadata.
+    setConversations(prev => prev.map(c => c.id === convId
+      ? { ...c, title: updated.title, updated_at: updated.updated_at } : c));
   };
 
   // Delete conversation
   const handleDeleteConversation = async (convId: string) => {
     if (!activeSubject) return;
+    const request = conversationRequest.current;
     try {
       await api.deleteConversation(activeSubject.id, convId);
-      if (!stillHere()) return;
-      const remaining = conversations.filter((c) => c.id !== convId);
-      setConversations(remaining);
-      if (activeConversationId === convId) {
-        if (remaining.length > 0) {
-          handleSelectConversation(remaining[0].id);
-        } else {
-          handleCreateConversation();
-        }
-      }
-    } catch (err: any) {
-      alert(err.message || 'Failed to delete conversation');
+    } catch (err) {
+      // A 404 could be a lost success response or a missing endpoint. Only
+      // discard the session's draft if the server confirms the session is gone.
+      if (!(err instanceof ApiError && err.status === 404)) throw err;
+      const sessions = await api.getConversations(activeSubject.id);
+      if (sessions.some(c => c.id === convId)) throw err;
+    }
+    try { localStorage.removeItem(`notebookspace_stopped_${convId}`); } catch { /* optional */ }
+    if (!stillHere()) return;
+    setConversations(prev => prev.filter(c => c.id !== convId));
+    if (activeConversationId !== convId || request !== conversationRequest.current) return;
+    const next = conversations.filter(c => c.id !== convId)
+      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))[0];
+    if (next) {
+      void handleSelectConversation(next.id);
+    } else {
+      // Never leave the composer attached to a deleted session, even when
+      // the request for a fresh session fails.
+      setActiveConversationId(null);
+      setMessages([]);
+      void handleCreateConversation(true);
     }
   };
 
@@ -1466,6 +1501,7 @@ function NotebookApp({
               onSelectSources={selectSources}
               onSelectConversation={handleSelectConversation}
               onCreateConversation={handleCreateConversation}
+              creatingSession={creatingSession}
               onRenameConversation={handleRenameConversation}
               onDeleteConversation={handleDeleteConversation}
               onUploadFiles={handleUploadFiles}

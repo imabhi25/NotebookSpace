@@ -3849,6 +3849,21 @@ body .source-row-menu.notebook-overflow-menu .menu-item-danger:hover { backgroun
 .history-row-title { font: 500 var(--size-13) var(--font-family-ui); color: var(--zinc-900); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .history-row-sub { font: 400 var(--size-11-5) var(--font-family-ui); color: var(--zinc-500); }
 .history-row-check { flex: none; color: var(--color-brand-navy); }
+.history-list > li { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
+.history-list .history-row { flex: 1; min-width: 0; }
+.history-list .history-manage {
+  flex: none; width: var(--size-36); height: var(--size-36); color: var(--color-text-secondary); border-radius: var(--radius-sm);
+}
+.history-list .history-manage:hover:not(:disabled) { background: var(--color-surface-hover); }
+.history-list .history-manage:focus-visible { outline: var(--size-2) solid var(--color-accent); outline-offset: var(--size-neg-2); }
+.session-dialog p { margin: 0 0 var(--space-2); overflow-wrap: anywhere; color: var(--color-text-secondary); }
+.session-dialog .modal-actions { flex-wrap: wrap; }
+.session-dialog .session-delete { margin-right: auto; }
+.session-dialog .session-choices { display: flex; gap: var(--space-2); margin-left: auto; align-items: center; }
+@media (max-width: 420px) {
+  .session-dialog .modal-actions .session-delete { padding: 0; width: var(--size-44); height: var(--size-44); }
+  .session-dialog .session-delete span { display: none; }
+}
 .history-empty { margin: 0; padding: var(--space-2) var(--size-10); font-size: var(--size-12-5); color: var(--zinc-500); }
 :root[data-theme="dark"] .history-new-btn { color: var(--navy-300); }
 :root[data-theme="dark"] .history-new-btn:hover:not(:disabled), :root[data-theme="dark"] .history-row:hover, :root[data-theme="dark"] .history-row.active { background: var(--white-a7); }
