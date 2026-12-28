@@ -307,11 +307,8 @@ button, input[type="file"], .btn {
   color: var(--color-text-primary);
 }
 
-.documents-list {
-  flex: 1;
-  overflow-y: auto;
-  max-height: var(--size-240);
-}
+/* Let the sidebar scroll as one list, including on short landscape screens. */
+.sidebar .documents-section { flex-shrink: 0; }
 
 .docs-ul {
   list-style: none;
@@ -1213,7 +1210,8 @@ button, input[type="file"], .btn {
 
 .source-panel-header {
   display: flex;
-  justify-content: space-between;
+  position: relative;
+  flex-direction: column;
   align-items: flex-start;
   padding: var(--space-4);
   border-bottom: var(--size-1) solid var(--border);
@@ -1222,6 +1220,9 @@ button, input[type="file"], .btn {
 
 .source-panel-title-area {
   display: flex;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding-inline-end: var(--size-44);
   flex-direction: column;
   gap: var(--space-1);
 }
@@ -1283,6 +1284,9 @@ button, input[type="file"], .btn {
 }
 
 .source-panel-close-btn {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
   min-height: var(--size-44);
   min-width: var(--size-44);
   background: var(--color-transparent);
@@ -1376,7 +1380,7 @@ button, input[type="file"], .btn {
 }
 
 /* RESPONSIVE DESIGN */
-@media (max-width: 768px) {
+@media (max-width: 1024px) {
   .chat-app-root {
     position: relative;
   }
@@ -1387,8 +1391,7 @@ button, input[type="file"], .btn {
   }
 
   /* Sidebar collapses behind menu button */
-  .sidebar,
-  .workspace-sidebar {
+  .sidebar {
     position: fixed;
     top: 0;
     left: 0;
@@ -1400,7 +1403,8 @@ button, input[type="file"], .btn {
     z-index: 25;
   }
 
-  .sidebar-open {
+  .sidebar:not(.sidebar-open) { visibility: hidden; }
+  .sidebar.sidebar-open {
     transform: translateX(0);
     box-shadow: var(--shadow-low);
     z-index: 25;
@@ -1422,6 +1426,24 @@ button, input[type="file"], .btn {
     z-index: 24;
   }
 
+}
+
+@media (max-width: 768px) {
+  .workspace-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: var(--size-280);
+    transform: translateX(-100%);
+    transition: transform var(--motion-panel) var(--motion-ease-out);
+    box-shadow: none;
+    z-index: 25;
+  }
+  .workspace-sidebar.sidebar-open {
+    transform: translateX(0);
+    box-shadow: var(--shadow-low);
+  }
   /* Source panel becomes bottom sheet */
   .source-panel {
     position: fixed;
@@ -1454,6 +1476,12 @@ button, input[type="file"], .btn {
   .empty-state-heading {
     font-size: var(--type-title);
   }
+}
+
+@media (max-width: 390px) {
+  .chat-app-root .chat-header { padding-inline: var(--space-1); }
+  .chat-header-left, .chat-header-right { gap: var(--space-1); }
+  .chat-header-right .demo-pill { white-space: nowrap; padding-inline: var(--space-2); }
 }
 
 /* ==========================================================================

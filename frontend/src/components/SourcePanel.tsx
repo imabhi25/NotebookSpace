@@ -1,5 +1,6 @@
 import React from 'react';
 import { Citation, PassageItem, Source, normalizeFileName } from '../types';
+import { useModalFocus } from '../useModalFocus';
 
 interface SourcePanelProps {
   selectedCitation: {
@@ -28,6 +29,7 @@ interface SourcePanelProps {
   onSelectCitation: (cit: Citation) => void;
   onClose: () => void;
   isOpen: boolean;
+  modal?: boolean;
 }
 
 export const SourcePanel: React.FC<SourcePanelProps> = ({
@@ -41,8 +43,10 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
   onSelectCitation,
   onClose,
   isOpen,
+  modal = false,
 }) => {
-  if (!isOpen && !selectedCitation) {
+  const panel = useModalFocus<HTMLElement>(modal && isOpen, onClose);
+  if (!isOpen && (modal || !selectedCitation)) {
     return null;
   }
 
@@ -122,6 +126,9 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
 
   return (
     <aside
+      ref={panel}
+      role={modal ? 'dialog' : undefined}
+      aria-modal={modal || undefined}
       className={`source-panel ${isOpen ? 'source-panel-open' : ''}`}
       data-testid="passage-pane"
       aria-label="Cited Document Passage"
@@ -169,6 +176,7 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
           <button
             type="button"
             className="source-panel-close-btn"
+            data-autofocus
             onClick={onClose}
             aria-label="Close source panel"
             title="Close"

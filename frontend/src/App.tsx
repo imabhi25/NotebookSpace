@@ -25,7 +25,7 @@ import { Sidebar } from './components/Sidebar';
 import { Composer } from './components/Composer';
 import { AssistantMessage } from './components/AssistantMessage';
 import { SourcePanel } from './components/SourcePanel';
-import { useKeyboardInset } from './viewport';
+import { useKeyboardInset, useMediaQuery } from './viewport';
 
 export interface ChatMessage {
   id: string;
@@ -889,6 +889,12 @@ export function App({
   const [demoUploading, setDemoUploading] = useState(false);
   const [demoUploadMsg, setDemoUploadMsg] = useState<string | null>(null);
   const [isDemoSidebarOpenMobile, setIsDemoSidebarOpenMobile] = useState(false);
+  const demoSidebarIsDrawer = useMediaQuery('(max-width: 1024px)');
+  const demoPassageIsSheet = useMediaQuery('(max-width: 768px)');
+
+  useEffect(() => {
+    if (!demoSidebarIsDrawer) setIsDemoSidebarOpenMobile(false);
+  }, [demoSidebarIsDrawer]);
 
   const demoPassageReqId = useRef(0);
   const demoAsk = useRef<AbortController | null>(null);
@@ -1016,24 +1022,10 @@ export function App({
         )
       );
 
-      if (data.citations && data.citations.length > 0 && !data.abstained) {
-        if (typeof window !== 'undefined' && window.innerWidth > 768) {
-          setIsDemoSourceOpen(true);
-        }
-        loadDemoPassage(assistantMessageId, data.citations[0]);
-      } else if (
-        !data.abstained &&
-        data.conflict_detected &&
-        data.conflicts &&
-        data.conflicts.length > 0
-      ) {
-        const firstClaim = data.conflicts[0]?.claims?.[0];
-        if (firstClaim) {
-          if (typeof window !== 'undefined' && window.innerWidth > 768) {
-            setIsDemoSourceOpen(true);
-          }
-          loadDemoPassage(assistantMessageId, { file: firstClaim.file, page: firstClaim.page });
-        }
+      const first = data.citations?.[0] ?? (data.conflict_detected ? data.conflicts?.[0]?.claims?.[0] : undefined);
+      if (first && !data.abstained && window.innerWidth > 768) {
+        setIsDemoSourceOpen(true);
+        void loadDemoPassage(assistantMessageId, first);
       }
     } catch (err: any) {
       if (controller.signal.aborted) return;
@@ -1155,6 +1147,7 @@ export function App({
                   className="btn-icon mobile-menu-btn"
                   onClick={() => setIsDemoSidebarOpenMobile(true)}
                   aria-label="Open sidebar menu"
+                  aria-expanded={isDemoSidebarOpenMobile}
                 >
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <line x1="3" y1="12" x2="21" y2="12" />
@@ -1225,6 +1218,7 @@ export function App({
                   </div>
                   <Composer
                     question={demoQuestion}
+                    placeholder="Ask about this course…"
                     setQuestion={setDemoQuestion}
                     onSubmit={(e) => {
                       e.preventDefault();
@@ -1268,6 +1262,7 @@ export function App({
                 </main>
                 <Composer
                   question={demoQuestion}
+                  placeholder="Ask about this course…"
                   setQuestion={setDemoQuestion}
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -1279,7 +1274,11 @@ export function App({
             )}
           </div>
 
+          {isDemoSourceOpen && demoPassageIsSheet && (
+            <div className="sidebar-overlay" aria-hidden="true" onClick={clearDemoSource} />
+          )}
           <SourcePanel
+            modal={demoPassageIsSheet}
             selectedCitation={demoSelectedCitation}
             citations={demoActiveCitations}
             passages={demoPassages}

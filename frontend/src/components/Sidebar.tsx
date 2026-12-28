@@ -1,5 +1,6 @@
 import React from 'react';
 import { DocumentItem } from '../types';
+import { useModalFocus } from '../useModalFocus';
 
 interface SidebarProps {
   documents: DocumentItem[];
@@ -30,8 +31,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isOpenMobile,
   onCloseMobile,
 }) => {
+  const drawer = useModalFocus<HTMLElement>(isOpenMobile, onCloseMobile);
   return (
-    <aside className={`sidebar ${isOpenMobile ? 'sidebar-open' : ''}`} aria-label="Sidebar">
+    <aside ref={drawer} className={`sidebar ${isOpenMobile ? 'sidebar-open' : ''}`} aria-label="Sidebar"
+      role={isOpenMobile ? 'dialog' : undefined} aria-modal={isOpenMobile || undefined}>
       <div className="sidebar-header">
         <div className="app-brand">
           <span className="brand-mark-wrapper" aria-hidden="true">

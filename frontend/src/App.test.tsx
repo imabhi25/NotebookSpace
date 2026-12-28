@@ -14,6 +14,37 @@ describe('NotebookSpace UI', () => {
   afterEach(() => {
     setToken(null);
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('on phones, waits to load citations and returns keyboard focus after closing either panel', async () => {
+    vi.stubGlobal('innerWidth', 390);
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.startsWith('(max-width:'), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    const load = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const data = String(url).endsWith('/ask')
+        ? { answer: 'Wednesday', citations: [{ file: 'class.pdf', page: 1 }], conflicts: [], retrieved: [] }
+        : [];
+      return { ok: true, json: async () => data } as Response;
+    });
+    render(<App />);
+    const menu = screen.getByRole('button', { name: 'Open sidebar menu' });
+    menu.focus();
+    fireEvent.click(menu);
+    expect(screen.getByRole('button', { name: 'Close sidebar' })).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(menu).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'Lecture room' }));
+    const cite = await screen.findByTestId('citation-chip-0');
+    expect(load.mock.calls.some(([url]) => String(url).includes('/passages'))).toBe(false);
+    cite.focus();
+    fireEvent.click(cite);
+    expect(await screen.findByTestId('passage-content')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Close source panel' })).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(cite).toHaveFocus();
+    expect(screen.queryByTestId('passage-pane')).toBeNull();
   });
 
   it('renders normal answer and citation chips', async () => {
