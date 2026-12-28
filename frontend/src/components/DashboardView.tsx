@@ -446,7 +446,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <span className="guest-workspace-notice-text">
                 {temporary
                   ? 'Browser storage is unavailable. Reloading or closing this tab will end access to this workspace. Copy any notes you need first.'
-                  : 'Your notebooks, materials and notes are private to this browser session and persist across reloads. No sign-in required.'}
+                  : 'Your notebooks are private to this browser session. Keep site data enabled to reopen them. No sign-in required.'}
               </span>
             </div>
             <button

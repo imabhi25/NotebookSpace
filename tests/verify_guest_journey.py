@@ -205,6 +205,29 @@ def check_chat(page: Page) -> str:
     return page.url
 
 
+def check_temporary_session(page: Page) -> None:
+    page.add_init_script("""
+        for (const name of ['localStorage', 'sessionStorage']) {
+            Object.defineProperty(window, name, {
+                get() { throw new DOMException('Storage disabled', 'SecurityError'); }
+            });
+        }
+    """)
+    page.goto(FRONTEND_URL)
+    banner = page.get_by_test_id("guest-workspace-banner")
+    expect(banner).to_contain_text("Reloading or closing this tab will end access")
+    expect(banner).not_to_contain_text("persist across reloads")
+    page.get_by_test_id("create-sample-notebook-btn").click()
+    expect(page.get_by_test_id("answer-view")).to_be_visible(timeout=120_000)
+    page.get_by_test_id("new-note-btn").click()
+    page.get_by_role("textbox", name="Note body").fill("Temporary session draft")
+    button(page, "Back to notebooks").click()
+    expect(page.get_by_role("heading", name="My notebooks")).to_be_visible()
+    page.go_back()
+    expect(page.get_by_text("Temporary session draft", exact=True)).to_be_visible()
+    print("Blocked storage warning and same-tab guest access passed.")
+
+
 def run_test() -> None:
     expect.set_options(timeout=15_000)
     with sync_playwright() as pw:
@@ -237,6 +260,9 @@ def run_test() -> None:
         expect(page.get_by_test_id("create-sample-notebook-btn")).to_be_visible()
         expect(page.get_by_text("Algorithms lab")).to_have_count(0)
         snapshot(page, "guest_05_workspace_reset")
+        temporary = browser.new_page()
+        temporary.on("pageerror", lambda error: errors.append(str(error)))
+        check_temporary_session(temporary)
         browser.close()
         assert not errors, errors
         print("Independent guests, private links, reset and browser error checks passed.")
