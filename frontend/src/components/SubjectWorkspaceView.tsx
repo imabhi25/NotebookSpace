@@ -630,11 +630,15 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   }, [chatLoading]);
 
   const withViewTransition = (fn: () => void) => {
-    if (typeof document !== 'undefined' && 'startViewTransition' in document) {
-      (document as any).startViewTransition(fn);
-    } else {
+    if (typeof document === 'undefined' || typeof document.startViewTransition !== 'function'
+      || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       fn();
+      return;
     }
+    // Resizing or starting another transition can skip the animation even
+    // though the browser still runs the update. Never replay that update.
+    const transition = document.startViewTransition(fn);
+    void transition.ready.catch(() => undefined);
   };
 
   useEffect(() => {

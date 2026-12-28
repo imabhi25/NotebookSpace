@@ -62,6 +62,26 @@ describe('Sources panel', () => {
     expect(within(panel()).queryByRole('combobox', { name: 'Research depth' })).toBeNull(); // the disabled depth selector was removed
   });
 
+  it('keeps the dialog update when resizing skips its view transition', async () => {
+    const original = Object.getOwnPropertyDescriptor(document, 'startViewTransition');
+    const transition = vi.fn((change: () => void) => {
+      change();
+      return { ready: Promise.reject(new DOMException('Viewport changed', 'InvalidStateError')) };
+    });
+    Object.defineProperty(document, 'startViewTransition', { configurable: true, value: transition });
+    try {
+      render(workspace([], []));
+      fireEvent.click(within(panel()).getByRole('button', { name: '+ Add source' }));
+      expect(await screen.findByText('Add sources to notebook')).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByText('Add sources to notebook')).toBeNull());
+      expect(transition).toHaveBeenCalled();
+    } finally {
+      if (original) Object.defineProperty(document, 'startViewTransition', original);
+      else Reflect.deleteProperty(document, 'startViewTransition');
+    }
+  });
+
   it('opens the add dialog from the drop zone, and queues dropped files in it', async () => {
     render(workspace([], []));
     fireEvent.click(within(panel()).getByRole('button', { name: '+ Add source' }));
