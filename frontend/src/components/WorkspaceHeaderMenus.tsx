@@ -154,7 +154,7 @@ export const WorkspaceHeaderMenus: React.FC<WorkspaceHeaderMenusProps> = ({
           action="Delete history" onCancel={close} onConfirm={() => { close(); void onClearChat?.(); }} />
       )}
       {dialog === 'reset' && (
-        <Confirm title="Reset Workspace?" body="Start a new guest workspace? This creates a fresh workspace for this browser, clearing all local notebooks, documents, and notes."
+        <Confirm title="Reset Workspace?" body="Start a new guest workspace? This browser will lose access to your current notebooks, sources, chats and notes. Export your notes first if you want to keep a copy."
           action="Reset Workspace" onCancel={close} onConfirm={() => { close(); void onResetWorkspace?.(); }} />
       )}
       {dialog === 'help' && <ShortcutsDialog onClose={close} />}

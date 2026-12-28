@@ -1,4 +1,4 @@
-import { api } from './api';
+import { api, getToken } from './api';
 import type { Conversation, MessageItem, Note, Source, Subject } from './types';
 
 export interface NotebookSnapshot {
@@ -14,7 +14,7 @@ export interface NotebookSnapshot {
 const DEBOUNCE_MS = 60;
 const TTL_MS = 20_000;
 
-interface Entry { at: number; promise: Promise<NotebookSnapshot | null>; }
+interface Entry { at: number; session: string | null; promise: Promise<NotebookSnapshot | null>; }
 const cache = new Map<string, Entry>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -32,10 +32,14 @@ async function fetchSnapshot(id: string): Promise<NotebookSnapshot | null> {
 
 /** Start warming a notebook now (deduplicated; fresh entries and in-flight requests are reused). */
 export function prefetchNotebook(id: string): void {
-  const hit = cache.get(id);
-  if (hit && Date.now() - hit.at < TTL_MS) return;
+  const session = getToken();
+  const now = Date.now();
+  cache.forEach((entry, key) => {
+    if (entry.session !== session || now - entry.at >= TTL_MS) cache.delete(key);
+  });
+  if (cache.has(id)) return;
   const promise = fetchSnapshot(id);
-  const entry: Entry = { at: Date.now(), promise };
+  const entry: Entry = { at: now, session, promise };
   cache.set(id, entry);
   void promise.then((snap) => { if (!snap && cache.get(id) === entry) cache.delete(id); });
 }
@@ -51,6 +55,11 @@ export function cancelPrefetch(id: string): void {
   if (t) { clearTimeout(t); timers.delete(id); }
 }
 
+export function invalidateNotebook(id: string): void {
+  cancelPrefetch(id);
+  cache.delete(id);
+}
+
 /**
  * One-shot: returns the warmed (or still in-flight) snapshot and evicts it so a later open
  * never shows stale data. Null when nothing fresh was prefetched.
@@ -59,8 +68,8 @@ export function takePrefetched(id: string): Promise<NotebookSnapshot | null> | n
   cancelPrefetch(id);
   const hit = cache.get(id);
   cache.delete(id);
-  if (!hit || Date.now() - hit.at >= TTL_MS) return null;
-  return hit.promise;
+  if (!hit || Date.now() - hit.at >= TTL_MS || getToken() !== hit.session) return null;
+  return hit.promise.then((snapshot) => getToken() === hit.session ? snapshot : null);
 }
 
 export function clearPrefetchCache(): void {

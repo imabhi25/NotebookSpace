@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { api, ApiError, API_BASE_URL } from './api';
-import { takePrefetched, clearPrefetchCache } from './prefetch';
+import { takePrefetched, clearPrefetchCache, invalidateNotebook } from './prefetch';
 import {
   Subject,
   Source,
@@ -687,6 +687,7 @@ export function App({
   // Subject CRUD for Dashboard
   const handleCreateSubject = async (data: { name: string; course_code?: string; description?: string; settings?: Record<string, any> }) => {
     const subj = await api.createSubject(data);
+    if (!stillHere()) return;
     setSubjects((prev) => [subj, ...prev]);
     navigateTo('workspace', subj.id);
   };
@@ -727,6 +728,7 @@ export function App({
       step = 2;
       show();
       const subj = await api.createSampleSubject(replaceId);
+      if (replaceId) invalidateNotebook(replaceId);
       if (!live()) return;
       doneAt.push(Date.now());
       step = 3;
@@ -748,61 +750,29 @@ export function App({
     }
   };
 
+  const applySubjectUpdate = (updated: Subject) => {
+    invalidateNotebook(updated.id);
+    const merge = (item: Subject) => item.id === updated.id
+      ? { ...item, ...updated, source_count: updated.source_count ?? item.source_count ?? 0 }
+      : item;
+    setSubjects((prev) => prev.map(merge));
+    // A rename may finish after another notebook opened.
+    setActiveSubject((prev) => prev && merge(prev));
+  };
+
   const handleUpdateSubject = async (
     subjId: string,
     data: { name?: string; course_code?: string; description?: string }
   ) => {
-    const updated = await api.updateSubject(subjId, data);
-    setSubjects((prev) =>
-      prev.map((s) =>
-        s.id === subjId
-          ? { ...s, ...updated, source_count: updated.source_count ?? s.source_count ?? 0 }
-          : s
-      )
-    );
-    if (activeSubject?.id === subjId) {
-      setActiveSubject((prev) =>
-        prev
-          ? { ...prev, ...updated, source_count: updated.source_count ?? prev.source_count ?? 0 }
-          : null
-      );
-    }
+    applySubjectUpdate(await api.updateSubject(subjId, data));
   };
 
   const handleArchiveSubject = async (subjId: string) => {
-    const updated = await api.archiveSubject(subjId);
-    setSubjects((prev) =>
-      prev.map((s) =>
-        s.id === subjId
-          ? { ...s, ...updated, source_count: updated.source_count ?? s.source_count ?? 0 }
-          : s
-      )
-    );
-    if (activeSubject?.id === subjId) {
-      setActiveSubject((prev) =>
-        prev
-          ? { ...prev, ...updated, source_count: updated.source_count ?? prev.source_count ?? 0 }
-          : null
-      );
-    }
+    applySubjectUpdate(await api.archiveSubject(subjId));
   };
 
   const handleRestoreSubject = async (subjId: string) => {
-    const updated = await api.restoreSubject(subjId);
-    setSubjects((prev) =>
-      prev.map((s) =>
-        s.id === subjId
-          ? { ...s, ...updated, source_count: updated.source_count ?? s.source_count ?? 0 }
-          : s
-      )
-    );
-    if (activeSubject?.id === subjId) {
-      setActiveSubject((prev) =>
-        prev
-          ? { ...prev, ...updated, source_count: updated.source_count ?? prev.source_count ?? 0 }
-          : null
-      );
-    }
+    applySubjectUpdate(await api.restoreSubject(subjId));
   };
 
   const handleDeleteSubject = async (subjId: string) => {

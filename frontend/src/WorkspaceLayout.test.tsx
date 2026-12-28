@@ -4,7 +4,8 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { SubjectWorkspaceView } from './components/SubjectWorkspaceView';
 import App from './App';
 import { DashboardView } from './components/DashboardView';
-import { api } from './api';
+import { api, setToken } from './api';
+import { clearPrefetchCache, prefetchNotebook, takePrefetched } from './prefetch';
 import { MessageItem, Source, Subject } from './types';
 
 const subject: Subject = {
@@ -44,7 +45,7 @@ beforeEach(() => {
   window.localStorage.clear();
   vi.spyOn(api, 'getPassages').mockResolvedValue([]);
 });
-afterEach(() => { window.innerWidth = originalWidth; vi.restoreAllMocks(); });
+afterEach(() => { window.innerWidth = originalWidth; clearPrefetchCache(); vi.restoreAllMocks(); });
 
 describe('Workspace navigation and progressive disclosure', () => {
   it('keeps the old answer visible and offers retry again after a failed retry', async () => {
@@ -116,6 +117,38 @@ describe('Workspace navigation and progressive disclosure', () => {
     vi.spyOn(api, 'getNotes').mockResolvedValue([]);
     vi.spyOn(api, 'getStarterQuestions').mockResolvedValue([]);
   };
+
+  it('drops an in-flight preview when another workspace becomes active', async () => {
+    mockNotebook();
+    setToken('first');
+    try {
+      prefetchNotebook(subject.id);
+      const pending = takePrefetched(subject.id);
+      expect(pending).not.toBeNull();
+      setToken('second');
+      expect(await pending).toBeNull();
+    } finally {
+      setToken(null);
+    }
+  });
+
+  it('does not open a prefetched copy with the old name after a dashboard rename', async () => {
+    mockNotebook();
+    window.history.replaceState({}, '', '/');
+    const changed = { ...subject, name: 'Renamed notebook' };
+    vi.spyOn(api, 'updateSubject').mockResolvedValue(changed);
+    render(<App />);
+    const card = await screen.findByTestId('subject-card-' + subject.id);
+    prefetchNotebook(subject.id);
+    vi.mocked(api.getSubject).mockResolvedValue(changed);
+    fireEvent.click(within(card).getByRole('button', { name: /Options for/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+    fireEvent.change(screen.getByLabelText(/Notebook name/), { target: { value: changed.name } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await screen.findByText(changed.name);
+    fireEvent.click(card);
+    expect(await screen.findByRole('heading', { name: changed.name })).toBeVisible();
+  });
 
   it('picks up finished imports after reopening a notebook mid-upload', async () => {
     mockNotebook();

@@ -112,7 +112,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ onRequestReset, on
 
           <section className="settings-section" aria-labelledby="settings-data-title">
             <h3 id="settings-data-title" className="settings-section-title">Privacy &amp; storage</h3>
-            <p className="settings-local-note"><span className="settings-local-dot" aria-hidden="true" />Stored locally in your browser. No account required.</p>
+            <p className="settings-section-hint">
+              NotebookSpace stores your notebooks, sources, chats and notes on the server. This browser holds your guest access key.
+              Clearing site data or resetting your workspace ends access. Export your notes first.
+            </p>
+            <p className="settings-section-hint">When you ask a question, Gemini may receive the question, recent conversation and relevant source passages.</p>
             <div className="settings-rows">
               <div className="settings-row settings-row-static">
                 <span className="settings-row-label">Export all notes</span>

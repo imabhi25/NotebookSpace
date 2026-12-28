@@ -86,7 +86,8 @@ describe('Workspace settings', () => {
     render(<DashboardView {...dashboardProps} />);
     fireEvent.click(screen.getByRole('button', { name: 'Workspace settings' }));
     expect(screen.queryByText(/Show privacy notice/)).toBeNull();
-    expect(screen.getByText('Stored locally in your browser. No account required.')).toBeTruthy();
+    expect(screen.getByText(/stores your notebooks.*on the server/i)).toHaveTextContent(/guest access key/);
+    expect(screen.getByText(/Gemini may receive/)).toHaveTextContent('relevant source passages');
     expect(screen.getByLabelText('Reading font')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Reset Workspace/ }));

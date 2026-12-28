@@ -58,7 +58,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // ⌘K / Ctrl+K jumps to the notebook search.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && homeSearchRef.current) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && homeSearchRef.current
+        && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
         e.preventDefault();
         homeSearchRef.current.focus();
       }
@@ -138,6 +139,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const createModalRef = useModalFocus(isCreateOpen, () => setIsCreateOpen(false));
   const [editingSubject, setEditingSubject] = useState<Subject | null>(null);
   const [deletingSubject, setDeletingSubject] = useState<Subject | null>(null);
+  const editModalRef = useModalFocus(!!editingSubject, () => setEditingSubject(null));
+  const deleteModalRef = useModalFocus(!!deletingSubject, () => setDeletingSubject(null));
+  const resetModalRef = useModalFocus(isResetConfirmOpen, () => setIsResetConfirmOpen(false));
+  const [archiveError, setArchiveError] = useState<{ subject: Subject; message: string } | null>(null);
+  const [archiving, setArchiving] = useState<string | null>(null);
 
   // Form states
   const [formName, setFormName] = useState('');
@@ -223,8 +229,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     try {
       await onUpdateSubject(editingSubject.id, {
         name: formName.trim(),
-        course_code: formCode.trim() || undefined,
-        description: formDesc.trim() || undefined,
+        // Omitting a field means keep its previous value. Send an explicit clear.
+        course_code: formCode.trim(),
+        description: formDesc.trim(),
       });
       setEditingSubject(null);
     } catch (err: any) {
@@ -239,11 +246,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setSubmitting(true);
     try {
       await onDeleteSubject(deletingSubject.id);
+      setArchiveError((old) => old?.subject.id === deletingSubject.id ? null : old);
       setDeletingSubject(null);
     } catch (err: any) {
       alert(err.message || 'Failed to delete notebook.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const changeArchive = async (subject: Subject) => {
+    if (archiving) return;
+    setMenuOpenSubjectId(null);
+    setArchiveError(null);
+    setArchiving(subject.id);
+    try {
+      await (subject.is_archived ? onRestoreSubject : onArchiveSubject)(subject.id);
+    } catch (error) {
+      const action = subject.is_archived ? 'restore' : 'archive';
+      const detail = error instanceof Error ? error.message : 'Check your connection.';
+      setArchiveError({ subject, message: `Could not ${action} “${subject.name}”. ${detail}` });
+    } finally {
+      setArchiving(null);
     }
   };
 
@@ -277,7 +301,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .filter((s) => (mode === 'all' ? true : mode === 'active' ? !s.is_archived : s.is_archived))
       .filter((s) => {
         if (!deferredSearch.trim()) return true;
-        const q = deferredSearch.toLowerCase();
+        const q = deferredSearch.trim().toLowerCase();
         return (
           s.name.toLowerCase().includes(q) ||
           (s.course_code && s.course_code.toLowerCase().includes(q)) ||
@@ -314,6 +338,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           setMenuOpenSubjectId(menuOpenSubjectId === s.id ? null : s.id);
                         }}
                         aria-label={`Options for ${s.name}`}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpenSubjectId === s.id}
+                        disabled={archiving === s.id}
                         title="More options"
                       >
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -332,6 +359,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             onClick={(e) => {
                               e.stopPropagation();
                               setMenuOpenSubjectId(null);
+                              e.currentTarget.closest('.notebook-item-actions')?.querySelector<HTMLButtonElement>('.notebook-menu-btn')?.focus();
                               openEditModal(s, e);
                             }}
                           >
@@ -348,9 +376,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               role="menuitem"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setMenuOpenSubjectId(null);
-                                onRestoreSubject(s.id);
+                                void changeArchive(s);
                               }}
+                              disabled={!!archiving}
                             >
                               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                                 <polyline points="1 4 1 10 7 10" />
@@ -365,9 +393,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               role="menuitem"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setMenuOpenSubjectId(null);
-                                onArchiveSubject(s.id);
+                                void changeArchive(s);
                               }}
+                              disabled={!!archiving}
                             >
                               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                                 <polyline points="21 8 21 21 3 21 3 8" />
@@ -406,6 +434,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             onClick={(e) => {
                               e.stopPropagation();
                               setMenuOpenSubjectId(null);
+                              e.currentTarget.closest('.notebook-item-actions')?.querySelector<HTMLButtonElement>('.notebook-menu-btn')?.focus();
                               setDeletingSubject(s);
                             }}
                           >
@@ -446,7 +475,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <span className="guest-workspace-notice-text">
                 {temporary
                   ? 'Browser storage is unavailable. Reloading or closing this tab will end access to this workspace. Copy any notes you need first.'
-                  : 'Your notebooks are private to this browser session. Keep site data enabled to reopen them. No sign-in required.'}
+                  : 'Your access key is private to this browser session. Keep site data to reopen your notebooks. No sign-in required.'}
               </span>
             </div>
             <button
@@ -827,6 +856,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 />
               </div>
 
+              {archiveError && subjects.some((s) => s.id === archiveError.subject.id) && (
+                <div className="form-error-banner" role="alert">
+                  <p>{archiveError.message}</p>
+                  <button type="button" className="btn btn-secondary" onClick={() => void changeArchive(archiveError.subject)}>
+                    Try again
+                  </button>
+                  <button type="button" className="btn btn-ghost" onClick={() => setArchiveError(null)}>Dismiss</button>
+                </div>
+              )}
               {loadError ? (
                 <div className="dashboard-empty-state" role="alert">
                   <p>{loadError}</p>
@@ -979,7 +1017,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </button>
             </div>
             <form onSubmit={handleCreateSubmit} className="modal-form">
-              {formError && <div className="form-error-banner">{formError}</div>}
+              {formError && <div className="form-error-banner" role="alert">{formError}</div>}
               <div className="form-group">
                 <label htmlFor="create-subj-name">
                   Notebook name *
@@ -987,6 +1025,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </label>
                 <input
                   id="create-subj-name"
+                  maxLength={200}
                   type="text"
                   required
                   value={formName}
@@ -999,6 +1038,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <label htmlFor="create-subj-code">Course code <span>Optional</span></label>
                 <input
                   id="create-subj-code"
+                  maxLength={50}
                   type="text"
                   value={formCode}
                   onChange={(e) => setFormCode(e.target.value)}
@@ -1009,6 +1049,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <label htmlFor="create-subj-desc">Description <span>Optional</span></label>
                 <textarea
                   id="create-subj-desc"
+                  maxLength={2000}
                   rows={3}
                   value={formDesc}
                   onChange={(e) => setFormDesc(e.target.value)}
@@ -1029,9 +1070,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* Edit Notebook Modal */}
       {editingSubject && (
         <div className="modal-backdrop" onClick={() => setEditingSubject(null)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
+          <div ref={editModalRef} className="modal-content" role="dialog" aria-modal="true"
+            aria-labelledby="edit-notebook-title" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h2>Edit notebook</h2>
+              <h2 id="edit-notebook-title">Edit notebook</h2>
               <button
                 type="button"
                 className="modal-close-btn"
@@ -1042,7 +1084,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </button>
             </div>
             <form onSubmit={handleEditSubmit} className="modal-form">
-              {formError && <div className="form-error-banner">{formError}</div>}
+              {formError && <div className="form-error-banner" role="alert">{formError}</div>}
               <div className="form-group">
                 <label htmlFor="edit-subj-name">
                   Notebook name *
@@ -1050,6 +1092,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </label>
                 <input
                   id="edit-subj-name"
+                  maxLength={200}
                   type="text"
                   required
                   value={formName}
@@ -1062,6 +1105,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <label htmlFor="edit-subj-code">Course code (optional)</label>
                 <input
                   id="edit-subj-code"
+                  maxLength={50}
                   type="text"
                   value={formCode}
                   onChange={(e) => setFormCode(e.target.value)}
@@ -1072,6 +1116,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <label htmlFor="edit-subj-desc">Description (optional)</label>
                 <textarea
                   id="edit-subj-desc"
+                  maxLength={2000}
                   rows={3}
                   value={formDesc}
                   onChange={(e) => setFormDesc(e.target.value)}
@@ -1091,9 +1136,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* Delete Confirmation Modal */}
       {deletingSubject && (
         <div className="modal-backdrop" onClick={() => setDeletingSubject(null)}>
-          <div className="modal-content modal-content-sm" onClick={(e) => e.stopPropagation()}>
+          <div ref={deleteModalRef} className="modal-content modal-content-sm" role="dialog" aria-modal="true"
+            aria-labelledby="delete-notebook-title" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h2>Delete notebook?</h2>
+              <h2 id="delete-notebook-title">Delete notebook?</h2>
               <button
                 type="button"
                 className="modal-close-btn"
@@ -1137,9 +1183,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* Reset Workspace Confirmation Modal */}
       {isResetConfirmOpen && (
         <div className="modal-backdrop" onClick={() => setIsResetConfirmOpen(false)}>
-          <div className="modal-content modal-content-sm" onClick={(e) => e.stopPropagation()}>
+          <div ref={resetModalRef} className="modal-content modal-content-sm" role="dialog" aria-modal="true"
+            aria-labelledby="reset-workspace-title" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h2>Reset Workspace?</h2>
+              <h2 id="reset-workspace-title">Reset Workspace?</h2>
               <button
                 type="button"
                 className="modal-close-btn"
@@ -1150,7 +1197,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </button>
             </div>
             <div className="modal-body-p">
-              Start a new guest workspace? This will create a fresh workspace for this browser, clearing all local notebooks, documents, and notes.
+              Start a new guest workspace? This browser will lose access to your current notebooks, sources, chats and notes. Export your notes first if you want to keep a copy.
             </div>
             <div className="modal-actions">
               <button
