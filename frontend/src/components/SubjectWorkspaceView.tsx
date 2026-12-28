@@ -1,7 +1,7 @@
 import { EmptyStateIcon } from './EmptyStateIcon';
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useNoteEditor } from '../useNoteEditor';
-import { downloadFile, exportAllNotes, notebookMarkdown } from '../exportNotes';
+import { downloadFile, exportAllNotes, notebookMarkdown, unsavedMarkdown } from '../exportNotes';
 import { api } from '../api';
 import { settingsForDepth } from '../answerDepth';
 import {
@@ -103,20 +103,25 @@ function readPanelPref(key: string): boolean {
     return true;
   }
 }
-function readDraft(key: string): string {
-  try {
-    return window.sessionStorage.getItem(key) ?? '';
-  } catch {
-    return '';
-  }
-}
-function writeDraft(key: string, value: string): void {
-  try {
-    if (value) window.sessionStorage.setItem(key, value);
-    else window.sessionStorage.removeItem(key);
-  } catch {
-    /* storage unavailable: the draft lives in memory only */
-  }
+function createDraftStore() {
+  // Storage can be readable but full. An unsaved edit (including clearing the
+  // input) must win over the last successful write when switching chats.
+  const local = new Map<string, string>();
+  return {
+    readDraft(key: string) {
+      if (local.has(key)) return local.get(key)!;
+      try { return window.sessionStorage.getItem(key) ?? ''; } catch { return ''; }
+    },
+    writeDraft(key: string, value: string) {
+      try {
+        if (value) window.sessionStorage.setItem(key, value);
+        else window.sessionStorage.removeItem(key);
+        local.delete(key);
+      } catch {
+        local.set(key, value);
+      }
+    },
+  };
 }
 const AUTO_RENAME_KEY = 'notebookspace_auto_rename';
 type SourceSortKey = 'title' | 'date';
@@ -142,7 +147,7 @@ const STARTER_PROMPTS = [
 ];
 
 /** Notebook title that reads as plain text until clicked, then edits in place. Enter/blur saves, Escape cancels. */
-const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => Promise<void>; editSignal?: number }> = ({ name, onRename, editSignal = 0 }) => {
+const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => void; editSignal?: number }> = ({ name, onRename, editSignal = 0 }) => {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -156,22 +161,23 @@ const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => Promi
     doneRef.current = true;
     const next = draft.trim();
     setEditing(false);
-    if (save && next && next !== name) void onRename(next).catch(() => undefined);
+    if (save && next && next !== name) onRename(next);
   };
   return (
     <h1 className="workspace-subject-pill-name notebook-title">
       {editing ? (
-        <input ref={inputRef} className="notebook-title-input" value={draft} aria-label="Notebook name" maxLength={120}
+        <input ref={inputRef} className="notebook-title-input" value={draft} aria-label="Notebook name" maxLength={200}
           size={Math.max(draft.length, 3)}
           onChange={(e) => setDraft(e.target.value)} onBlur={() => finish(true)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) { e.stopPropagation(); return; }
             if (e.key === 'Enter') { e.preventDefault(); finish(true); }
             else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setDraft(name); finish(false); }
           }} />
       ) : (
         <span className="notebook-title-text" role="button" tabIndex={0} title="Click to rename"
           onClick={() => { doneRef.current = false; setDraft(name); setEditing(true); }}
-          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); doneRef.current = false; setDraft(name); setEditing(true); } }}>{name}</span>
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ' || e.key === 'F2') { e.preventDefault(); doneRef.current = false; setDraft(name); setEditing(true); } }}>{name}</span>
       )}
     </h1>
   );
@@ -180,6 +186,7 @@ const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => Promi
 interface SubjectWorkspaceViewProps {
   subject: Subject;
   saveBeforeLeave?: React.MutableRefObject<(() => Promise<boolean>) | null>;
+  takeUnsavedWork?: React.MutableRefObject<(() => string) | null>;
   sources: Source[];
   conversations?: Conversation[];
   notes: Note[];
@@ -214,6 +221,7 @@ interface SubjectWorkspaceViewProps {
   messages: MessageItem[];
   chatLoading: boolean;
   historyLoading?: boolean;
+  historyError?: boolean;
   onStopGeneration?: () => void;
   onResetWorkspace?: () => Promise<void>;
   /** Removes every turn of the open chat. */
@@ -242,6 +250,7 @@ interface ReturnTarget {
 export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   subject,
   saveBeforeLeave,
+  takeUnsavedWork,
   sources,
   conversations,
   notes,
@@ -270,6 +279,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   messages,
   chatLoading,
   historyLoading = false,
+  historyError = false,
   onStopGeneration,
   onResetWorkspace,
   onClearChat,
@@ -289,6 +299,17 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const [isContextCollapsed, setIsContextCollapsed] = useState(() => overlayViewport() || !readPanelPref(CONTEXT_PREF_KEY));
   const [renameTick, setRenameTick] = useState(0);
+  const [titleChange, setTitleChange] = useState<{ name: string; status: 'saving' | 'failed' } | null>(null);
+  const renameNotebook = async (name: string) => {
+    if (!onRenameSubject || titleChange?.status === 'saving') return;
+    setTitleChange({ name, status: 'saving' });
+    try {
+      await onRenameSubject(name);
+      setTitleChange(null);
+    } catch {
+      setTitleChange({ name, status: 'failed' });
+    }
+  };
   const contextToggleRef = useRef<HTMLButtonElement>(null);
   const navToggleRef = useRef<HTMLButtonElement>(null);
   const navPanelRef = useRef<HTMLElement>(null);
@@ -701,6 +722,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
 
   // Composer & Turn Feedback
   // The draft question is kept per notebook and session, so switching, reloading or a failed send never loses it.
+  const [{ readDraft, writeDraft }] = useState(createDraftStore);
   const draftKey = `notebookspace_draft_${subject.id}_${activeConversationId || 'new'}`;
   const draftKeyRef = useRef(draftKey);
   const [question, setQuestionState] = useState(() => readDraft(draftKey));
@@ -712,7 +734,16 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     if (draftKeyRef.current === draftKey) return;
     draftKeyRef.current = draftKey;
     setQuestionState(readDraft(draftKey));
-  }, [draftKey]);
+  }, [draftKey, readDraft]);
+  useLayoutEffect(() => {
+    if (!takeUnsavedWork) return;
+    takeUnsavedWork.current = () => {
+      const note = editor.takeUnsavedNote();
+      writeDraft(draftKey, '');
+      return unsavedMarkdown(note, question);
+    };
+    return () => { takeUnsavedWork.current = null; };
+  }, [takeUnsavedWork, editor.takeUnsavedNote, draftKey, question, writeDraft]);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [savedNoteMsgId, setSavedNoteMsgId] = useState<string | null>(null);
   const [savingNoteMsgId, setSavingNoteMsgId] = useState<string | null>(null);
@@ -1505,8 +1536,9 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               <BrandLogo size={24} />
             </button>
           </div>
-          <div className="workspace-subject-pill workspace-notebook-identity">
-            <NotebookTitle name={subject.name} onRename={onRenameSubject} editSignal={renameTick} />
+          <div className="workspace-subject-pill workspace-notebook-identity" aria-busy={titleChange?.status === 'saving'}>
+            <NotebookTitle name={titleChange?.status === 'saving' ? titleChange.name : subject.name}
+              onRename={onRenameSubject && titleChange?.status !== 'saving' ? renameNotebook : undefined} editSignal={renameTick} />
           </div>
         </div>
         <div className="workspace-top-right workspace-essential-actions">
@@ -1545,6 +1577,15 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
             })} />
         </div>
       </header>
+      {titleChange?.status === 'failed' && (
+        <div role="alert" className="form-error-banner notebook-rename-error">
+          <span>Could not rename this notebook.</span>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => void renameNotebook(titleChange.name)}>
+            Retry rename
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setTitleChange(null)}>Dismiss</button>
+        </div>
+      )}
       {/* ======================================================================
           3-COLUMN WORKSPACE BODY
           ====================================================================== */}
@@ -1765,7 +1806,18 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 </div>
               </div>
             </div>
-          ) : sources.length === 0 ? (
+          ) : historyError ? (
+            <div className="empty-state-scroll-container">
+              <div className="empty-state-centered-box">
+                <p role="alert">Could not load this conversation. Check your connection and try again.</p>
+                {activeConversationId && onSelectConversation && (
+                  <button type="button" className="btn btn-secondary" onClick={() => onSelectConversation(activeConversationId)}>
+                    Retry conversation
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : sources.length === 0 && messages.length === 0 ? (
             <div className="empty-state-scroll-container">
               <div className="study-intro workspace-zero-sources-box" data-testid="zero-sources-state">
                 <BrandLogo size={28} />
@@ -1845,13 +1897,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                             {msg.abstained || msg.abstain_reason === 'generation_failed' ? (
                               (() => {
                                 const copy = abstainCopy(msg, selectedSourceIds.length);
-                                const recoveryChips: string[] = [];
-                                if (selectedSourceIds.length > 0) {
-                                  recoveryChips.push('Summarize selected sources');
-                                } else if (sources.length > 0) {
-                                  recoveryChips.push('Summarize sources');
-                                }
-                                recoveryChips.push('List key topics');
+                                const recoveryChips = ['Summarize selected sources', 'List key topics'];
                                 const hasSyllabusOrPolicy = sources.some((s) =>
                                   /syllabus|policy|grading|schedule|handout|rule/i.test(s.title || s.file_name || '')
                                 );
@@ -1867,18 +1913,19 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                         ? <><span>{copy.title}.</span> <span>{copy.body}</span></>
                                         : abstainText(msg, selectedSourceIds.length)}
                                     </p>
-                                    <div className="abstain-recovery-chips" role="group" aria-label="Suggested follow-up questions">
-                                      {recoveryChips.slice(0, 3).map((chipText) => (
+                                    {someReadySelected && <div className="abstain-recovery-chips" role="group" aria-label="Suggested follow-up questions">
+                                      {recoveryChips.map((chipText) => (
                                         <button
                                           key={chipText}
                                           type="button"
+                                          disabled={chatLoading}
                                           className="starter-chip-btn abstain-recovery-chip"
                                           onClick={() => { void Promise.resolve(onSendMessage(chipText)).catch(() => undefined); }}
                                         >
                                           {chipText}
                                         </button>
                                       ))}
-                                    </div>
+                                    </div>}
                                     <div className="answer-action-toolbar">
                                       <button
                                         type="button"
@@ -2103,6 +2150,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 onStop={handleSafeStopGeneration}
                 scope={composerScope}
                 blockedReason={historyLoading ? 'Loading your conversation'
+                  : historyError ? 'Retry your conversation to continue'
                   : sources.length === 0 ? 'Add a source to start chatting'
                   : readySources.length === 0 ? 'Waiting for a ready source'
                   : !someReadySelected ? 'Select a source to ask a question' : undefined}

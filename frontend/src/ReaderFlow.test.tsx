@@ -29,7 +29,7 @@ const message: MessageItem = {
   selected_source_ids: ['a'], source_versions: { a: 1 },
   tokens: { input: 1, output: 1, total: 2 }, latency: 0, created_at: '2026-11-09',
 };
-// A second source keeps the notebook from showing its empty state when the cited one is gone.
+// An unrelated source must never open when the cited one is gone.
 const other = mkSource({ id: 'z', title: 'Other', file_name: 'z.pdf' });
 const done = async () => {};
 const view = (sources: Source[] = [mkSource()], messages: MessageItem[] = [message]) => (

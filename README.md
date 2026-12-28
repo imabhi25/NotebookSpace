@@ -23,6 +23,8 @@ On two 30-question sets from an OpenStax textbook, the hybrid retriever found th
 - **Grounded answers with citations.** Inline citation chips like `[syllabus.pdf p.2]` open the source with the passage highlighted. When two sources disagree (e.g. a syllabus vs. a later announcement), both are cited and the conflict is flagged.
 - **Retrieval inspector.** A 2D PCA plot of the query against chunk embeddings, ranked passages with raw vs. boosted scores, and a slider to tune the hybrid (semantic + keyword) weighting.
 - **Note studio.** A rich-text editor in the side panel; one click saves an answer as a note with its citations. Note HTML is sanitized against XSS.
+- **Draft recovery.** If chat history fails to load, retry that conversation while keeping the editor open. If another tab resets the guest workspace, download the open unsaved note and question as Markdown before continuing. This download stays local.
+- **Chat history.** Removing the first question moves the automatic session title to the next question. Clearing the chat resets that title to “New Conversation” and keeps notes and sources. NotebookSpace recognizes automatic titles by matching the first question’s first 40 characters and any trailing ellipsis.
 
 ![Retrieval inspector with 2D PCA projection](docs/media/02-desktop-retrieval.png)
 *Retrieval details: hybrid boost slider, 2D PCA projection of the query and chunks, and passages ranked by raw cosine and final score.*
@@ -95,7 +97,7 @@ CI=true pytest -q -rs          # use a migrated test database and fail on skippe
 node scripts/check-visual-tokens.cjs
 ```
 
-The Chromium guest journey covers sample creation, citations, dropped note and chat responses, offline Markdown export, browser Back, session recovery, mobile controls, source selection, chat history and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
+The Chromium guest journey covers sample creation, citations, dropped note and chat responses, offline Markdown export, browser Back, session recovery, mobile controls, source selection, failed chat switches, cross-tab reset and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
 
 ```bash
 LLM_PROVIDER=fake uvicorn api.main:app --host 127.0.0.1 --port 8000
@@ -112,8 +114,8 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest) | 366 passing |
-| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 346 passing |
+| Frontend tests (Vitest) | 387 passing |
+| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 356 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
 | MDN HTTP Observatory | A+ |
@@ -127,5 +129,7 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 - **Frontend** — Deploy `frontend/` on Vercel or use the root Netlify configuration. Leave `VITE_API_BASE_URL` unset for the same-origin `/api` proxy. Set a different proxy destination in `frontend/vercel.json` or `frontend/public/_redirects` if you host your own API.
 
 When demo mode is enabled and the shared collection is empty, `/demo` uses the six synthetic course documents from the benchmark. The server builds a read-only index in memory on the first search. This leaves private notebooks and the shared database unchanged. Stored shared documents take precedence.
+
+Notebook chat, `/ask` and `/search` accept 1 to 4,000 Unicode characters after trimming surrounding whitespace. Invalid requests return HTTP 422 with the field location, error type and message. In the public demo, Stop restores the pending question for editing and keeps prior answers. A request already sent to the provider may still finish.
 
 Roll out the API before the frontend so the server understands request IDs, stopping and deleting turns, public passage selection, and sample replacement.

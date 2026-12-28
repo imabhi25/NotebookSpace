@@ -75,8 +75,16 @@ export function notebookMarkdown(
   return parts.join('\n\n') + '\n';
 }
 
-function draftSection(draft: OpenNote): string {
+function draftSection(draft: Pick<OpenNote, 'title' | 'html'>): string {
   return '### ' + (draft.title.trim() || 'New Note') + '\n\n' + richTextMarkdown(draft.html);
+}
+
+/** After a session switch only recover edits from this tab, never the saved notebook or chat. */
+export function unsavedMarkdown(note: Pick<OpenNote, 'title' | 'html'> | null, question: string): string {
+  const parts: string[] = [];
+  if (note) parts.push(draftSection(note));
+  if (question.trim()) parts.push('### Unsent question\n\n' + question);
+  return parts.join('\n\n');
 }
 
 /** Downloads every notebook's notes as one JSON file. Rejects if any request fails. */

@@ -172,6 +172,20 @@ describe('Session drafts (mocked)', () => {
     render(<Harness conv="c1" />);
     expect(box().value).toBe('survives reload');
   });
+  it('retains the latest drafts across chats when the browser refuses storage writes', () => {
+    window.sessionStorage.setItem('notebookspace_draft_p1_c1', 'old saved question');
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+    const { rerender } = render(<Harness conv="c1" />);
+    expect(box()).toHaveValue('old saved question');
+    fireEvent.change(box(), { target: { value: 'updated local question' } });
+    rerender(<Harness conv="c2" />);
+    expect(box()).toHaveValue('');
+    fireEvent.change(box(), { target: { value: 'a different draft' } });
+    rerender(<Harness conv="c1" />);
+    expect(box()).toHaveValue('updated local question');
+    rerender(<Harness conv="c2" />);
+    expect(box()).toHaveValue('a different draft');
+  });
   it('clears the draft when the send succeeds', async () => {
     const onSend = vi.fn(async () => {});
     render(<Harness conv="c1" onSend={onSend} />);

@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import datetime
 import json
 import logging
 import re
@@ -1282,14 +1283,43 @@ def delete_conversation(
                 return bool(row)
 
 
-def _touch_conversation(cur, conversation_id: str | UUID) -> None:
+def _question_title(text: str) -> str:
+    return text[:40] + ("..." if len(text) > 40 else "")
+
+
+def _lock_conversation(conn, user_id: str | UUID, conversation_id: str | UUID) -> str | None:
+    # Serialize short writes before assigning a timestamp or looking up the
+    # next message. Two tabs must agree on which question an answer follows.
+    # Generation and retrieval happen outside these transactions.
+    row = conn.execute(
+        "SELECT title FROM conversations WHERE id = %s AND user_id = %s FOR NO KEY UPDATE",
+        (str(conversation_id), str(user_id)),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _touch_conversation(
+    cur, conversation_id: str | UUID, title: str, *, added_question: bool = False,
+    removed_question: tuple[datetime, UUID, str] | None = None,
+) -> None:
+    # Conversations have no auto-title flag. Only replace an exact
+    # match for the removed first question, preserving custom session names.
+    if (added_question and title == "New Conversation") or (
+        removed_question and title == _question_title(removed_question[2])
+    ):
+        cur.execute(
+            """SELECT created_at, id, LEFT(content, 41) FROM messages
+               WHERE conversation_id = %s AND role = 'user' ORDER BY created_at, id LIMIT 1""",
+            (str(conversation_id),),
+        )
+        first = cur.fetchone()
+        if not removed_question or not first or removed_question[:2] < first[:2]:
+            title = _question_title(first[2]) if first else "New Conversation"
     cur.execute(
-        "UPDATE conversations SET updated_at = clock_timestamp() WHERE id = %s RETURNING subject_id",
-        (str(conversation_id),),
+        "UPDATE conversations SET updated_at = clock_timestamp(), title = %s WHERE id = %s RETURNING subject_id",
+        (title, str(conversation_id)),
     )
-    row = cur.fetchone()
-    if row:
-        _touch_subject(cur, row[0])
+    _touch_subject(cur, cur.fetchone()[0])
 
 
 class TurnChangedError(Exception):
@@ -1309,6 +1339,8 @@ def change_requested_turn(
     with transaction() as conn:
         # Use the same lock as save_message. A racing completion can neither
         # resurrect a removed question nor append a second answer after Stop.
+        if _lock_conversation(conn, user_id, conversation_id) is None:
+            return {"deleted": 0} if remove else None
         question = conn.execute(
             """SELECT m.created_at FROM messages m JOIN conversations c ON c.id = m.conversation_id
                WHERE c.user_id = %s AND c.subject_id = %s AND c.id = %s AND m.user_id = c.user_id
@@ -1343,12 +1375,16 @@ def clear_conversation_messages(
 ) -> int:
     """Remove a turn or clear a single owned chat, leaving the conversation itself intact."""
     with get_connection(db_url) as conn, conn.transaction(), conn.cursor() as cur:
+        title = _lock_conversation(conn, user_id, conversation_id)
+        if title is None:
+            raise TurnChangedError
         cur.execute(
             """
             DELETE FROM messages m USING conversations c
             WHERE c.id = m.conversation_id AND c.user_id = m.user_id
               AND c.id = %s AND c.user_id = %s AND c.subject_id = %s
-              AND (%s OR m.id = ANY(%s::uuid[]));
+              AND (%s OR m.id = ANY(%s::uuid[]))
+            RETURNING m.created_at, m.id, CASE WHEN m.role = 'user' THEN LEFT(m.content, 41) END;
             """,
             (str(conversation_id), str(user_id), str(subject_id), message_ids is None, message_ids or []),
         )
@@ -1356,7 +1392,8 @@ def clear_conversation_messages(
         if message_ids is not None and count != len(set(message_ids)):
             raise TurnChangedError
         if count:
-            _touch_conversation(cur, conversation_id)
+            removed = min((row for row in cur if row[2] is not None), default=None)
+            _touch_conversation(cur, conversation_id, title, removed_question=removed)
         return count
 
 
@@ -1371,22 +1408,27 @@ def delete_message(
         UUID(str(message_id))
     except (ValueError, TypeError):
         return False
-    query = "DELETE FROM messages WHERE id = %s AND user_id = %s"
-    params: list[Any] = [str(message_id), str(user_id)]
-    if conversation_id is not None:
-        query += " AND conversation_id = %s"
-        params.append(str(conversation_id))
-    if role is not None:
-        query += " AND role = %s"
-        params.append(role)
-    with get_connection(db_url) as conn:
-        with conn.transaction():
-            with conn.cursor() as cur:
-                cur.execute(query + " RETURNING conversation_id", tuple(params))
-                row = cur.fetchone()
-                if row:
-                    _touch_conversation(cur, row[0])
-                return bool(row)
+    with get_connection(db_url) as conn, conn.transaction(), conn.cursor() as cur:
+        if conversation_id is None:
+            cur.execute("SELECT conversation_id FROM messages WHERE id = %s AND user_id = %s",
+                        (str(message_id), str(user_id)))
+            row = cur.fetchone()
+            if not row:
+                return False
+            conversation_id = row[0]
+        title = _lock_conversation(conn, user_id, conversation_id)
+        if title is None:
+            return False
+        cur.execute(
+            """DELETE FROM messages WHERE id = %s AND user_id = %s AND conversation_id = %s
+                 AND (%s::text IS NULL OR role = %s)
+               RETURNING created_at, id, CASE WHEN role = 'user' THEN LEFT(content, 41) END""",
+            (str(message_id), str(user_id), str(conversation_id), role, role),
+        )
+        row = cur.fetchone()
+        if row:
+            _touch_conversation(cur, conversation_id, title, removed_question=row if row[2] is not None else None)
+        return bool(row)
 
 
 def save_message(
@@ -1416,6 +1458,9 @@ def save_message(
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
+                title = _lock_conversation(conn, user_id, conversation_id)
+                if title is None:
+                    raise TurnChangedError
                 if role == "assistant" and reply_to_id:
                     cur.execute(
                         """SELECT created_at FROM messages
@@ -1490,7 +1535,7 @@ def save_message(
                 row = cur.fetchone()
                 if not row:
                     raise TurnChangedError
-                _touch_conversation(cur, conversation_id)
+                _touch_conversation(cur, conversation_id, title, added_question=role == "user")
                 return {
                     "id": str(row[0]),
                     "conversation_id": str(row[1]),

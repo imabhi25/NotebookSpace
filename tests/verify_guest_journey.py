@@ -197,6 +197,53 @@ def check_offline_note(page: Page) -> None:
     print("Browser Back, offline Markdown export and note recovery passed.")
 
 
+def check_history_recovery(page: Page) -> None:
+    """A failed chat switch must leave the note editor and both drafts intact."""
+    composer = page.get_by_role("textbox", name="Ask a question about your course materials")
+    question = "Draft for my earlier session"
+    composer.fill(question)
+    button(page, "Conversation history").click()
+    previous = page.locator(".history-row.active").get_attribute("aria-label")
+    assert previous
+    with expect_write(page, "/conversations") as created:
+        button(page, "New session").click()
+    assert created.value.ok
+    expect(page.get_by_test_id("starter-state")).to_be_visible()
+    expect(composer).to_have_value("")
+
+    notes = "**/subjects/*/notes"
+    messages = "**/subjects/*/conversations/*/messages"
+    page.route(notes, lambda route: (
+        route.abort("failed") if route.request.method == "POST" else route.continue_()
+    ))
+    page.get_by_test_id("new-note-btn").click()
+    body = page.get_by_role("textbox", name="Note body")
+    draft = "Keep this note through a failed conversation switch."
+    body.fill(draft)
+    expect(button(page, "Retry save")).to_be_visible()
+    page.route(messages, lambda route: (
+        route.abort("failed") if route.request.method == "GET" else route.continue_()
+    ))
+    button(page, "Conversation history").click()
+    button(page, previous).click()
+    expect(button(page, "Retry conversation")).to_be_visible()
+    expect(body).to_have_text(draft)
+    expect(composer).to_be_disabled()
+    page.unroute(messages)
+    button(page, "Retry conversation").click()
+    expect(page.get_by_test_id("answer-view")).to_be_visible()
+    expect(composer).to_have_value(question)
+    expect(body).to_have_text(draft)
+    composer.fill("")
+    page.unroute(notes)
+    with expect_write(page, "/notes") as saved:
+        button(page, "Retry save").click()
+    assert saved.value.ok and draft in saved.value.json()["content"]
+    button(page, "Notes").click()
+    expect(page.get_by_text(draft, exact=True)).to_be_visible()
+    print("Conversation retry kept the selected chat, unsent question and offline note.")
+
+
 def check_chat(page: Page) -> str:
     button(page, "Create new notebook").click()
     page.get_by_label(re.compile("Notebook name")).fill("Algorithms lab")
@@ -244,6 +291,7 @@ def check_chat(page: Page) -> str:
     page.reload()
     expect(page.get_by_test_id("answer-view")).to_have_count(1)
     expect(page.get_by_role("heading", name=question)).to_have_count(1)
+    check_history_recovery(page)
     button(page, "Notebook actions").click()
     page.get_by_role("menuitem", name=re.compile("Delete chat history")).click()
     with expect_write(page, "/messages", "DELETE") as clear:
@@ -254,8 +302,58 @@ def check_chat(page: Page) -> str:
     expect(page.get_by_test_id("chat-history-loading")).to_have_count(0)
     expect(page.get_by_test_id("answer-view")).to_have_count(0)
     expect(page.get_by_role("heading", name=question)).to_have_count(0)
+    button(page, "Conversation history").click()
+    expect(page.locator(".history-row.active")).to_have_attribute("aria-label", "New Conversation")
+    expect(button(page, question)).to_have_count(0)
+    button(page, "Conversation history").click()
     print("Manual notebook, text ingestion, scoped retrieval, lost reply, retry and history clearing passed.")
     return page.url
+
+
+def check_workspace_reset(page: Page, errors: list[str]) -> None:
+    """A reset closes other tabs without uploading their unsaved changes."""
+    peer = page.context.new_page()
+    peer.on("pageerror", lambda error: errors.append(str(error)))
+    peer.goto(page.url)
+    question = "An unsent question from an earlier session."
+    draft = "Keep this draft only on this device."
+    peer.get_by_role("textbox", name="Ask a question about your course materials").fill(question)
+    attempted = []
+
+    def block_save(route):
+        if route.request.method == "POST":
+            attempted.append(True)
+            return route.abort("failed")
+        return route.continue_()
+
+    peer.route("**/subjects/*/notes", block_save)
+    peer.get_by_test_id("new-note-btn").click()
+    peer.get_by_role("textbox", name="Note body").fill(draft)
+    expect(button(peer, "Retry save")).to_be_visible()
+    attempts_before_reset = len(attempted)
+    page.bring_to_front()
+    button(page, "Settings").click()
+    page.get_by_role("menuitem", name="Reset workspace").click()
+    button(page, "Reset Workspace").click()
+    expect(page.get_by_test_id("create-sample-notebook-btn")).to_be_visible()
+    expect(page.get_by_text("Algorithms lab")).to_have_count(0)
+    snapshot(page, "guest_05_workspace_reset")
+
+    peer.bring_to_front()
+    expect(peer.get_by_role("heading", name="Workspace changed in another tab")).to_be_visible()
+    expect(peer.get_by_text("Algorithms lab")).to_have_count(0)
+    expect(peer.get_by_role("textbox", name="Note body")).to_have_count(0)
+    snapshot(peer, "guest_06_unsaved_draft")
+    with peer.expect_download() as exported:
+        button(peer, "Download draft").click()
+    markdown = exported.value.path().read_text(encoding="utf-8")
+    assert draft in markdown and question in markdown
+    assert "Algorithms lab" not in markdown and "Offline lab plan" not in markdown
+    button(peer, "Open current workspace").click()
+    expect(peer.get_by_test_id("create-sample-notebook-btn")).to_be_visible()
+    assert len(attempted) == attempts_before_reset
+    peer.close()
+    print("Workspace reset in another tab closed the old session and recovered only local edits.")
 
 
 def check_temporary_session(page: Page) -> None:
@@ -287,7 +385,8 @@ def run_test() -> None:
         browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CHROMIUM_EXECUTABLE_PATH"))
         errors = []
         requests = Counter()
-        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.on("request", lambda req: requests.update([(req.method, urlsplit(req.url).path)]))
         page.goto(FRONTEND_URL)
@@ -307,12 +406,7 @@ def run_test() -> None:
         expect(other.get_by_text("Lab schedule")).to_have_count(0)
         snapshot(other, "guest_04_visitor_b_isolated")
 
-        button(page, "Settings").click()
-        page.get_by_role("menuitem", name="Reset workspace").click()
-        button(page, "Reset Workspace").click()
-        expect(page.get_by_test_id("create-sample-notebook-btn")).to_be_visible()
-        expect(page.get_by_text("Algorithms lab")).to_have_count(0)
-        snapshot(page, "guest_05_workspace_reset")
+        check_workspace_reset(page, errors)
         temporary = browser.new_page()
         temporary.on("pageerror", lambda error: errors.append(str(error)))
         check_temporary_session(temporary)

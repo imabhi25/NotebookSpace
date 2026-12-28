@@ -14,6 +14,40 @@ def test_health_endpoint():
     assert response.json()["status"] == "ok"
 
 
+@pytest.mark.parametrize("endpoint", ["/ask", "/search"])
+@pytest.mark.parametrize("question", ["  \t\n", "A" * 4001], ids=["blank", "over-limit"])
+def test_public_question_is_checked_before_retrieval_or_quota_use(monkeypatch, endpoint, question):
+    def must_not_run(*args, **kwargs):
+        pytest.fail("Invalid questions should not reach retrieval or the model")
+
+    monkeypatch.setattr("api.main.check_ask_rate_limit", must_not_run)
+    monkeypatch.setattr("api.main.answer_question", must_not_run)
+    monkeypatch.setattr("api.main.search", must_not_run)
+    response = client.post(endpoint, json={"question": question})
+    assert response.status_code == 422
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["body", "question"] and error["msg"]
+    assert "input" not in error and "ctx" not in error
+
+
+def test_question_limits_count_trimmed_unicode_characters_consistently():
+    from api.main import AskRequest, MessageSendRequest, SearchRequest
+    text = "🧪" * 4000
+    for request in (AskRequest, SearchRequest, MessageSendRequest):
+        assert request(question=f"\n{text} ").question == text
+        with pytest.raises(ValueError):
+            request(question=text + "x")
+
+
+def test_validation_errors_do_not_echo_submitted_fields():
+    response = client.post("/auth/register", json={"email": "e" * 321, "password": "tiny"})
+    assert response.status_code == 422
+    errors = response.json()["detail"]
+    assert {error["loc"][-1] for error in errors} == {"email", "password"}
+    assert all(set(error) == {"type", "loc", "msg"} for error in errors)
+    assert "tiny" not in response.text
+
+
 def test_search_endpoint():
     response = client.post("/search", json={"question": "Where are office hours?", "k": 3})
     assert response.status_code == 200

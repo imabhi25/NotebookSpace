@@ -9,15 +9,16 @@ import re
 from pathlib import Path
 import threading
 import time
-from typing import Any, List, Optional
+from typing import Annotated, Any, List, Optional
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import psycopg
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from answering.answer import answer_question
 from answering.llm import LLMServiceError
@@ -95,6 +96,17 @@ app = FastAPI(
     description="Vector search retrieval, notebook management, and grounded conversational assistant.",
     version="2.0.0",
 )
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    # Pydantic's input and context can contain an entire document, password
+    # or note. Clients need only the field, error type and explanation.
+    issues = [
+        {key: error[key] for key in ("loc", "type", "msg") if key in error}
+        for error in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": issues})
+
 
 @app.exception_handler(RetryUnavailable)
 async def _retry_unavailable_handler(request: Request, exc: RetryUnavailable) -> JSONResponse:
@@ -472,20 +484,15 @@ class ConversationRenameRequest(BaseModel):
         return s
 
 
+QuestionText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+
+
 class MessageSendRequest(BaseModel):
     request_id: UUID | None = None
-    question: str = Field(..., max_length=4000)
+    question: QuestionText
     selected_source_ids: list[str] = Field(default_factory=list)
     is_retry: bool = False
     retry_message_id: Optional[str] = None
-
-    @field_validator("question")
-    @classmethod
-    def validate_question(cls, v: str) -> str:
-        s = v.strip()
-        if not s:
-            raise ValueError("Question cannot be empty or whitespace.")
-        return s
 
     @field_validator("selected_source_ids")
     @classmethod
@@ -533,7 +540,7 @@ class NoteUpdateRequest(BaseModel):
 
 # Legacy Models
 class SearchRequest(BaseModel):
-    question: str = Field(..., description="Query string to search for")
+    question: QuestionText = Field(description="Query string to search for")
     k: int = Field(default=5, ge=1, le=50, description="Number of results to retrieve")
 
 
@@ -576,7 +583,7 @@ class TokenUsage(BaseModel):
 
 
 class AskRequest(BaseModel):
-    question: str = Field(..., description="Question to answer")
+    question: QuestionText = Field(description="Question to answer")
     k: int = Field(default=5, ge=1, le=50, description="Number of passages to retrieve")
 
 
@@ -1774,17 +1781,6 @@ def send_message_endpoint(
     check_ask_rate_limit(get_client_ip(request))
 
     settings = subj.get("settings", {})
-
-    # Auto-rename "New Conversation" on first question
-    if not payload.is_retry and conv["title"] == "New Conversation":
-        new_title = payload.question.strip()[:40]
-        if len(payload.question.strip()) > 40:
-            new_title += "..."
-        update_conversation_title(
-            user_id=current_user["id"],
-            conversation_id=conversation_id,
-            title=new_title,
-        )
 
     asst_msg = answer_notebook_question(
         question=payload.question,

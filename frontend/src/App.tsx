@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { api, ApiError, apiErrorMessage, API_BASE_URL } from './api';
+import { api, ApiError, apiErrorMessage, API_BASE_URL, watchWorkspaceChange } from './api';
+import { downloadFile } from './exportNotes';
+import { newRequestId } from './requestId';
+import { demoCitations, isDemoAnswer } from './demo';
 import { takePrefetched, clearPrefetchCache, invalidateNotebook } from './prefetch';
 import {
   Subject,
@@ -14,7 +17,6 @@ import {
   DocumentItem,
   PassageItem,
   AskResponse,
-  normalizeFileName,
 } from './types';
 import { DashboardView } from './components/DashboardView';
 import { SampleProgress, SampleProgressState } from './components/SampleProgress';
@@ -46,6 +48,12 @@ const isDemoFromQuery =
   typeof window !== 'undefined' &&
   new URLSearchParams(window.location.search).get('demo') === 'true';
 
+// Mirror the server's first-question title without splitting a Unicode character.
+function questionTitle(question: MessageItem): string {
+  const chars = Array.from(question.content.trim());
+  return chars.slice(0, 40).join('') + (chars.length > 40 ? '...' : '');
+}
+
 // Remember exclusions per notebook. Newly added sources start selected and an
 // explicit "clear" remains empty on reload when nothing new has been added.
 function initialSelection(subjectId: string, sources: Source[]): string[] {
@@ -65,10 +73,61 @@ const SubjectWorkspaceView = lazyView(
   <WorkspaceSkeleton />
 );
 
-export function App({
+export function App(props: AppProps = {}) {
+  // Unmount the previous session, including dialogs and the notebook list.
+  // The only state carried over is a local, unsaved draft for the user to keep.
+  const [draft, setDraft] = useState<string | null>(null);
+  if (draft === null) return <NotebookApp {...props} onWorkspaceChanged={setDraft} />;
+  return <WorkspaceChanged draft={draft} onContinue={() => {
+    window.history.replaceState({}, '', '/');
+    setDraft(null);
+  }} />;
+}
+
+function WorkspaceChanged({ draft, onContinue }: { draft: string; onContinue: () => void }) {
+  const [downloaded, setDownloaded] = useState(false);
+  const [copyInstead, setCopyInstead] = useState(false);
+  const unsaved = !!draft && !downloaded;
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsaved]);
+  const download = () => {
+    try {
+      downloadFile(new Blob([draft], { type: 'text/markdown' }), 'notebookspace-draft.md');
+      setDownloaded(true);
+    } catch {
+      setCopyInstead(true);
+    }
+  };
+  return (
+    <main className="app-shell">
+      <section className="dashboard-empty-state workspace-change" aria-labelledby="workspace-change-title">
+        <h1 className="empty-heading" id="workspace-change-title">Workspace changed in another tab</h1>
+        <p className="empty-subtext" role="alert">
+          {draft ? 'This tab has an unsaved draft. Download it before continuing. It stays out of the new workspace.'
+            : 'This tab closed the previous workspace. You can now open the current one.'}
+        </p>
+        {draft && <button className="btn btn-primary" type="button" onClick={download}>Download draft</button>}
+        {copyInstead && <textarea readOnly aria-label="Copy your unsaved draft" value={draft} />}
+        <button className={draft ? 'btn btn-secondary' : 'btn btn-primary'} type="button" onClick={onContinue}>
+          {unsaved ? 'Discard draft and continue' : 'Open current workspace'}
+        </button>
+      </section>
+    </main>
+  );
+}
+
+function NotebookApp({
   isDemoMode = import.meta.env.VITE_DEMO_MODE === 'true' || isDemoFromQuery,
   defaultView,
-}: AppProps = {}) {
+  onWorkspaceChanged,
+}: AppProps & { onWorkspaceChanged: (draft: string) => void }) {
   useKeyboardInset();
   // Fetch the workspace code in the background so opening a notebook does not wait on it.
   useEffect(() => {
@@ -100,6 +159,7 @@ export function App({
 
   const [route, setRoute] = useState<{ view: 'notebooks' | 'workspace' | 'demo'; subjectId?: string }>(getInitialRoute);
   const saveBeforeLeave = useRef<(() => Promise<boolean>) | null>(null);
+  const takeUnsavedWork = useRef<(() => string) | null>(null);
   const navigation = useRef(0);
 
   // Sync URL changes via browser back / forward
@@ -182,6 +242,7 @@ export function App({
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [chatLoading, setChatLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
   const [isMobileNotebooksOpen, setIsMobileNotebooksOpen] = useState(false);
   const chatAbortRef = useRef<AbortController | null>(null);
   const retryInFlight = useRef(false);
@@ -190,9 +251,31 @@ export function App({
   // Only the current route can publish a response. In particular, a slow notebook
   // must never render its messages or redirect a newer one back to the library.
   const routeRef = useRef(route);
-  React.useLayoutEffect(() => { routeRef.current = route; }, [route]);
+  React.useLayoutEffect(() => {
+    routeRef.current = route;
+    return () => { routeRef.current = { view: 'notebooks' }; };
+  }, [route]);
   const stillHere = () => routeRef.current === route;
   const conversationRequest = useRef(0);
+  const creatingConversation = useRef<Promise<Conversation> | null>(null);
+
+  React.useLayoutEffect(() => watchWorkspaceChange(() => {
+    clearPrefetchCache();
+    if (route.view === 'demo') {
+      // The public viewer can stay open. Recheck identity before returning to notebooks.
+      setCurrentUser(null);
+      setSubjects([]);
+      return;
+    }
+    if (!currentUser) {
+      // Two tabs might be opening the same browser's first guest session.
+      retryLoad();
+      return;
+    }
+    conversationRequest.current++;
+    chatAbortRef.current?.abort();
+    onWorkspaceChanged(takeUnsavedWork.current?.() ?? '');
+  }), [route, currentUser, onWorkspaceChanged]);
 
   useEffect(() => {
     if (route.view === 'demo') return;
@@ -203,6 +286,7 @@ export function App({
     setMessages([]);
     setActiveConversationId(null);
     setHistoryLoading(false);
+    setHistoryError(false);
     setChatLoading(false);
 
     const load = async () => {
@@ -236,20 +320,7 @@ export function App({
       setStarterQuestions(sqs);
       setSelectedSourceIds(initialSelection(id, srcs));
       setActiveConversationId(first.id);
-      if (convs.length) {
-        const request = ++conversationRequest.current;
-        setHistoryLoading(true);
-        try {
-          const msgs = warmed?.firstMessages ?? await api.getMessages(id, first.id);
-          if (!cancelled && request === conversationRequest.current) {
-            setMessages(applyStoppedFilter(first.id, msgs));
-          }
-        } catch (err) {
-          if (request === conversationRequest.current) throw err;
-        } finally {
-          if (!cancelled && request === conversationRequest.current) setHistoryLoading(false);
-        }
-      }
+      if (convs.length) await loadHistory(id, first.id, warmed?.firstMessages);
     };
 
     void load().catch((err) => {
@@ -265,6 +336,7 @@ export function App({
     return () => {
       cancelled = true;
       conversationRequest.current++;
+      creatingConversation.current = null;
       chatAbortRef.current?.abort();
       chatAbortRef.current = null;
     };
@@ -286,42 +358,60 @@ export function App({
     } catch { return msgs; }
   };
 
-  // Switch conversation
-  const handleSelectConversation = async (convId: string) => {
-    if (!activeSubject) return;
+  // A history outage must not unmount an open editor or change the selected
+  // session on retry. Only the latest session can publish a result or error.
+  const loadHistory = async (subjectId: string, convId: string, prefetched?: MessageItem[] | null) => {
     const request = ++conversationRequest.current;
+    const current = () => request === conversationRequest.current && stillHere();
+    setHistoryError(false);
+    setHistoryLoading(true);
+    try {
+      const msgs = prefetched ?? await api.getMessages(subjectId, convId);
+      if (current()) {
+        setMessages(applyStoppedFilter(convId, msgs));
+        setConversations((prev) => prev.map((c) => c.id === convId ? { ...c, message_count: msgs.length } : c));
+      }
+    } catch {
+      if (current()) setHistoryError(true);
+    } finally {
+      if (current()) setHistoryLoading(false);
+    }
+  };
+
+  const handleSelectConversation = async (convId: string) => {
+    if (!activeSubject || (convId === activeConversationId && (chatLoading || historyLoading))) return;
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
     setChatLoading(false);
     setMessages([]);
     setActiveConversationId(convId);
-    setHistoryLoading(true);
-    try {
-      const msgs = await api.getMessages(activeSubject.id, convId);
-      if (request === conversationRequest.current) setMessages(applyStoppedFilter(convId, msgs));
-    } catch {
-      if (request === conversationRequest.current) setLoadError('Could not load this conversation. Please try again.');
-    } finally {
-      if (request === conversationRequest.current) setHistoryLoading(false);
-    }
+    await loadHistory(activeSubject.id, convId);
   };
 
   // Create new conversation
   const handleCreateConversation = async () => {
-    if (!activeSubject) return;
+    if (!activeSubject || creatingConversation.current) return;
+    const pending = api.createConversation(activeSubject.id, 'New Conversation');
+    creatingConversation.current = pending;
+    const request = conversationRequest.current;
     try {
-      const conv = await api.createConversation(activeSubject.id, 'New Conversation');
-      if (!stillHere()) return;
+      const conv = await pending;
+      if (!stillHere() || creatingConversation.current !== pending) return;
+      setConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
+      // A later selection takes precedence even if creation completed last.
+      if (request !== conversationRequest.current) return;
       conversationRequest.current++;
       chatAbortRef.current?.abort();
       chatAbortRef.current = null;
       setChatLoading(false);
       setHistoryLoading(false);
-      setConversations((prev) => [conv, ...prev]);
+      setHistoryError(false);
       setActiveConversationId(conv.id);
       setMessages([]);
     } catch (err: any) {
-      alert(err.message || 'Failed to create conversation');
+      if (stillHere() && creatingConversation.current === pending) alert(err.message || 'Failed to create conversation');
+    } finally {
+      if (creatingConversation.current === pending) creatingConversation.current = null;
     }
   };
 
@@ -481,7 +571,7 @@ export function App({
     queryText: string,
     options?: { is_retry?: boolean; retry_message_id?: string }
   ) => {
-    if (!activeSubject || !activeConversationId || chatLoading || historyLoading || chatAbortRef.current) return;
+    if (!activeSubject || !activeConversationId || chatLoading || historyLoading || historyError || chatAbortRef.current) return;
     const trimmed = queryText.trim();
     if (!trimmed) return;
 
@@ -495,7 +585,7 @@ export function App({
     const repeat = !options?.is_retry && last?.id.startsWith('error-') && last.request_id
       && messages[messages.length - 2]?.content === trimmed;
     const target = repeat ? last : messages.find((m) => m.id === options?.retry_message_id);
-    const requestId = target?.request_id ?? (options?.is_retry ? undefined : globalThis.crypto?.randomUUID?.());
+    const requestId = target?.request_id ?? (options?.is_retry ? undefined : newRequestId());
     const localTurn = target?.request_id && /^(error|stopped)-/.test(target.id);
     const replay = localTurn && target?.id.startsWith('error-')
       && selectedSourceIds.length === target.selected_source_ids.length
@@ -670,7 +760,7 @@ export function App({
 
   // Keep the thread intact until the server has committed the deletion.
   const removeMessages = async (ids?: string[]) => {
-    if (!activeSubject || !activeConversationId || historyLoading || chatLoading) return;
+    if (!activeSubject || !activeConversationId || historyLoading || historyError || chatLoading) return;
     const request = ++conversationRequest.current;
     setHistoryLoading(true);
     try {
@@ -681,9 +771,19 @@ export function App({
       } else {
         await api.deleteMessages(activeSubject.id, activeConversationId, stored);
       }
-      if (request !== conversationRequest.current) return;
-      setMessages((prev) => ids ? prev.filter((m) => !ids.includes(m.id)) : []);
-      if (!ids) {
+      if (!stillHere()) return;
+      const remaining = ids ? messages.filter((m) => !ids.includes(m.id)) : [];
+      const count = remaining.filter((m) => !/^(temp|stopped|error)-/.test(m.id)).length;
+      const first = messages.find((m) => m.role === 'user');
+      const next = remaining.find((m) => m.role === 'user');
+      setConversations((prev) => prev.map((c) => {
+        if (c.id !== activeConversationId) return c;
+        const rename = first && first !== next && c.title === questionTitle(first);
+        const title = rename ? (next ? questionTitle(next) : 'New Conversation') : c.title;
+        return { ...c, title, message_count: count };
+      }));
+      if (request === conversationRequest.current) setMessages(remaining);
+      if (!ids || messages.some((m) => ids.includes(m.id) && m.abstain_reason === 'stopped')) {
         try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
       }
     } catch {
@@ -701,14 +801,31 @@ export function App({
     await removeMessages(messages.slice(first, first + (pair ? 2 : 1)).map((m) => m.id));
   };
 
-  // Settings
-  const handleUpdateSettings = async (settings: SubjectSettings) => {
-    if (!activeSubject) return;
-    const updated = await api.updateSubject(activeSubject.id, { settings });
-    invalidateNotebook(activeSubject.id);
-    const merge = (item: Subject) => item.id === updated.id ? { ...item, settings: updated.settings } : item;
+  // Each endpoint returns a whole notebook snapshot. Merge only the fields
+  // it wrote, so a delayed rename cannot revert later settings or an archive.
+  const applySubjectUpdate = (
+    updated: Subject,
+    changes: Partial<Pick<Subject, 'name' | 'course_code' | 'description' | 'settings' | 'is_archived'>>
+  ) => {
+    invalidateNotebook(updated.id);
+    const merge = (item: Subject) => {
+      if (item.id !== updated.id) return item;
+      const next = { ...item };
+      if (changes.name !== undefined) next.name = updated.name;
+      if (changes.course_code !== undefined) next.course_code = updated.course_code;
+      if (changes.description !== undefined) next.description = updated.description;
+      if (changes.settings !== undefined) next.settings = updated.settings;
+      if (changes.is_archived !== undefined) next.is_archived = updated.is_archived;
+      if (Date.parse(updated.updated_at) > Date.parse(item.updated_at)) next.updated_at = updated.updated_at;
+      return next;
+    };
     setSubjects((prev) => prev.map(merge));
     setActiveSubject((prev) => prev && merge(prev));
+  };
+
+  const handleUpdateSettings = async (settings: SubjectSettings) => {
+    if (!activeSubject) return;
+    applySubjectUpdate(await api.updateSubject(activeSubject.id, { settings }), { settings });
   };
 
   // Notes
@@ -828,29 +945,19 @@ export function App({
     }
   };
 
-  const applySubjectUpdate = (updated: Subject) => {
-    invalidateNotebook(updated.id);
-    const merge = (item: Subject) => item.id === updated.id
-      ? { ...item, ...updated, source_count: updated.source_count ?? item.source_count ?? 0 }
-      : item;
-    setSubjects((prev) => prev.map(merge));
-    // A rename may finish after another notebook opened.
-    setActiveSubject((prev) => prev && merge(prev));
-  };
-
   const handleUpdateSubject = async (
     subjId: string,
     data: { name?: string; course_code?: string; description?: string }
   ) => {
-    applySubjectUpdate(await api.updateSubject(subjId, data));
+    applySubjectUpdate(await api.updateSubject(subjId, data), data);
   };
 
   const handleArchiveSubject = async (subjId: string) => {
-    applySubjectUpdate(await api.archiveSubject(subjId));
+    applySubjectUpdate(await api.archiveSubject(subjId), { is_archived: true });
   };
 
   const handleRestoreSubject = async (subjId: string) => {
-    applySubjectUpdate(await api.restoreSubject(subjId));
+    applySubjectUpdate(await api.restoreSubject(subjId), { is_archived: false });
   };
 
   const handleDeleteSubject = async (subjId: string) => {
@@ -885,6 +992,7 @@ export function App({
   const [isDemoSourceOpen, setIsDemoSourceOpen] = useState(false);
   const [demoDocuments, setDemoDocuments] = useState<DocumentItem[]>([]);
   const [demoDocumentStatus, setDemoDocumentStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [demoConnecting, setDemoConnecting] = useState(false);
   const [demoUploadFile, setDemoUploadFile] = useState<File | null>(null);
   const [demoUploading, setDemoUploading] = useState(false);
   const [demoUploadMsg, setDemoUploadMsg] = useState<string | null>(null);
@@ -914,16 +1022,30 @@ export function App({
     const controller = new AbortController();
     demoDocumentRequest.current = controller;
     setDemoDocumentStatus('loading');
+    setDemoConnecting(false);
+    const notice = window.setTimeout(() => {
+      if (demoDocumentRequest.current === controller) setDemoConnecting(true);
+    }, 4000);
+    const timeout = window.setTimeout(() => controller.abort(), 90_000);
     try {
       const res = await fetch(`${API_BASE_URL}/documents`, { signal: controller.signal });
       if (!res.ok) throw new Error('Documents unavailable');
       const data = await res.json();
-      if (!Array.isArray(data)) throw new Error('Invalid document list');
-      if (controller.signal.aborted) return;
+      if (!Array.isArray(data) || data.some((doc) => typeof doc?.file_name !== 'string' || !doc.file_name.trim())) {
+        throw new Error('Invalid document list');
+      }
+      if (controller.signal.aborted) throw new Error('Document request stopped');
       setDemoDocuments(data);
       setDemoDocumentStatus('ready');
     } catch {
-      if (!controller.signal.aborted) setDemoDocumentStatus('error');
+      if (demoDocumentRequest.current === controller) setDemoDocumentStatus('error');
+    } finally {
+      window.clearTimeout(notice);
+      window.clearTimeout(timeout);
+      if (demoDocumentRequest.current === controller) {
+        demoDocumentRequest.current = null;
+        setDemoConnecting(false);
+      }
     }
   };
 
@@ -946,11 +1068,22 @@ export function App({
     setIsDemoSidebarOpenMobile(false);
   };
 
+  const stopDemoAsk = () => {
+    const pending = demoMessages[demoMessages.length - 1];
+    if (!demoAsk.current || !pending?.loading) return;
+    demoAsk.current.abort();
+    demoAsk.current = null;
+    setDemoLoading(false);
+    setDemoQuestion(pending.questionText ?? '');
+    setDemoMessages((prev) => prev[prev.length - 1]?.id === pending.id ? prev.slice(0, -2) : prev);
+  };
+
   useEffect(() => {
     if (route.view !== 'demo') return;
     void fetchDemoDocuments();
     return () => {
       demoDocumentRequest.current?.abort();
+      demoDocumentRequest.current = null;
       handleDemoNewChat();
     };
   }, [route.view]);
@@ -963,6 +1096,9 @@ export function App({
     try {
       const data = await api.getPassages(citation.file, citation.page);
       if (reqId !== demoPassageReqId.current) return;
+      if (!Array.isArray(data) || data.some((item) => typeof (item?.text ?? item?.chunk_text) !== 'string')) {
+        throw new Error('Invalid passage');
+      }
       setDemoPassages(data);
     } catch {
       if (reqId !== demoPassageReqId.current) return;
@@ -999,6 +1135,9 @@ export function App({
     setDemoQuestion('');
     setDemoLoading(true);
 
+    // Leave room for a cold start and both provider attempts. Never resubmit
+    // automatically: a delayed request might already have reached the model.
+    const timeout = window.setTimeout(() => controller.abort(), 180_000);
     try {
       const res = await fetch(`${API_BASE_URL}/ask`, {
         method: 'POST',
@@ -1012,8 +1151,8 @@ export function App({
         throw new Error(apiErrorMessage(errData?.detail, `Server returned status ${res.status}`));
       }
 
-      const data: AskResponse = await res.json();
-      if (controller.signal.aborted) return;
+      const data: AskResponse = await res.json().catch(() => null);
+      if (controller.signal.aborted || !isDemoAnswer(data)) throw new Error('Could not read the answer. Please try again.');
       setDemoMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantMessageId
@@ -1022,22 +1161,26 @@ export function App({
         )
       );
 
-      const first = data.citations?.[0] ?? (data.conflict_detected ? data.conflicts?.[0]?.claims?.[0] : undefined);
-      if (first && !data.abstained && window.innerWidth > 768) {
+      const first = demoCitations(data)[0];
+      if (first && window.innerWidth > 768) {
         setIsDemoSourceOpen(true);
         void loadDemoPassage(assistantMessageId, first);
       }
     } catch (err: any) {
-      if (controller.signal.aborted) return;
+      if (demoAsk.current !== controller) return;
+      const error = controller.signal.aborted
+        ? 'The answer took too long. Your question is ready to try again.'
+        : err.message || 'Could not get an answer. Please try again.';
       setDemoQuestion((current) => current || trimmed);
       setDemoMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantMessageId
-            ? { ...msg, loading: false, error: err.message || 'Error', result: null }
+            ? { ...msg, loading: false, error, result: null }
             : msg
         )
       );
     } finally {
+      window.clearTimeout(timeout);
       if (demoAsk.current === controller) {
         demoAsk.current = null;
         setDemoLoading(false);
@@ -1084,29 +1227,7 @@ export function App({
         .reverse()
         .find((m) => m.result && (m.result.citations?.length || m.result.conflicts?.length));
 
-  const demoActiveCitations = React.useMemo(() => {
-    if (!demoActiveMessage?.result) return [];
-    const list: Citation[] = [];
-    const seen = new Set<string>();
-
-    for (const c of demoActiveMessage.result.citations || []) {
-      const key = `${normalizeFileName(c.file)}:${c.page}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        list.push({ file: c.file, page: c.page });
-      }
-    }
-    for (const conf of demoActiveMessage.result.conflicts || []) {
-      for (const claim of conf.claims || []) {
-        const key = `${normalizeFileName(claim.file)}:${claim.page}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          list.push({ file: claim.file, page: claim.page });
-        }
-      }
-    }
-    return list;
-  }, [demoActiveMessage]);
+  const demoActiveCitations = demoCitations(demoActiveMessage?.result);
 
   const demoActiveRetrieved = demoActiveMessage?.result?.retrieved || [];
 
@@ -1175,6 +1296,9 @@ export function App({
               </div>
             </header>
 
+            {demoConnecting && (
+              <p className="demo-connection" role="status">Connecting to the demo. The first visit after a break can take about a minute.</p>
+            )}
             {demoMessages.length === 0 ? (
               <main className="empty-state-scroll-container">
                 <div className="empty-state-centered-box">
@@ -1269,6 +1393,7 @@ export function App({
                     executeDemoAsk(demoQuestion);
                   }}
                   loading={demoLoading}
+                  onStop={stopDemoAsk}
                 />
               </>
             )}
@@ -1327,6 +1452,7 @@ export function App({
             <SubjectWorkspaceView
               key={activeSubject.id}
               saveBeforeLeave={saveBeforeLeave}
+              takeUnsavedWork={takeUnsavedWork}
               subject={activeSubject}
               sources={sources}
               conversations={conversations}
@@ -1357,10 +1483,11 @@ export function App({
               onUpdateNote={handleUpdateNote}
               onDeleteNote={handleDeleteNote}
               onDeleteMessage={handleDeleteMessage}
-              onClearChat={chatLoading || historyLoading ? undefined : () => removeMessages()}
+              onClearChat={chatLoading || historyLoading || historyError ? undefined : () => removeMessages()}
               messages={messages}
               chatLoading={chatLoading}
               historyLoading={historyLoading}
+              historyError={historyError}
               onStopGeneration={handleStopGeneration}
               onResetWorkspace={handleResetWorkspace}
             />

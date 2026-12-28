@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { looksLikeHtml, sanitizeNoteHtml, toEditorHtml } from './noteHtml';
+import { exceedsCharacterLimit } from './characterLimit';
+import { newRequestId } from './requestId';
 import type { Note } from './types';
 
 type SaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'deleting';
@@ -48,14 +50,14 @@ export function useNoteEditor(actions: Actions) {
     publish(d, 'saving');
     const write = async () => {
       try {
-        while (d.dirty && d.status !== 'deleting') {
+        while (draft.current === d && d.dirty && d.status !== 'deleting') {
           const version = d.version;
           const title = d.title.trim() || 'New Note';
           const body = sanitizeNoteHtml(d.html).trim();
           // Plain text containing escaped characters must remain distinguishable
           // from legacy Markdown when the note is reopened.
           const html = !looksLikeHtml(body) && body.includes('&') ? `<p>${body}</p>` : body;
-          if (html.length > 100000) {
+          if (exceedsCharacterLimit(html, 100000)) {
             setError('This note is too long to save. Shorten it and try again.');
             publish(d, 'error');
             return false;
@@ -123,7 +125,7 @@ export function useNoteEditor(actions: Actions) {
     const title = note?.title ?? 'New Note';
     const html = toEditorHtml(note?.content ?? '');
     const d: Draft = {
-      requestId: note ? undefined : globalThis.crypto?.randomUUID?.(),
+      requestId: note ? undefined : newRequestId(),
       session: ++session.current, title, html, note, saved: { title, html: html.trim() }, version: 0,
       dirty: false, pending: null, status: note ? 'saved' : 'idle',
     };
@@ -138,6 +140,7 @@ export function useNoteEditor(actions: Actions) {
     publish(d, 'deleting');
     // A first autosave may still be obtaining the ID to delete.
     await d.pending;
+    if (draft.current !== d) return;
     try {
       if (d.note) await actionsRef.current.remove(d.note.id);
       close(d);
@@ -145,6 +148,15 @@ export function useNoteEditor(actions: Actions) {
       setError('Could not delete this note. Please try again.');
       publish(d, 'error');
     }
+  };
+
+  // A different tab replaced our workspace. Detach before React unmounts:
+  // the normal autosave and cleanup paths must not write to the new session.
+  const takeUnsavedNote = () => {
+    const d = draft.current;
+    window.clearTimeout(timer.current);
+    draft.current = null;
+    return d?.dirty && d.status !== 'deleting' ? { title: d.title, html: d.html } : null;
   };
 
   useEffect(() => {
@@ -167,5 +179,5 @@ export function useNoteEditor(actions: Actions) {
     };
   }, []);
 
-  return { view, error, open, edit, finish, save, remove };
+  return { view, error, open, edit, finish, save, remove, takeUnsavedNote };
 }
