@@ -7,7 +7,7 @@ from collections import Counter
 import os
 from pathlib import Path
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Page, expect, sync_playwright
 
@@ -34,12 +34,13 @@ def expect_write(page: Page, path: str, method: str = "POST"):
     )
 
 
-def check_sample(page: Page) -> None:
+def check_sample(page: Page) -> str:
     expect(page.get_by_role("heading", name="My notebooks")).to_be_visible(timeout=90_000)
     expect(page.get_by_role("button", name=re.compile("sign in|register", re.I))).to_have_count(0)
     expect(page.get_by_test_id("guest-workspace-banner")).to_be_visible()
     snapshot(page, "guest_01_dashboard")
-    page.get_by_test_id("create-sample-notebook-btn").click()
+    with expect_write(page, "/subjects/sample") as sample:
+        page.get_by_test_id("create-sample-notebook-btn").click()
     expect(page.get_by_test_id("answer-view")).to_be_visible(timeout=120_000)
     expect(page.get_by_test_id("conflict-view")).to_contain_text("5 percent per day")
     expect(page.get_by_test_id("select-all-sources")).to_be_checked()
@@ -56,6 +57,62 @@ def check_sample(page: Page) -> None:
     assert saved.value.ok and saved.value.json()["citations"]
     expect(page.get_by_role("complementary", name="Study panel")).to_contain_text("late penalty")
     print("Sample creation, citation reader, retrieval details and saved answer passed.")
+    return sample.value.json()["id"]
+
+
+def check_recovery(page: Page, sample_id: str) -> None:
+    # A transient identity check failure must not replace a visitor's workspace.
+    token = page.evaluate("localStorage.getItem('notebook_auth_token')")
+    assert token
+    page.route("**/auth/me", lambda route: route.fulfill(
+        status=503,
+        headers={"Access-Control-Allow-Origin": FRONTEND_URL},
+        json={"detail": "Temporary outage"},
+    ))
+    page.reload()
+    expect(page.get_by_role("alert")).to_contain_text("Could not load your notebooks")
+    page.unroute("**/auth/me")
+    button(page, "Try again").click()
+    expect(page.get_by_test_id("answer-view")).to_be_visible()
+    assert token == page.evaluate("localStorage.getItem('notebook_auth_token')")
+
+    # Lose a response *after* the real server has committed the note.
+    committed = []
+
+    def drop_response(route):
+        if route.request.method != "POST":
+            return route.continue_()
+        response = route.fetch()
+        assert response.ok
+        committed.append(response.json()["id"])
+        route.abort("failed")
+
+    page.route("**/subjects/*/notes", drop_response)
+    page.get_by_test_id("new-note-btn").click()
+    page.get_by_role("textbox", name="Note title").fill("Retry exercise")
+    body = page.get_by_role("textbox", name="Note body")
+    body.fill("Keep this after a dropped response.")
+    expect(button(page, "Retry save")).to_be_visible()
+    expect(body).to_have_text("Keep this after a dropped response.")
+    page.unroute("**/subjects/*/notes")
+    with expect_write(page, "/notes") as replay:
+        button(page, "Retry save").click()
+    assert committed == [replay.value.json()["id"]]
+    button(page, "Notes").click()
+    page.reload()
+    expect(page.get_by_text("Retry exercise", exact=True)).to_have_count(1)
+
+    # Replace the seeded notebook without a destructive client-side delete.
+    button(page, "Back to notebooks").click()
+    page.get_by_role("button", name=re.compile("^Options for ")).first.click()
+    page.once("dialog", lambda dialog: dialog.accept())
+    with expect_write(page, "/subjects/sample") as reset:
+        page.get_by_test_id(f"reset-sample-{sample_id}").click()
+    assert parse_qs(urlsplit(reset.value.url).query)["replace_subject_id"] == [sample_id]
+    assert reset.value.ok and reset.value.json()["id"] != sample_id
+    expect(page.get_by_test_id("conflict-view")).to_contain_text("5 percent per day")
+    expect(page.get_by_text("Retry exercise", exact=True)).to_have_count(0)
+    print("Session recovery, interrupted note save, retry and sample reset passed.")
 
 
 def check_edits(page: Page) -> None:
@@ -158,7 +215,9 @@ def run_test() -> None:
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.on("request", lambda req: requests.update([(req.method, urlsplit(req.url).path)]))
         page.goto(FRONTEND_URL)
-        check_sample(page)
+        sample_id = check_sample(page)
+        check_recovery(page, sample_id)
+        assert not any(method == "DELETE" for method, _ in requests)
         assert sum(n for (m, path), n in requests.items() if m == "POST" and path.endswith("/auth/guest-session")) == 1
         check_edits(page)
         private_url = check_chat(page)
