@@ -1560,7 +1560,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
             {!isNavCollapsed && resizeHandle('left', true)}
             <div className="rail-header sources-panel-header">
               <div className="rail-title-group">
-                <h2 className="rail-title">Sources<span className="sr-only"> ({sources.length})</span></h2>
+                <h2 className="rail-title" aria-label={`Sources (${sources.length})`}>Sources<span className="sr-only"> ({sources.length})</span></h2>
                 <span className="rail-count-pill" aria-hidden="true">{sources.length}</span>
               </div>
               <button type="button" className="rail-icon-btn workspace-nav-toggle" onClick={onNavToggle}
