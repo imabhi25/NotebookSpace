@@ -9,7 +9,6 @@ import pytest
 pytest.importorskip("psycopg")
 
 import answering.notebook_answer as na  # noqa: E402
-import db.notebook_store as store  # noqa: E402
 from answering.llm import FakeLLMClient  # noqa: E402
 
 CHUNK = {
@@ -35,8 +34,7 @@ def env(monkeypatch):
     monkeypatch.setattr(na, "save_message", fake_save)
     monkeypatch.setattr(na, "search_scoped", fake_search)
     monkeypatch.setattr(na, "get_messages_for_conversation", lambda **kw: list(state["messages"]))
-    monkeypatch.setattr(na, "get_sources_for_subject", lambda **kw: [])
-    monkeypatch.setattr(store, "delete_message", lambda **kw: True)
+    monkeypatch.setattr(na, "get_sources_for_subject", lambda **kw: [{"id": "src-1", "version": 1, "status": "ready"}])
     return state
 
 
@@ -98,6 +96,9 @@ def test_retry_replaces_the_turn_in_place(env):
     ask("Q1", reply, is_retry=True, retry_message_id="a0")
     assistant = [m for m in env["saved"] if m["role"] == "assistant"][-1]
     assert assistant["created_at"] == "2026-01-01T00:00:01+00:00"
+    assert assistant["replace_message_id"] == "a0"
+    assert assistant["reply_to_id"] == "u0"
+    assert env["retrieval_queries"] == ["Q1"]
 
 
 def test_conceptual_question_with_c_sources_does_not_abstain(monkeypatch, env):
@@ -232,3 +233,33 @@ def test_meta_query_fallback_when_llm_returns_not_found(monkeypatch, env):
     assert res["citations"][0]["file"] == "syllabus.pdf"
 
 
+
+
+def test_followup_cannot_use_an_older_source_version_or_its_answer(env, monkeypatch):
+    old = dict(CHUNK, id=42, text="Obsolete policy", source_version=1)
+    env["messages"] = [
+        {"id": "u0", "role": "user", "content": "What is the policy?"},
+        {"id": "a0", "role": "assistant", "content": "Obsolete answer", "retrieved": [old],
+         "source_versions": {"src-1": 1}},
+    ]
+    monkeypatch.setattr(na, "get_sources_for_subject", lambda **kw: [{"id": "src-1", "version": 2, "status": "ready"}])
+    monkeypatch.setattr(na, "search_scoped", lambda **kw: [dict(CHUNK, source_version=2)])
+    prompts = []
+
+    class Capture:
+        def generate(self, system, user):
+            from answering.llm import LLMResponse
+            prompts.append(user)
+            return LLMResponse('{"supported":true,"answer":"Current text","citations":[]}', 1, 1, 0.1)
+
+    answer = na.answer_notebook_question("Why?", "c1", "u1", "s1", ["src-1"], llm_client=Capture())
+    assert prompts and "Obsolete" not in prompts[0]
+    assert answer["source_versions"] == {"src-1": 2}
+    assert [chunk["id"] for chunk in answer["retrieved"]] == [1]
+
+
+def test_non_ready_and_missing_sources_never_reach_the_model(env, monkeypatch):
+    monkeypatch.setattr(na, "get_sources_for_subject", lambda **kw: [{"id": "src-1", "version": 2, "status": "failed"}])
+    result = na.answer_notebook_question("Explain", "c1", "u1", "s1", ["src-1", "missing"])
+    assert result["abstain_reason"] == "no_sources_selected"
+    assert not env["retrieval_queries"]

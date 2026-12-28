@@ -1233,6 +1233,30 @@ def delete_conversation(
                 return cur.rowcount > 0
 
 
+class TurnChangedError(Exception):
+    """The question or answer changed while a reply was being generated."""
+
+
+def clear_conversation_messages(
+    user_id: str | UUID, subject_id: str | UUID, conversation_id: str | UUID,
+    message_ids: list[str] | None = None, db_url: str | None = None,
+) -> int:
+    """Remove a turn or clear a single owned chat, leaving the conversation itself intact."""
+    with get_connection(db_url) as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            DELETE FROM messages m USING conversations c
+            WHERE c.id = m.conversation_id AND c.user_id = m.user_id
+              AND c.id = %s AND c.user_id = %s AND c.subject_id = %s
+              AND (%s OR m.id = ANY(%s::uuid[]));
+            """,
+            (str(conversation_id), str(user_id), str(subject_id), message_ids is None, message_ids or []),
+        )
+        if message_ids is not None and cur.rowcount != len(set(message_ids)):
+            raise TurnChangedError
+        return cur.rowcount
+
+
 def delete_message(
     user_id: str | UUID,
     message_id: str | UUID,
@@ -1277,11 +1301,47 @@ def save_message(
     latency: float = 0.0,
     db_url: str | None = None,
     created_at: str | None = None,
+    replace_message_id: str | None = None,
+    reply_to_id: str | None = None,
 ) -> dict[str, Any]:
-    """Insert a message. `created_at` (ISO timestamp) lets a retried answer take its predecessor's place."""
+    """Store an answer and retire the old one together, only while its question still exists."""
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
+                if role == "assistant" and reply_to_id:
+                    cur.execute(
+                        """SELECT created_at FROM messages
+                           WHERE user_id = %s AND conversation_id = %s AND id = %s AND role = 'user'
+                           FOR UPDATE""",
+                        (str(user_id), str(conversation_id), reply_to_id),
+                    )
+                    question = cur.fetchone()
+                    if not question:
+                        raise TurnChangedError
+                    cur.execute(
+                        """SELECT id, role, created_at FROM messages
+                           WHERE user_id = %s AND conversation_id = %s AND created_at > %s
+                           ORDER BY created_at LIMIT 1""",
+                        (str(user_id), str(conversation_id), question[0]),
+                    )
+                    following = cur.fetchone()
+                    if replace_message_id:
+                        if not following or str(following[0]) != replace_message_id or following[1] != "assistant":
+                            raise TurnChangedError
+                        cur.execute(
+                            """DELETE FROM messages
+                               WHERE id = %s AND conversation_id = %s AND user_id = %s AND role = 'assistant'""",
+                            (replace_message_id, str(conversation_id), str(user_id)),
+                        )
+                        if not cur.rowcount:
+                            raise TurnChangedError
+                        created_at = following[2]
+                    elif following:
+                        # A second tab or a stopped request can finish out of order.
+                        # Keep the answer beside its own question and never add two.
+                        if following[1] == "assistant":
+                            raise TurnChangedError
+                        created_at = question[0] + (following[2] - question[0]) / 2
                 cur.execute(
                     """
                     INSERT INTO messages (

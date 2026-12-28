@@ -47,6 +47,30 @@ beforeEach(() => {
 afterEach(() => { window.innerWidth = originalWidth; vi.restoreAllMocks(); });
 
 describe('Workspace navigation and progressive disclosure', () => {
+  it('keeps the old answer visible and offers retry again after a failed retry', async () => {
+    const retry = vi.fn().mockRejectedValue(new Error('Please try later.'));
+    render(React.cloneElement(workspace(), {
+      messages: [{ ...message, id: 'q1', role: 'user', content: 'Why does this work?' }, message],
+      onSendMessage: retry,
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry question' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Please try later.');
+    expect(screen.getByText(/Initialization establishes/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Retry question' })).toBeEnabled();
+    expect(screen.queryByTestId('retry-loading-answer')).toBeNull();
+  });
+
+  it('shows a retryable error instead of an empty library during an outage', async () => {
+    window.history.replaceState({}, '', '/');
+    vi.spyOn(api, 'ensureSession').mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ id: 'guest', email: 'Guest Workspace' });
+    vi.spyOn(api, 'getSubjects').mockResolvedValue([subject]);
+    render(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load your notebooks');
+    expect(screen.queryByTestId('create-sample-notebook-btn')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByTestId('subject-card-' + subject.id)).toBeVisible();
+  });
+
   it('opens the link and text source entry points without enabling empty chat', async () => {
     render(React.cloneElement(workspace(), { sources: [], messages: [], starterQuestions: ['A suggested question'] }));
     expect(screen.getByRole('button', { name: 'Ask Question' })).toBeDisabled();

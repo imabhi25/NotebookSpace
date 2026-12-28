@@ -20,7 +20,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from answering.answer import answer_question
-from answering.notebook_answer import answer_notebook_question
+from answering.notebook_answer import RetryUnavailable, answer_notebook_question
 from answering.retrieval_map import build_retrieval_map_payload, invalidate_retrieval_map_cache
 from api.auth import (
     DEMO_USER_EMAIL,
@@ -33,6 +33,8 @@ from api.auth import (
     verify_password,
 )
 from db.notebook_store import (
+    TurnChangedError,
+    clear_conversation_messages,
     check_duplicate_source,
     create_conversation,
     create_note,
@@ -84,6 +86,16 @@ app = FastAPI(
     description="Vector search retrieval, notebook management, and grounded conversational assistant.",
     version="2.0.0",
 )
+
+@app.exception_handler(RetryUnavailable)
+async def _retry_unavailable_handler(request: Request, exc: RetryUnavailable) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(TurnChangedError)
+async def _turn_changed_handler(request: Request, exc: TurnChangedError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": "This conversation changed. Reload it and try again."})
+
 
 @app.exception_handler(psycopg.errors.InvalidTextRepresentation)
 async def _malformed_id_handler(request: Request, exc: psycopg.errors.InvalidTextRepresentation) -> JSONResponse:
@@ -1821,6 +1833,23 @@ def send_message_endpoint(
     return asst_msg
 
 
+@app.delete("/subjects/{subject_id}/conversations/{conversation_id}/messages")
+def clear_messages_endpoint(
+    subject_id: str,
+    conversation_id: str,
+    message_ids: Optional[list[UUID]] = Query(None, max_length=2),
+    current_user: dict[str, Any] = Depends(get_current_user_or_404),
+):
+    conv = get_conversation_by_id(user_id=current_user["id"], conversation_id=conversation_id)
+    if not conv or conv["subject_id"] != subject_id:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    count = clear_conversation_messages(
+        user_id=current_user["id"], subject_id=subject_id, conversation_id=conversation_id,
+        message_ids=[str(mid) for mid in message_ids] if message_ids is not None else None,
+    )
+    return {"deleted": count}
+
+
 @app.delete("/subjects/{subject_id}/conversations/{conversation_id}/messages/{message_id}")
 def delete_message_endpoint(
     subject_id: str,
@@ -1828,7 +1857,6 @@ def delete_message_endpoint(
     message_id: str,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    check_user_ask_rate_limit(current_user["id"])
     conv = get_conversation_by_id(user_id=current_user["id"], conversation_id=conversation_id)
     if not conv or str(conv.get("subject_id")) != str(subject_id):
         raise HTTPException(status_code=404, detail="Conversation not found.")

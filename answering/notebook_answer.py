@@ -11,6 +11,7 @@ import copy
 
 from answering.llm import BaseCachedLLMClient, LLMClient, LLMServiceError, get_llm_client, with_question_budget
 from db.notebook_store import (
+    TurnChangedError,
     search_scoped,
     save_message,
     get_messages_for_conversation,
@@ -18,6 +19,10 @@ from db.notebook_store import (
 )
 
 logger = logging.getLogger("course_assistant.answering.notebook")
+
+
+class RetryUnavailable(Exception):
+    """A failed retry leaves the previous answer intact."""
 
 
 def format_passages_for_prompt(retrieved: list[dict[str, Any]]) -> str:
@@ -167,115 +172,74 @@ def answer_notebook_question(
     settings = settings or {}
     support_min_score = float(os.getenv("SUPPORT_MIN_SCORE", "0.20"))
 
-    # A retried answer takes the place of the one it replaces (same position in the thread).
-    replace_created_at: str | None = None
-    def persist(**kwargs):
-        # Injects the retried message's timestamp for assistant turns so the new answer replaces it in place.
-        if replace_created_at and kwargs.get("role") == "assistant":
-            kwargs.setdefault("created_at", replace_created_at)
-        return save_message(**kwargs)
-
-    # If this is a retry of a previous failed or stopped assistant turn, remove the old turn
-    if is_retry:
-        from db.notebook_store import delete_message
-        deleted = False
-        if retry_message_id:
-            for m in get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id, db_url=db_url):
-                if str(m["id"]) == str(retry_message_id):
-                    replace_created_at = m.get("created_at")
-                    break
-            deleted = bool(
-                delete_message(
-                    user_id=user_id,
-                    message_id=retry_message_id,
-                    conversation_id=conversation_id,
-                    role="assistant",
-                    db_url=db_url,
-                )
-            )
-
-        existing_msgs = get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id, db_url=db_url)
-        if not deleted:
-            # Only remove a trailing assistant message if it directly follows the user message
-            # with the same content as the one being retried: [that user message, an assistant message].
-            # Never remove an assistant message that answers an earlier question.
-            if (
-                len(existing_msgs) >= 2
-                and existing_msgs[-2]["role"] == "user"
-                and existing_msgs[-2]["content"] == question
-                and existing_msgs[-1]["role"] == "assistant"
-            ):
-                replace_created_at = existing_msgs[-1].get("created_at")
-                delete_message(
-                    user_id=user_id,
-                    message_id=str(existing_msgs[-1]["id"]),
-                    conversation_id=conversation_id,
-                    role="assistant",
-                    db_url=db_url,
-                )
-                existing_msgs = existing_msgs[:-1]
-
-        # If the retried user message is not stored in the conversation at all, save it (so it is not lost), then generate.
-        user_msg_exists = any(m.get("role") == "user" and m.get("content") == question for m in existing_msgs)
-        if not user_msg_exists:
-            persist(
-                user_id=user_id,
-                conversation_id=conversation_id,
-                role="user",
-                content=question,
-                db_url=db_url,
-            )
-
-    # 1. Check if sources are selected
-    if not selected_source_ids:
-        if not is_retry:
-            persist(
-                user_id=user_id,
-                conversation_id=conversation_id,
-                role="user",
-                content=question,
-                db_url=db_url,
-            )
-        latency = time.perf_counter() - start_time
-        asst_msg = persist(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            role="assistant",
-            content="Please select at least one ready source from the sources panel to ask questions.",
-            abstained=True,
-            abstain_reason="no_sources_selected",
-            selected_source_ids=[],
-            latency=latency,
-            db_url=db_url,
-        )
-        return asst_msg
-
-    # 2. Get past conversation history for follow-up resolution
     history = get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id, db_url=db_url)
+    replaced = None
+    question_row = None
+    if is_retry:
+        # Keep the old answer until its replacement can commit. A retry in the
+        # middle of a thread must not see the answer itself or any later turns.
+        target = next((i for i, m in enumerate(history) if str(m["id"]) == retry_message_id), None)
+        if target is None and not retry_message_id and history and history[-1]["role"] == "assistant":
+            # Stopped requests have a browser-only ID. Match only the trailing pair.
+            if len(history) >= 2 and history[-2]["role"] == "user" and history[-2]["content"] == question:
+                target = len(history) - 1
+        if target is not None:
+            if (target == 0 or history[target]["role"] != "assistant"
+                    or history[target - 1]["role"] != "user" or history[target - 1]["content"] != question):
+                raise TurnChangedError
+            replaced = history[target]
+            question_row = history[target - 1]
+            history = history[:target - 1]
+        elif retry_message_id and history:
+            raise TurnChangedError
+        elif history and history[-1]["role"] == "user" and history[-1]["content"] == question:
+            question_row = history[-1]
+            history = history[:-1]
 
-    # Contextual query reformulation for follow-ups
-    if is_retry and history and history[-1].get("role") == "user" and history[-1].get("content") == question:
-        history = history[:-1]
-    search_query = question
-    if (is_followup_query(question) or len(question.split()) <= 4) and history:
-        # Find last user question
-        last_user_questions = [m["content"] for m in history if m["role"] == "user"]
-        # A retry's question is already saved as the latest user message; the follow-up
-        # refers to the one before it.
-        if is_retry and last_user_questions and last_user_questions[-1] == question:
-            last_user_questions.pop()
-        if last_user_questions:
-            search_query = f"{question} {last_user_questions[-1]}"
-
-    # Save current user message to conversation history (if not retrying an existing question)
-    if not is_retry:
-        persist(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            role="user",
-            content=question,
-            db_url=db_url,
+    if question_row is None:
+        question_row = save_message(
+            user_id=user_id, conversation_id=conversation_id, role="user", content=question, db_url=db_url,
         )
+
+    def persist(**kwargs):
+        if replaced:
+            if not replaced.get("abstained") and not replaced.get("abstain_reason"):
+                if kwargs.get("abstain_reason") in {"generation_failed", "no_sources_selected"}:
+                    raise RetryUnavailable(kwargs["content"])
+            kwargs["created_at"] = replaced["created_at"]
+            kwargs["replace_message_id"] = str(replaced["id"])
+        return save_message(reply_to_id=question_row.get("id"), **kwargs)
+
+    # Resolve the current selection against this notebook before using prior
+    # passages. Deleted, failed and superseded versions are never evidence.
+    all_sources = get_sources_for_subject(
+        user_id=user_id, subject_id=subject_id, db_url=db_url,
+    ) if selected_source_ids else []
+    versions = {str(s["id"]): s["version"] for s in all_sources if s.get("status") == "ready"}
+    selected_source_ids = list(dict.fromkeys(str(sid) for sid in selected_source_ids if str(sid) in versions))
+    source_versions = {sid: versions[sid] for sid in selected_source_ids}
+    if not selected_source_ids:
+        return persist(
+            user_id=user_id, conversation_id=conversation_id, role="assistant",
+            content="Please select at least one ready source from the sources panel to ask questions.",
+            abstained=True, abstain_reason="no_sources_selected", selected_source_ids=[],
+            latency=time.perf_counter() - start_time, db_url=db_url,
+        )
+
+    def in_scope(message):
+        if message.get("role") == "user":
+            return True
+        if message.get("abstain_reason") == "generation_failed":
+            return False
+        used = message.get("source_versions") or {}
+        return all(source_versions.get(sid) == version for sid, version in used.items())
+
+    history = [m for m in history if in_scope(m)]
+    search_query = question
+    if is_followup_query(question) or len(question.split()) <= 4:
+        previous = next((m["content"] for m in reversed(history) if m["role"] == "user"), None)
+        if previous:
+            search_query = f"{question} {previous}"
 
     # 3. Scoped retrieval strictly constrained to user, subject, and selected sources
     retrieved = search_scoped(
@@ -291,22 +255,18 @@ def answer_notebook_question(
     # previous answer was grounded in with the new retrieval when the question is short or scores low.
     new_top = max((r.get("similarity_score", r.get("score", 0.0)) for r in retrieved), default=0.0)
     if history and (is_followup_query(question) or len(question.split()) <= 4 or new_top < support_min_score):
-        selected_str = {str(s) for s in selected_source_ids}
         seen = {r.get("id") for r in retrieved}
         prior = next(
             (m for m in reversed(history) if m.get("role") == "assistant" and not m.get("abstained") and m.get("retrieved")),
             None,
         )
         for chunk in (prior or {}).get("retrieved", []):
-            if str(chunk.get("source_id")) in selected_str and chunk.get("id") not in seen:
+            sid = str(chunk.get("source_id"))
+            if sid in source_versions and source_versions[sid] == chunk.get("source_version") and chunk.get("id") not in seen:
                 retrieved.append({**chunk, "carried_forward": True})
                 seen.add(chunk.get("id"))
         retrieved = retrieved[: k + 3]
 
-    # Record source versions for all selected sources and retrieved sources
-    all_sources = get_sources_for_subject(user_id=user_id, subject_id=subject_id, db_url=db_url)
-    sources_map = {s["id"]: s["version"] for s in all_sources}
-    source_versions = {str(sid): sources_map.get(str(sid), 1) for sid in selected_source_ids}
     for r in retrieved:
         if "source_id" in r and "source_version" in r:
             source_versions[str(r["source_id"])] = r["source_version"]

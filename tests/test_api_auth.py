@@ -52,6 +52,7 @@ OWNER_ROUTES = {
     ("GET", "/subjects/{subject_id}/starter-questions"),
     ("GET", "/subjects/{subject_id}/retrieval-map"),
     ("DELETE", "/subjects/{subject_id}/conversations/{conversation_id}/messages/{message_id}"),
+    ("DELETE", "/subjects/{subject_id}/conversations/{conversation_id}/messages"),
     ("POST", "/subjects/sample"),
     ("GET", "/subjects/{subject_id}/sources"),
     ("POST", "/subjects/{subject_id}/sources/upload"),

@@ -487,6 +487,15 @@ export const api = {
     });
   },
 
+  async deleteMessages(subjectId: string, conversationId: string, ids?: string[]): Promise<void> {
+    if (ids && !ids.length) return;
+    const query = new URLSearchParams();
+    ids?.forEach((id) => query.append('message_ids', id));
+    await apiFetch(`/subjects/${subjectId}/conversations/${conversationId}/messages${ids ? `?${query}` : ''}`, {
+      method: 'DELETE',
+    });
+  },
+
   // Notes
   async getNotes(subjectId: string, search?: string): Promise<Note[]> {
     const params = search ? `?search=${encodeURIComponent(search)}` : '';

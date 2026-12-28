@@ -1354,6 +1354,23 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     }
   };
 
+  const retryAnswer = async (message: MessageItem) => {
+    if (chatLoading || historyLoading) return;
+    const idx = messages.findIndex((m) => m.id === message.id);
+    const previous = messages[idx - 1];
+    if (previous?.role !== 'user') return;
+    setActionError(null);
+    setRetryingMessageId(message.id);
+    try {
+      await onSendMessage(previous.content, { is_retry: true, retry_message_id: message.id });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Please try again.';
+      setActionError({ id: message.id, text: `Could not retry this answer. ${reason}` });
+    } finally {
+      setRetryingMessageId(null);
+    }
+  };
+
   const composerScope: ComposerScope = {
     sources,
     selectedSourceIds,
@@ -1723,7 +1740,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 {readySources.length > 0 && (
                   <div className="study-card-grid" role="group" aria-label="Starter questions">
                     {STARTER_PROMPTS.map((q) => (
-                      <button key={q} type="button" className="study-card" onClick={() => onSendMessage(q)}>
+                      <button key={q} type="button" className="study-card" onClick={() => { void Promise.resolve(onSendMessage(q)).catch(() => undefined); }}>
                         <span>{q}</span><span className="study-card-arrow" aria-hidden="true">→</span>
                       </button>
                     ))}
@@ -1750,7 +1767,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 <div className="thread-content-max">
                   <div className="thread-messages-list">
                     {messages.map((msg) => {
-                      const isThisRetrying = Boolean((retryingMessageId === msg.id && chatLoading) || (msg as any).is_retrying);
+                      const isThisRetrying = retryingMessageId === msg.id && chatLoading;
                       return (
                       <div key={msg.id} className={`thread-turn turn-${msg.role}`} data-turn-id={msg.id}>
                         {msg.role === 'user' ? (
@@ -1763,6 +1780,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                           </div>
                         ) : (
                           <div className="assistant-message">
+                            {actionError?.id === msg.id && <p role="alert" className="form-error-banner">{actionError.text}</p>}
                             {/* 1. Abstention / Not Found view */}
                             {msg.abstained || msg.abstain_reason === 'generation_failed' ? (
                               (() => {
@@ -1795,7 +1813,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                           key={chipText}
                                           type="button"
                                           className="starter-chip-btn abstain-recovery-chip"
-                                          onClick={() => onSendMessage(chipText)}
+                                          onClick={() => { void Promise.resolve(onSendMessage(chipText)).catch(() => undefined); }}
                                         >
                                           {chipText}
                                         </button>
@@ -1805,14 +1823,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                       <button
                                         type="button"
                                         className="answer-action-btn"
-                                        onClick={() => {
-                                          const msgIdx = messages.findIndex((m) => m.id === msg.id);
-                                          const prevUser = [...messages.slice(0, msgIdx)].reverse().find((m) => m.role === 'user');
-                                          if (prevUser) {
-                                            setRetryingMessageId(msg.id);
-                                            onSendMessage(prevUser.content, { is_retry: true, retry_message_id: msg.id });
-                                          }
-                                        }}
+                                        onClick={() => void retryAnswer(msg)} disabled={chatLoading || historyLoading}
                                         title="Retry question with current sources"
                                         aria-label="Retry question"
                                         data-tooltip="Retry"
@@ -1912,7 +1923,6 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                 })()}
 
                                 {/* One quiet icon row, hugging the last line: Copy, Save, Sources, Retry, Remove */}
-                                {actionError?.id === msg.id && <p role="alert" className="form-error-banner">{actionError.text}</p>}
                                 <div className="answer-action-toolbar">
                                   <button type="button" className="answer-action-btn" onClick={() => handleCopyAnswer(stripCitationTags(msg.content || ''), msg.id)}
                                     aria-label="Copy" data-tooltip={copiedMsgId === msg.id ? 'Copied' : 'Copy'}>
@@ -1957,14 +1967,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                     </span>
                                   )}
                                   <button type="button" className="answer-action-btn"
-                                    onClick={() => {
-                                      const msgIdx = messages.findIndex((m) => m.id === msg.id);
-                                      const prevUser = [...messages.slice(0, msgIdx)].reverse().find((m) => m.role === 'user');
-                                      if (prevUser) {
-                                        setRetryingMessageId(msg.id);
-                                        onSendMessage(prevUser.content, { is_retry: true, retry_message_id: msg.id });
-                                      }
-                                    }}
+                                    onClick={() => void retryAnswer(msg)} disabled={chatLoading || historyLoading}
                                     aria-label="Retry question" data-tooltip="Retry" data-testid={`retry-btn-${msg.id}`}>
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true"><polyline points="1 4 1 10 7 10" /><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" /></svg>
                                   </button>
@@ -2028,7 +2031,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 loading={chatLoading}
                 onStop={handleSafeStopGeneration}
                 scope={composerScope}
-                blockedReason={sources.length === 0 ? 'Add a source to start chatting' : readySources.length === 0 ? 'Waiting for a ready source' : undefined}
+                blockedReason={historyLoading ? 'Loading your conversation' : sources.length === 0 ? 'Add a source to start chatting' : readySources.length === 0 ? 'Waiting for a ready source' : undefined}
                 placeholder={phoneCopy ? 'Ask anything...' : 'Ask about your sources...'}
                 onAddSources={() => openAddSources()}
                 scrollDown={{ visible: showScrollDown, onClick: scrollThreadToBottom }}

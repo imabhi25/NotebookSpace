@@ -152,6 +152,7 @@ export function App({
   const [historyLoading, setHistoryLoading] = useState(false);
   const [isMobileNotebooksOpen, setIsMobileNotebooksOpen] = useState(false);
   const chatAbortRef = useRef<AbortController | null>(null);
+  const retryInFlight = useRef(false);
   const lastSendTimeRef = useRef<number>(0);
 
   // Only the current route can publish a response. In particular, a slow notebook
@@ -239,28 +240,18 @@ export function App({
 
   const applyStoppedFilter = (convId: string, msgs: MessageItem[]): MessageItem[] => {
     try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        const stoppedKey = `notebookspace_stopped_${convId}`;
-        const stoppedVal = window.localStorage.getItem(stoppedKey);
-        if (stoppedVal && msgs.length > 0) {
-          const lastMsg = msgs[msgs.length - 1];
-          if (lastMsg && lastMsg.role === 'assistant' && !lastMsg.abstained && lastMsg.abstain_reason !== 'generation_failed') {
-            return msgs.map((m, idx) => {
-              if (idx === msgs.length - 1) {
-                return {
-                  ...m,
-                  content: 'Generation stopped by user.',
-                  abstained: true,
-                  abstain_reason: 'stopped',
-                };
-              }
-              return m;
-            });
-          }
-        }
+      const value = localStorage.getItem(`notebookspace_stopped_${convId}`);
+      if (!value) return msgs;
+      const { question, previousId } = JSON.parse(value);
+      const last = msgs[msgs.length - 1];
+      const user = msgs[msgs.length - 2];
+      if (last?.role !== 'assistant' || last.id === previousId || user?.role !== 'user' || user.content !== question) {
+        return msgs;
       }
-    } catch {}
-    return msgs;
+      return [...msgs.slice(0, -1), {
+        ...last, content: 'Generation stopped by user.', abstained: true, abstain_reason: 'stopped',
+      }];
+    } catch { return msgs; }
   };
 
   // Switch conversation
@@ -415,25 +406,16 @@ export function App({
     queryText: string,
     options?: { is_retry?: boolean; retry_message_id?: string }
   ) => {
-    if (!activeSubject || !activeConversationId || chatLoading) return;
+    if (!activeSubject || !activeConversationId || chatLoading || historyLoading || chatAbortRef.current) return;
     const trimmed = queryText.trim();
     if (!trimmed) return;
 
     lastSendTimeRef.current = Date.now();
 
-    if (typeof window !== 'undefined' && window.localStorage) {
-      try {
-        window.localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`);
-      } catch {}
-    }
+    try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
 
-    if (options?.is_retry && options?.retry_message_id) {
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === options.retry_message_id ? { ...m, is_retrying: true } : m
-        )
-      );
-    } else if (!options?.is_retry) {
+    retryInFlight.current = !!options?.is_retry;
+    if (!options?.is_retry) {
       // Optimistic user turn only if not retrying
       const tempUserMsg: MessageItem = {
         id: `temp-${Date.now()}`,
@@ -460,7 +442,7 @@ export function App({
     chatAbortRef.current = controller;
 
     try {
-      await api.sendMessage(
+      const answer = await api.sendMessage(
         activeSubject.id,
         activeConversationId,
         trimmed,
@@ -468,20 +450,25 @@ export function App({
         controller.signal,
         options
       );
-      // Reload actual persisted messages AND conversations so auto-renamed title updates immediately
+      if (controller.signal.aborted) return;
+      // A failed refresh must not turn a successfully persisted answer into a
+      // retryable error (which could submit the same question twice).
       const [msgs, convs] = await Promise.all([
-        api.getMessages(activeSubject.id, activeConversationId),
-        api.getConversations(activeSubject.id),
+        api.getMessages(activeSubject.id, activeConversationId).catch(() => null),
+        api.getConversations(activeSubject.id).catch(() => null),
       ]);
-      const filteredMsgs = options?.is_retry && options?.retry_message_id
-        ? msgs.filter((m) => m.id !== options.retry_message_id)
-        : msgs;
-      setMessages(applyStoppedFilter(activeConversationId, filteredMsgs));
-      setConversations(convs);
-    } catch (err: any) {
-      if (err.name === 'AbortError' || err.message?.includes('aborted')) {
-        return;
+      if (controller.signal.aborted) return;
+      if (msgs) {
+        setMessages(msgs);
+      } else {
+        setMessages((prev) => options?.retry_message_id
+          ? prev.map((m) => m.id === options.retry_message_id ? answer : m)
+          : [...prev, answer]);
       }
+      if (convs) setConversations(convs);
+    } catch (err: any) {
+      if (controller.signal.aborted) return;
+      if (options?.is_retry) throw err;
       // Inline error on failed question with Retry button
       const errorMsg: MessageItem = {
         id: `error-${Date.now()}`,
@@ -505,8 +492,10 @@ export function App({
       // Re-throw so composer in SubjectWorkspaceView preserves question text
       throw err;
     } finally {
-      setChatLoading(false);
-      chatAbortRef.current = null;
+      if (chatAbortRef.current === controller) {
+        setChatLoading(false);
+        chatAbortRef.current = null;
+      }
     }
   };
 
@@ -514,17 +503,17 @@ export function App({
     if (Date.now() - lastSendTimeRef.current < 500) {
       return;
     }
-    if (chatAbortRef.current) {
-      chatAbortRef.current.abort();
-      chatAbortRef.current = null;
-    }
+    if (!chatAbortRef.current) return;
+    chatAbortRef.current.abort();
+    chatAbortRef.current = null;
     setChatLoading(false);
+    if (retryInFlight.current) return;
     if (activeSubject && activeConversationId) {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        try {
-          window.localStorage.setItem(`notebookspace_stopped_${activeConversationId}`, 'true');
-        } catch {}
-      }
+      try {
+        const question = messages[messages.length - 1]?.content;
+        const previousId = messages[messages.length - 2]?.id;
+        localStorage.setItem(`notebookspace_stopped_${activeConversationId}`, JSON.stringify({ question, previousId }));
+      } catch { /* optional */ }
       const stoppedMsg: MessageItem = {
         id: `stopped-${Date.now()}`,
         conversation_id: activeConversationId,
@@ -553,46 +542,32 @@ export function App({
     }
   };
 
-  // Removes every turn of the open chat; the thread is re-synced if any deletion does not persist.
-  const handleClearChat = async () => {
-    if (!activeSubject || !activeConversationId) return;
-    const subjectId = activeSubject.id;
-    const conversationId = activeConversationId;
-    const ids = messages.map((m) => m.id);
-    setMessages([]);
-    const results = await Promise.allSettled(ids.map((id) => api.deleteMessage(subjectId, conversationId, id)));
-    if (results.some((r) => r.status === 'rejected')) {
-      try { setMessages(await api.getMessages(subjectId, conversationId)); } catch { /* leave the thread empty */ }
+  // Keep the thread intact until the server has committed the deletion.
+  const removeMessages = async (ids?: string[]) => {
+    if (!activeSubject || !activeConversationId || historyLoading || chatLoading) return;
+    const request = ++conversationRequest.current;
+    setHistoryLoading(true);
+    try {
+      const stored = ids?.filter((id) => !/^(temp|stopped|error)-/.test(id));
+      await api.deleteMessages(activeSubject.id, activeConversationId, stored);
+      if (request !== conversationRequest.current) return;
+      setMessages((prev) => ids ? prev.filter((m) => !ids.includes(m.id)) : []);
+      if (!ids) {
+        try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
+      }
+    } catch {
+      if (request === conversationRequest.current) alert('Could not delete these messages. Please try again.');
+    } finally {
+      if (request === conversationRequest.current) setHistoryLoading(false);
     }
   };
 
   const handleDeleteMessage = async (msgId: string) => {
-    if (!activeSubject || !activeConversationId) return;
-    const subjectId = activeSubject.id;
-    const conversationId = activeConversationId;
-    // A turn is a question plus the answer that follows it; remove both together.
     const idx = messages.findIndex((m) => m.id === msgId);
     if (idx < 0) return;
-    const userIdx = messages[idx].role === 'user' ? idx : (idx > 0 && messages[idx - 1].role === 'user' ? idx - 1 : -1);
-    const ids = new Set<string>([msgId]);
-    if (userIdx >= 0) {
-      ids.add(messages[userIdx].id);
-      const answer = messages[userIdx + 1];
-      if (answer && answer.role === 'assistant') ids.add(answer.id);
-    }
-    setMessages((prev) => prev.filter((m) => !ids.has(m.id)));
-    const results = await Promise.allSettled(
-      [...ids].map((id) => api.deleteMessage(subjectId, conversationId, id)),
-    );
-    if (results.some((r) => r.status === 'rejected')) {
-      console.error('Failed to delete turn:', results);
-      // Re-sync with the server so the thread never shows a deletion that did not persist.
-      try {
-        setMessages(await api.getMessages(subjectId, conversationId));
-      } catch (err) {
-        console.error('Failed to reload messages:', err);
-      }
-    }
+    const first = messages[idx].role === 'assistant' && messages[idx - 1]?.role === 'user' ? idx - 1 : idx;
+    const pair = messages[first].role === 'user' && messages[first + 1]?.role === 'assistant';
+    await removeMessages(messages.slice(first, first + (pair ? 2 : 1)).map((m) => m.id));
   };
 
   // Settings
@@ -1219,7 +1194,7 @@ export function App({
               onUpdateNote={handleUpdateNote}
               onDeleteNote={handleDeleteNote}
               onDeleteMessage={handleDeleteMessage}
-              onClearChat={handleClearChat}
+              onClearChat={chatLoading || historyLoading ? undefined : () => removeMessages()}
               messages={messages}
               chatLoading={chatLoading}
               historyLoading={historyLoading}

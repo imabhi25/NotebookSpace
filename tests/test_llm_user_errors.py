@@ -28,7 +28,7 @@ def test_generation_failure_is_safe_and_retryable(monkeypatch, on_retry):
     import answering.notebook_answer as notebook
 
     monkeypatch.setattr(notebook, 'get_messages_for_conversation', lambda **kwargs: [])
-    monkeypatch.setattr(notebook, 'get_sources_for_subject', lambda **kwargs: [{'id': 'source', 'version': 1}])
+    monkeypatch.setattr(notebook, 'get_sources_for_subject', lambda **kwargs: [{'id': 'source', 'version': 1, 'status': 'ready'}])
     monkeypatch.setattr(notebook, 'search_scoped', lambda **kwargs: [{'score': 0.9, 'text': 'Relevant text', 'file': 'test.pdf', 'page': 1}])
     monkeypatch.setattr(notebook, 'save_message', lambda **kwargs: kwargs)
 
@@ -71,7 +71,7 @@ def test_transient_error_never_uses_more_than_two_requests(tmp_path):
 def test_question_budget_includes_json_repair(monkeypatch, tmp_path):
     import answering.notebook_answer as notebook
     monkeypatch.setattr(notebook, 'get_messages_for_conversation', lambda **kwargs: [])
-    monkeypatch.setattr(notebook, 'get_sources_for_subject', lambda **kwargs: [{'id': 'source', 'version': 1}])
+    monkeypatch.setattr(notebook, 'get_sources_for_subject', lambda **kwargs: [{'id': 'source', 'version': 1, 'status': 'ready'}])
     monkeypatch.setattr(notebook, 'search_scoped', lambda **kwargs: [{'score': 0.9, 'text': 'Relevant text', 'file': 'test.pdf', 'page': 1}])
     monkeypatch.setattr(notebook, 'save_message', lambda **kwargs: kwargs)
     llm = GeminiLLMClient(api_key='test', cache_dir=tmp_path)
@@ -83,11 +83,13 @@ def test_question_budget_includes_json_repair(monkeypatch, tmp_path):
     assert result['abstained'] is False
 
 
-def test_retry_deletion_failure_is_not_silently_ignored(monkeypatch):
+def test_retry_storage_failure_is_not_silently_ignored(monkeypatch):
     import answering.notebook_answer as notebook
-    import db.notebook_store as store
-    # The retry first reads the thread to find the message it replaces; this test is about the delete that follows.
-    monkeypatch.setattr(notebook, 'get_messages_for_conversation', lambda **kwargs: [])
-    monkeypatch.setattr(store, 'delete_message', lambda **kwargs: (_ for _ in ()).throw(RuntimeError('database unavailable')))
+    history = [
+        {"id": "u", "role": "user", "content": "A question?"},
+        {"id": "message", "role": "assistant", "created_at": "2026-01-02T10:00:00Z", "abstained": True},
+    ]
+    monkeypatch.setattr(notebook, 'get_messages_for_conversation', lambda **kwargs: history)
+    monkeypatch.setattr(notebook, 'save_message', lambda **kwargs: (_ for _ in ()).throw(RuntimeError('database unavailable')))
     with pytest.raises(RuntimeError, match='database unavailable'):
-        answer_notebook_question('A question?', 'conversation', 'user', 'subject', ['source'], is_retry=True, retry_message_id='message')
+        answer_notebook_question('A question?', 'conversation', 'user', 'subject', [], is_retry=True, retry_message_id='message')
