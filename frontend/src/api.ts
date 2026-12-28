@@ -514,15 +514,16 @@ export const api = {
   async createNote(
     subjectId: string,
     data: {
+      request_id?: string;
       title: string;
       content: string;
       is_saved_answer?: boolean;
       citations?: any[];
     }
   ): Promise<Note> {
+    const body = JSON.stringify(data);
     return apiFetch<Note>(`/subjects/${subjectId}/notes`, {
-      method: 'POST',
-      body: JSON.stringify(data),
+      method: 'POST', body, keepalive: new Blob([body]).size < 60_000,
     });
   },
 
@@ -531,9 +532,9 @@ export const api = {
     noteId: string,
     data: { title?: string; content?: string }
   ): Promise<Note> {
+    const body = JSON.stringify(data);
     return apiFetch<Note>(`/subjects/${subjectId}/notes/${noteId}`, {
-      method: 'PUT',
-      body: JSON.stringify(data),
+      method: 'PUT', body, keepalive: new Blob([body]).size < 60_000,
     });
   },
 

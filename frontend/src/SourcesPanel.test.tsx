@@ -144,7 +144,7 @@ describe('Sources panel', () => {
     body.innerHTML = 'Min-heap basics';
     fireEvent.input(body);
     fireEvent.keyDown(within(study()).getByTestId('inline-note-editor'), { key: 'Enter', ctrlKey: true });
-    await waitFor(() => expect(onCreateNote).toHaveBeenCalledWith('Heaps', 'Min-heap basics'));
+    await waitFor(() => expect(onCreateNote).toHaveBeenCalledWith('Heaps', 'Min-heap basics', expect.any(String)));
     await waitFor(() => expect(within(study()).queryByTestId('inline-note-editor')).toBeNull());
   });
 
@@ -336,7 +336,9 @@ describe('Note autosave', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Back to notebooks' }));
     await waitFor(() => expect(onBackToDashboard).toHaveBeenCalledTimes(1));
     expect(onCreateNote).toHaveBeenCalledTimes(2);
-    expect(onCreateNote).toHaveBeenLastCalledWith('New Note', '<p>A &amp; B</p>');
+    const requestId = onCreateNote.mock.calls[0][2];
+    expect(requestId).toEqual(expect.any(String));
+    expect(onCreateNote).toHaveBeenLastCalledWith('New Note', '<p>A &amp; B</p>', requestId);
   });
 
   it('queues newer edits behind a slow create and waits for the last update before closing', async () => {

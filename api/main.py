@@ -34,6 +34,7 @@ from api.auth import (
 )
 from db.connection import transaction
 from db.notebook_store import (
+    NoteRemovedError,
     TurnChangedError,
     clear_conversation_messages,
     check_duplicate_source,
@@ -97,6 +98,11 @@ async def _retry_unavailable_handler(request: Request, exc: RetryUnavailable) ->
 @app.exception_handler(TurnChangedError)
 async def _turn_changed_handler(request: Request, exc: TurnChangedError) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": "This conversation changed. Reload it and try again."})
+
+
+@app.exception_handler(NoteRemovedError)
+async def _note_removed_handler(request: Request, exc: NoteRemovedError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": "This note was deleted while it was being saved."})
 
 
 @app.exception_handler(psycopg.errors.InvalidTextRepresentation)
@@ -496,6 +502,7 @@ class MessageSendRequest(BaseModel):
 
 
 class NoteCreateRequest(BaseModel):
+    request_id: UUID | None = None
     title: str = Field(..., max_length=200)
     content: str = Field(..., max_length=100000)
     is_saved_answer: bool = False
@@ -2025,6 +2032,7 @@ def create_note_endpoint(
         content=payload.content,
         is_saved_answer=payload.is_saved_answer,
         citations=payload.citations,
+        request_id=payload.request_id,
     )
 
 

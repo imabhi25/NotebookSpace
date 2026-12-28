@@ -204,7 +204,7 @@ interface SubjectWorkspaceViewProps {
   onSendMessage: (question: string, options?: { is_retry?: boolean; retry_message_id?: string }) => Promise<void>;
   onDeleteMessage?: (messageId: string) => Promise<void> | void;
   onUpdateSettings: (settings: SubjectSettings) => Promise<void>;
-  onCreateNote: (title: string, content: string) => Promise<Note | void>;
+  onCreateNote: (title: string, content: string, requestId?: string) => Promise<Note | void>;
   onSaveAnswerAsNote: (msg: MessageItem) => Promise<void>;
   onUpdateNote: (noteId: string, title: string, content: string) => Promise<void>;
   onDeleteNote: (noteId: string) => Promise<void>;

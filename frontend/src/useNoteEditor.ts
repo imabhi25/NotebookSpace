@@ -5,6 +5,7 @@ import type { Note } from './types';
 type SaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'deleting';
 interface Draft {
   session: number;
+  requestId?: string;
   note: Note | null;
   title: string;
   html: string;
@@ -16,7 +17,7 @@ interface Draft {
 }
 
 type Actions = {
-  create: (title: string, content: string) => Promise<Note | void>;
+  create: (title: string, content: string, requestId?: string) => Promise<Note | void>;
   update: (id: string, title: string, content: string) => Promise<void>;
   remove: (id: string) => Promise<void>;
 };
@@ -63,7 +64,7 @@ export function useNoteEditor(actions: Actions) {
             if (d.note) {
               await actionsRef.current.update(d.note.id, title, html);
             } else if (html || title !== 'New Note') {
-              const note = await actionsRef.current.create(title, html);
+              const note = await actionsRef.current.create(title, html, d.requestId);
               if (note) d.note = note;
             }
             d.saved = { title, html };
@@ -122,6 +123,7 @@ export function useNoteEditor(actions: Actions) {
     const title = note?.title ?? 'New Note';
     const html = toEditorHtml(note?.content ?? '');
     const d: Draft = {
+      requestId: note ? undefined : globalThis.crypto?.randomUUID?.(),
       session: ++session.current, title, html, note, saved: { title, html: html.trim() }, version: 0,
       dirty: false, pending: null, status: note ? 'saved' : 'idle',
     };

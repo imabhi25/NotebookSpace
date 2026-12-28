@@ -585,10 +585,14 @@ export function App({
   };
 
   // Notes
-  const handleCreateNote = async (title: string, content: string): Promise<Note | void> => {
+  const handleCreateNote = async (title: string, content: string, requestId?: string): Promise<Note | void> => {
     if (!activeSubject) return;
-    const note = await api.createNote(activeSubject.id, { title, content });
-    if (stillHere()) setNotes((prev) => [note, ...prev]);
+    let note = await api.createNote(activeSubject.id, { title, content, request_id: requestId });
+    // A previous save may have reached the server before the connection failed.
+    if (requestId && (note.title !== title || note.content !== content)) {
+      note = await api.updateNote(activeSubject.id, note.id, { title, content });
+    }
+    if (stillHere()) setNotes((prev) => [note, ...prev.filter((n) => n.id !== note.id)]);
     return note;
   };
 
@@ -612,10 +616,11 @@ export function App({
     const note = await api.createNote(activeSubject.id, {
       title: questionTitle,
       content: msg.content,
+      request_id: msg.id,
       is_saved_answer: true,
       citations: msg.citations,
     });
-    if (stillHere()) setNotes((prev) => [note, ...prev]);
+    if (stillHere()) setNotes((prev) => [note, ...prev.filter((n) => n.id !== note.id)]);
   };
 
   const handleUpdateNote = async (noteId: string, title: string, content: string) => {

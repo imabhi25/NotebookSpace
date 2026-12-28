@@ -3,7 +3,7 @@ import json
 import logging
 import re
 from typing import Any, Iterator, Sequence
-from uuid import UUID
+from uuid import UUID, uuid4, uuid5
 from db.connection import get_connection, transaction
 from db.fuzzy import fuzzy_term_in_text
 from ingestion.chunker import Chunk
@@ -1463,6 +1463,10 @@ def get_messages_for_conversation(
 # NOTE OPERATIONS
 # ============================================================================
 
+class NoteRemovedError(Exception):
+    """A replayed note creation raced a delete."""
+
+
 def create_note(
     user_id: str | UUID,
     subject_id: str | UUID,
@@ -1471,19 +1475,25 @@ def create_note(
     is_saved_answer: bool = False,
     citations: list[dict[str, Any]] | None = None,
     db_url: str | None = None,
+    request_id: UUID | None = None,
 ) -> dict[str, Any]:
+    # Replaying a POST after a lost response must not duplicate the draft or
+    # overwrite subsequent edits. Scope the idempotency key to this notebook.
+    note_id = uuid5(UUID(str(subject_id)), f"note:{request_id}") if request_id else uuid4()
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO notes (
-                        subject_id, user_id, title, content, is_saved_answer, citations
+                        id, subject_id, user_id, title, content, is_saved_answer, citations
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                    ON CONFLICT (id) DO NOTHING
                     RETURNING id, subject_id, user_id, title, content, is_saved_answer, citations, created_at, updated_at;
                     """,
                     (
+                        note_id,
                         str(subject_id),
                         str(user_id),
                         title.strip(),
@@ -1493,6 +1503,15 @@ def create_note(
                     ),
                 )
                 row = cur.fetchone()
+                if not row:
+                    cur.execute(
+                        """SELECT id, subject_id, user_id, title, content, is_saved_answer, citations, created_at, updated_at
+                           FROM notes WHERE id = %s AND subject_id = %s AND user_id = %s""",
+                        (note_id, str(subject_id), str(user_id)),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        raise NoteRemovedError
                 return {
                     "id": str(row[0]),
                     "subject_id": str(row[1]),

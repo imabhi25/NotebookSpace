@@ -90,6 +90,22 @@ def test_wrong_notebook_cannot_edit_or_delete_a_note(nb):
     assert note["title"] == "SYNTHETIC note"
 
 
+def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
+    url = f"/subjects/{nb['sid']}/notes"
+    data = {"request_id": str(uuid.uuid4()), "title": "Same title", "content": "First"}
+    first = client.post(url, headers=nb["h"], json=data).json()
+    note_id = first["id"]
+    result = client.put(f"{url}/{note_id}", headers=nb["h"], json={"content": "Revised"})
+    assert result.status_code == 200
+    replay = client.post(url, headers=nb["h"], json=data).json()
+    assert replay["id"] == note_id and replay["content"] == "Revised"
+    assert len([n for n in client.get(url, headers=nb["h"]).json() if n["title"] == data["title"]]) == 1
+    other = client.post(f"/subjects/{nb['other_sid']}/notes", headers=nb["h"], json=data).json()
+    assert other["id"] != note_id and other["content"] == "First"
+    data["request_id"] = str(uuid.uuid4())
+    assert client.post(url, headers=nb["h"], json=data).json()["id"] != note_id
+
+
 def test_autosave_allows_title_only_notes_and_clearing_the_body(nb):
     base = f"/subjects/{nb['sid']}/notes"
     created = client.post(base, json={"title": "Lecture notes", "content": ""}, headers=nb["h"])
