@@ -65,6 +65,21 @@ const reader = () => screen.getByTestId('source-reader');
 const escape = () => act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
 
 describe('Source reader: opening and reading', () => {
+  it('prefers the filename over another source’s title for old citations without an id', async () => {
+    const old = { ...message, citations: [{ file: 'a.pdf', page: 2 }] };
+    render(view([{ ...other, title: 'a.pdf' }, mkSource()], [old]));
+    await openReader();
+    await waitFor(() => expect(detail.mock.calls[0]?.[1]).toBe('a'));
+  });
+
+  it('does not load an arbitrary file when an old citation has more than one match', async () => {
+    const old = { ...message, citations: [{ file: 'a.pdf', page: 2 }], retrieved: [{ file_name: 'a.pdf', page_number: 2, text: chunk }] };
+    render(view([{ ...other, file_name: 'a.pdf' }, mkSource()], [old]));
+    fireEvent.click(await screen.findByRole('button', { name: 'Sources' }));
+    expect(screen.queryByRole('menuitem', { name: /a\.pdf, page 2/ })).toBeNull();
+    expect(detail).not.toHaveBeenCalled();
+  });
+
   it('opens at the cited page without the chunk list and marks the retrieved passage', async () => {
     render(view());
     await openReader();

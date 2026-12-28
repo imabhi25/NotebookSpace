@@ -174,6 +174,18 @@ describe('API client and the 404-for-no-access rule', () => {
     expect(calls.some((u) => u.endsWith('/auth/guest-session'))).toBe(false);
   });
 
+  it('retries public citation reads when the demo session has expired', async () => {
+    const text = [{ file_name: 'demo.pdf', page_number: 1, text: 'The correct passage' }];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/auth/me')) return jsonResponse(401, {});
+      if (url.endsWith('/auth/guest-session')) return jsonResponse(200, { token: 'new-session', user: { id: 'new' } });
+      return new Headers(init?.headers).get('Authorization') === 'Bearer new-session'
+        ? jsonResponse(200, text) : jsonResponse(404, {});
+    });
+    await expect(api.getPassages('demo.pdf', 1)).resolves.toEqual(text);
+  });
+
   it('sends the session with passage requests and treats a refusal as empty', async () => {
     const seen: Record<string, string> = {};
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init?: any) => {

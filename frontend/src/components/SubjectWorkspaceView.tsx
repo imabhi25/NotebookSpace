@@ -1080,9 +1080,13 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   };
 
   // Filenames need not be unique. Use the saved ID whenever a citation has one.
-  const sourceForCitation = (cit: Citation) => cit.source_id
-    ? sources.find((s) => s.id === cit.source_id)
-    : sources.find((s) => normalizeFileName(s.file_name) === normalizeFileName(cit.file) || s.title === cit.file);
+  const sourceForCitation = (cit: Citation) => {
+    if (cit.source_id) return sources.find((s) => s.id === cit.source_id);
+    const name = normalizeFileName(cit.file);
+    const files = sources.filter((s) => normalizeFileName(s.file_name) === name);
+    const matches = files.length ? files : sources.filter((s) => normalizeFileName(s.title) === name);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
 
   const handleSelectCitation = (cit: Citation, messageId: string, options?: { keepOpener?: boolean }) => {
     const active = document.activeElement;
@@ -1153,7 +1157,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
       const file = r.file || r.file_name;
       const pg = r.page !== undefined ? r.page : r.page_number;
       const t = r.text || r.chunk_text;
-      const matches = r.source_id && cit.source_id ? r.source_id === cit.source_id
+      if (r.source_version && cit.source_version && r.source_version !== cit.source_version) return false;
+      const matches = r.source_id ? r.source_id === reader.sourceId
         : !!file && normalizeFileName(file) === normalizeFileName(cit.file);
       return matches && pg === reader.page && typeof t === 'string' && t.trim().length > 0;
     });
@@ -1428,8 +1433,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
 
   // Whether a cited source has since been removed or replaced, so its marker can say so.
   const citationStateOf = (c: Citation): 'replaced' | 'removed' | undefined => {
-    if (!c.source_id) return undefined;
-    const src = sources.find((x) => x.id === c.source_id);
+    const src = sourceForCitation(c);
     if (!src) return 'removed';
     return typeof c.source_version === 'number' && src.version !== c.source_version ? 'replaced' : undefined;
   };
@@ -2004,8 +2008,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                             const state = citationStateOf(c);
                                             if (state === 'removed') {
                                               return (
-                                                <span key={`${c.file}-${c.page}-${cIdx}`} className="answer-sources-item is-removed" title={`${label} was removed from the notebook`}>
-                                                  <span className="answer-sources-item-title">{label}</span><span className="answer-sources-item-page">removed</span>
+                                                <span key={`${c.file}-${c.page}-${cIdx}`} className="answer-sources-item is-removed" title={c.source_id ? `${label} was removed from the notebook` : 'This citation could not be matched to a single source.'}>
+                                                  <span className="answer-sources-item-title">{label}</span><span className="answer-sources-item-page">{c.source_id ? 'removed' : 'unavailable'}</span>
                                                 </span>
                                               );
                                             }

@@ -600,14 +600,15 @@ export const api = {
 
   async getPassages(file: string, page: number, subjectId?: string, sourceId?: string): Promise<PassageItem[]> {
     // Passages are served only to a signed-in session. A refusal reads as "nothing to show".
-    await getOrInitToken();
-    let url = `${API_BASE_URL}/passages?file=${encodeURIComponent(file)}&page=${page}`;
+    let url = `/passages?file=${encodeURIComponent(file)}&page=${page}`;
     if (subjectId) url += `&subject_id=${encodeURIComponent(subjectId)}`;
     if (sourceId) url += `&source_id=${encodeURIComponent(sourceId)}`;
-    const res = await fetch(url, {
-      headers: getAuthHeaders(),
-    });
-    return res.ok ? await res.json() : [];
+    try {
+      return await apiFetch<PassageItem[]>(url);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return [];
+      throw error;
+    }
   },
 
   async legacyAsk(question: string, k = 5): Promise<AskResponse> {
