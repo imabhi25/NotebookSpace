@@ -836,16 +836,18 @@ def extract_key_terms(query: str) -> list[str]:
 
 def is_meta_query(query: str) -> bool:
     """Detect queries asking for document summaries, overview, or more content."""
-    q_lower = query.lower().strip()
+    q_lower = query.lower().strip().rstrip("?.!").strip()
+    material = r"(?:document|pdf|file|source|syllabus|announcement|material|paper|notes)"
     patterns = [
         r'\bshow\s+(?:me\s+)?(?:more|all|rest|content)\b',
         r'\bmore\s+(?:pdf\s+)?content\b',
-        r'\bsummariz[e|ing]\b',
+        r'\bsummari[zs](?:e|ing)\b',
         r'\bsummary\b',
         r'\boverview\b',
-        r'\bwhat\s+(?:else\s+)?(?:does|is|are)\s+(?:this|the)?\s*(?:document|pdf|file|source|syllabus|announcement|material|paper|notes)?\s*(?:cover|contain|say|about|discuss)\b',
-        r'\bwhat\s+is\s+in\b',
-        r'\bwhat\s+else\b',
+        # "What does it say about my grade?" asks for a fact, not a general summary.
+        rf'\bwhat\s+(?:else\s+)?(?:does|is|are)\s+(?:(?:this|the|my|it)\s+)?(?:{material}\s+)?(?:cover|contain|say|about|discuss)$',
+        rf'\bwhat\s+is\s+in\s+(?:this|the|my)(?:\s+{material})?$',
+        r'\bwhat\s+else$',
         r'\bshow\s+(?:me\s+)?the\s+rest\b',
         r'\bexplain\s+(?:this|the)\s+(?:file|document|pdf|syllabus|paper)\b',
         r'\btable\s+of\s+contents\b',

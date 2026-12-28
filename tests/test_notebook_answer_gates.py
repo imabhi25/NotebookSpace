@@ -239,7 +239,31 @@ def test_meta_query_show_more_pdf_content_does_not_abstain(monkeypatch, env):
     assert res["citations"][0]["file"] == "syllabus.pdf"
 
 
-def test_meta_query_fallback_when_llm_returns_not_found(monkeypatch, env):
+@pytest.mark.parametrize("question", [
+    "What percentage is the midterm exam worth?",
+    "What does the announcement say about the midterm grade?",
+    "What else counts toward my midterm grade?",
+])
+def test_related_passage_is_not_an_answer_to_a_missing_fact(monkeypatch, env, question):
+    # Only the relocation notice is selected. It has a high retrieval score but no grade.
+    announcement = dict(
+        CHUNK, text="The midterm exam has moved to Lecture Hall G.",
+        matched_terms=["midterm", "exam"], similarity_score=0.92,
+    )
+    monkeypatch.setattr(na, "search_scoped", lambda **kw: [announcement])
+    missing = json.dumps({"supported": False, "answer": "NOT_FOUND", "citations": []})
+    result = ask(question, [missing, missing])
+    assert result["abstained"] and result["abstain_reason"] == "not_found"
+    assert not result.get("citations")
+    assert "Lecture Hall" not in result["content"]
+
+
+@pytest.mark.parametrize("question", [
+    "Summarize this file",
+    "Summarise this file",
+    "What does this document cover?",
+])
+def test_meta_query_fallback_when_llm_returns_not_found(monkeypatch, env, question):
     syllabus_chunk = {
         "id": 21, "source_id": "src-syl", "file": "syllabus.pdf", "file_name": "syllabus.pdf",
         "title": "syllabus.pdf", "page": 2, "page_number": 2,
@@ -253,7 +277,7 @@ def test_meta_query_fallback_when_llm_returns_not_found(monkeypatch, env):
         json.dumps({"supported": False, "answer": "NOT_FOUND", "citations": []}),
         json.dumps({"supported": False, "answer": "NOT_FOUND", "citations": []}),
     ]
-    res = ask("Summarize this file", replies)
+    res = ask(question, replies)
     assert res["abstained"] is False
     assert "Grading Breakdown" in res["content"]
     assert len(res["citations"]) >= 1

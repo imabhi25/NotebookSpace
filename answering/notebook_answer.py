@@ -16,6 +16,7 @@ from db.notebook_store import (
     save_message,
     get_messages_for_conversation,
     get_sources_for_subject,
+    is_meta_query,
 )
 
 logger = logging.getLogger("course_assistant.answering.notebook")
@@ -96,11 +97,10 @@ def build_system_prompt(settings: dict[str, Any]) -> str:
         "'Summarize this file', 'What does this document cover?', 'Show me the rest', 'Give an overview'), "
         "do NOT refuse or output NOT_FOUND. Present the key topics, sections, policies, and details from the provided passages "
         "helpfully and clearly, citing the source and page numbers [source_name p.N].\n"
-        "5. Strict NOT_FOUND rule: When sources are selected in a notebook, NEVER abort or refuse with NOT_FOUND based on a "
-        "low similarity score or mathematical cosine cutoff. Output NOT_FOUND (supported: false, answer: 'NOT_FOUND', citations: [], conflicts: []) ONLY when "
-        "the question has ZERO relation to the subject or sources (e.g., completely unrelated topics like sports scores, cooking recipes, "
-        "or celebrity gossip in an academic course). If the question relates to the course subject, asks about the documents, "
-        "or references terms in the materials, you must answer or summarize helpfully, never abstaining with NOT_FOUND.\n"
+        "5. Judge support from the passage text. A low similarity score alone is never a reason to abstain. "
+        "If the question is unrelated or asks for a specific fact missing from the selected passages, return "
+        "supported: false, answer: 'NOT_FOUND', citations: [], conflicts: []. A shared topic alone is insufficient "
+        "evidence for a specific fact. Do not substitute an overview, a guess or details from a previous answer.\n"
         "6. Set supported to true whenever your answer draws on or connects to the passages at all; set it to false only for a purely "
         "general-knowledge answer with no connection to the passages, and still write that answer in the 'answer' field.\n"
         "7. In the citations list, include only passages that are directly relevant to your answer. Do not include low-relevance noise passages.\n\n"
@@ -302,7 +302,7 @@ def answer_notebook_question(
         "present the key topics, sections, policies, or details from the provided passages helpfully, citing [source_name p.N].\n"
         "- Connect conceptual or reasoning questions to relevant terms and functions in the material and explain the reasoning helpfully.\n"
         "- When sources are selected in a notebook, NEVER abort or refuse with NOT_FOUND based on a low similarity score.\n"
-        "- Only output NOT_FOUND if the question is completely outside the universe of the documents (e.g. sports scores, cooking recipes, or celebrity gossip)."
+        "- Output NOT_FOUND for unrelated questions or specific facts the selected passages do not establish."
     )
     user_prompt = "\n\n".join(user_prompt_parts)
 
@@ -419,7 +419,6 @@ def answer_notebook_question(
         q_lower = q.lower()
         if any(w in q_lower for w in ["syllabus", "announcement", "questions", "tables", "pdf", "file", "document", "notes", "slides", "handout", "lecture"]):
             return True
-        from db.notebook_store import is_meta_query
         if is_meta_query(q):
             return True
         if any(float(r.get("similarity_score", r.get("score", 0.0))) >= 0.20 for r in retr):
@@ -433,32 +432,35 @@ def answer_notebook_question(
                     return True
         return False
 
-    has_relation = check_question_has_relation(question, retrieved)
-    if has_relation and (not raw_answer or raw_answer == "NOT_FOUND" or "couldn't find this in your materials" in raw_answer.lower()):
+    def missing_answer(answer: str) -> bool:
+        normalized = answer.strip().casefold().rstrip(".!")
+        return normalized in {"", "not_found", "i couldn't find this in your materials"}
+
+    if missing_answer(raw_answer) and check_question_has_relation(question, retrieved):
         retry_prompt = (
             f"{user_prompt}\n\n"
-            "Clarification: The user is asking about the provided course materials, terms, or asking to see more content / summary / explanation of the documents (e.g. syllabus, notes). "
-            "Do NOT output NOT_FOUND or abstain. Present the key sections, topics, policies, or details from the provided passages helpfully, "
-            "citing [file p.N]."
+            "Recheck the passages for relevant terms, abbreviations and follow-ups. Explain a related concept "
+            "or summarize the material when asked to do so, citing [file p.N]. If the requested fact is "
+            "still missing, keep NOT_FOUND."
         )
         try:
             retry_resp = client.generate(system=system_prompt, user=retry_prompt)
+            llm_latency += retry_resp.latency_seconds
+            total_in_tok += retry_resp.input_tokens
+            total_out_tok += retry_resp.output_tokens
+            token_stats = {"input": total_in_tok, "output": total_out_tok, "total": total_in_tok + total_out_tok}
+            latency = pre_llm_seconds + llm_latency
             parsed_retry = try_parse_json(retry_resp.text)
-            if parsed_retry and parsed_retry.get("answer") and parsed_retry.get("answer") != "NOT_FOUND":
+            if parsed_retry and not missing_answer(parsed_retry["answer"].strip()):
                 parsed = parsed_retry
                 raw_answer = str(parsed.get("answer", "")).strip()
                 raw_citations = parsed.get("citations", [])
                 supported = parsed.get("supported") is True
-                llm_latency += retry_resp.latency_seconds
-                total_in_tok += retry_resp.input_tokens
-                total_out_tok += retry_resp.output_tokens
-                token_stats = {"input": total_in_tok, "output": total_out_tok, "total": total_in_tok + total_out_tok}
-                latency = pre_llm_seconds + llm_latency
         except Exception:
             pass
 
-    # If the user asked a question related to materials or a meta-query, never abstain with NOT_FOUND
-    if has_relation and (not raw_answer or raw_answer == "NOT_FOUND" or "couldn't find this in your materials" in raw_answer.lower()) and retrieved:
+    # An extractive overview is useful only when the user actually requested one.
+    if missing_answer(raw_answer) and retrieved and is_meta_query(question):
         top_chunks = retrieved[:4]
         summary_lines = []
         citations_fallback = []
@@ -478,7 +480,7 @@ def answer_notebook_question(
             raw_citations = citations_fallback
             supported = True
 
-    if not raw_answer or raw_answer == "NOT_FOUND":
+    if missing_answer(raw_answer):
         return persist(
             user_id=user_id,
             conversation_id=conversation_id,
