@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { api, ApiError, apiErrorMessage, API_BASE_URL, watchWorkspaceChange } from './api';
 import { downloadFile } from './exportNotes';
+import { demoCitations, isDemoAnswer } from './demo';
 import { takePrefetched, clearPrefetchCache, invalidateNotebook } from './prefetch';
 import {
   Subject,
@@ -15,7 +16,6 @@ import {
   DocumentItem,
   PassageItem,
   AskResponse,
-  normalizeFileName,
 } from './types';
 import { DashboardView } from './components/DashboardView';
 import { SampleProgress, SampleProgressState } from './components/SampleProgress';
@@ -978,6 +978,7 @@ function NotebookApp({
   const [isDemoSourceOpen, setIsDemoSourceOpen] = useState(false);
   const [demoDocuments, setDemoDocuments] = useState<DocumentItem[]>([]);
   const [demoDocumentStatus, setDemoDocumentStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [demoConnecting, setDemoConnecting] = useState(false);
   const [demoUploadFile, setDemoUploadFile] = useState<File | null>(null);
   const [demoUploading, setDemoUploading] = useState(false);
   const [demoUploadMsg, setDemoUploadMsg] = useState<string | null>(null);
@@ -1007,16 +1008,30 @@ function NotebookApp({
     const controller = new AbortController();
     demoDocumentRequest.current = controller;
     setDemoDocumentStatus('loading');
+    setDemoConnecting(false);
+    const notice = window.setTimeout(() => {
+      if (demoDocumentRequest.current === controller) setDemoConnecting(true);
+    }, 4000);
+    const timeout = window.setTimeout(() => controller.abort(), 90_000);
     try {
       const res = await fetch(`${API_BASE_URL}/documents`, { signal: controller.signal });
       if (!res.ok) throw new Error('Documents unavailable');
       const data = await res.json();
-      if (!Array.isArray(data)) throw new Error('Invalid document list');
-      if (controller.signal.aborted) return;
+      if (!Array.isArray(data) || data.some((doc) => typeof doc?.file_name !== 'string' || !doc.file_name.trim())) {
+        throw new Error('Invalid document list');
+      }
+      if (controller.signal.aborted) throw new Error('Document request stopped');
       setDemoDocuments(data);
       setDemoDocumentStatus('ready');
     } catch {
-      if (!controller.signal.aborted) setDemoDocumentStatus('error');
+      if (demoDocumentRequest.current === controller) setDemoDocumentStatus('error');
+    } finally {
+      window.clearTimeout(notice);
+      window.clearTimeout(timeout);
+      if (demoDocumentRequest.current === controller) {
+        demoDocumentRequest.current = null;
+        setDemoConnecting(false);
+      }
     }
   };
 
@@ -1039,11 +1054,22 @@ function NotebookApp({
     setIsDemoSidebarOpenMobile(false);
   };
 
+  const stopDemoAsk = () => {
+    const pending = demoMessages[demoMessages.length - 1];
+    if (!demoAsk.current || !pending?.loading) return;
+    demoAsk.current.abort();
+    demoAsk.current = null;
+    setDemoLoading(false);
+    setDemoQuestion(pending.questionText ?? '');
+    setDemoMessages((prev) => prev[prev.length - 1]?.id === pending.id ? prev.slice(0, -2) : prev);
+  };
+
   useEffect(() => {
     if (route.view !== 'demo') return;
     void fetchDemoDocuments();
     return () => {
       demoDocumentRequest.current?.abort();
+      demoDocumentRequest.current = null;
       handleDemoNewChat();
     };
   }, [route.view]);
@@ -1056,6 +1082,9 @@ function NotebookApp({
     try {
       const data = await api.getPassages(citation.file, citation.page);
       if (reqId !== demoPassageReqId.current) return;
+      if (!Array.isArray(data) || data.some((item) => typeof (item?.text ?? item?.chunk_text) !== 'string')) {
+        throw new Error('Invalid passage');
+      }
       setDemoPassages(data);
     } catch {
       if (reqId !== demoPassageReqId.current) return;
@@ -1092,6 +1121,9 @@ function NotebookApp({
     setDemoQuestion('');
     setDemoLoading(true);
 
+    // Leave room for a cold start and both provider attempts. Never resubmit
+    // automatically: a delayed request might already have reached the model.
+    const timeout = window.setTimeout(() => controller.abort(), 180_000);
     try {
       const res = await fetch(`${API_BASE_URL}/ask`, {
         method: 'POST',
@@ -1105,8 +1137,8 @@ function NotebookApp({
         throw new Error(apiErrorMessage(errData?.detail, `Server returned status ${res.status}`));
       }
 
-      const data: AskResponse = await res.json();
-      if (controller.signal.aborted) return;
+      const data: AskResponse = await res.json().catch(() => null);
+      if (controller.signal.aborted || !isDemoAnswer(data)) throw new Error('Could not read the answer. Please try again.');
       setDemoMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantMessageId
@@ -1115,22 +1147,26 @@ function NotebookApp({
         )
       );
 
-      const first = data.citations?.[0] ?? (data.conflict_detected ? data.conflicts?.[0]?.claims?.[0] : undefined);
-      if (first && !data.abstained && window.innerWidth > 768) {
+      const first = demoCitations(data)[0];
+      if (first && window.innerWidth > 768) {
         setIsDemoSourceOpen(true);
         void loadDemoPassage(assistantMessageId, first);
       }
     } catch (err: any) {
-      if (controller.signal.aborted) return;
+      if (demoAsk.current !== controller) return;
+      const error = controller.signal.aborted
+        ? 'The answer took too long. Your question is ready to try again.'
+        : err.message || 'Could not get an answer. Please try again.';
       setDemoQuestion((current) => current || trimmed);
       setDemoMessages((prev) =>
         prev.map((msg) =>
           msg.id === assistantMessageId
-            ? { ...msg, loading: false, error: err.message || 'Error', result: null }
+            ? { ...msg, loading: false, error, result: null }
             : msg
         )
       );
     } finally {
+      window.clearTimeout(timeout);
       if (demoAsk.current === controller) {
         demoAsk.current = null;
         setDemoLoading(false);
@@ -1177,29 +1213,7 @@ function NotebookApp({
         .reverse()
         .find((m) => m.result && (m.result.citations?.length || m.result.conflicts?.length));
 
-  const demoActiveCitations = React.useMemo(() => {
-    if (!demoActiveMessage?.result) return [];
-    const list: Citation[] = [];
-    const seen = new Set<string>();
-
-    for (const c of demoActiveMessage.result.citations || []) {
-      const key = `${normalizeFileName(c.file)}:${c.page}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        list.push({ file: c.file, page: c.page });
-      }
-    }
-    for (const conf of demoActiveMessage.result.conflicts || []) {
-      for (const claim of conf.claims || []) {
-        const key = `${normalizeFileName(claim.file)}:${claim.page}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          list.push({ file: claim.file, page: claim.page });
-        }
-      }
-    }
-    return list;
-  }, [demoActiveMessage]);
+  const demoActiveCitations = demoCitations(demoActiveMessage?.result);
 
   const demoActiveRetrieved = demoActiveMessage?.result?.retrieved || [];
 
@@ -1268,6 +1282,9 @@ function NotebookApp({
               </div>
             </header>
 
+            {demoConnecting && (
+              <p className="demo-connection" role="status">Connecting to the demo. The first visit after a break can take about a minute.</p>
+            )}
             {demoMessages.length === 0 ? (
               <main className="empty-state-scroll-container">
                 <div className="empty-state-centered-box">
@@ -1362,6 +1379,7 @@ function NotebookApp({
                     executeDemoAsk(demoQuestion);
                   }}
                   loading={demoLoading}
+                  onStop={stopDemoAsk}
                 />
               </>
             )}

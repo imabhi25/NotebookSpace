@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { looksLikeHtml, sanitizeNoteHtml, toEditorHtml } from './noteHtml';
+import { exceedsCharacterLimit } from './characterLimit';
 import type { Note } from './types';
 
 type SaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'deleting';
@@ -55,7 +56,7 @@ export function useNoteEditor(actions: Actions) {
           // Plain text containing escaped characters must remain distinguishable
           // from legacy Markdown when the note is reopened.
           const html = !looksLikeHtml(body) && body.includes('&') ? `<p>${body}</p>` : body;
-          if (html.length > 100000) {
+          if (exceedsCharacterLimit(html, 100000)) {
             setError('This note is too long to save. Shorten it and try again.');
             publish(d, 'error');
             return false;

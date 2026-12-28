@@ -12,9 +12,96 @@ describe('NotebookSpace UI', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     setToken(null);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('stops only the pending demo question, restores its text and ignores its late answer', async () => {
+    let finish!: (response: Response) => void;
+    let signal: AbortSignal | null | undefined;
+    let calls = 0;
+    const reply = (answer: string) =>
+      new Response(JSON.stringify({ answer, citations: [], conflicts: [], retrieved: [] }));
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (!String(url).endsWith('/ask')) return new Response('[]');
+      if (++calls === 1) return reply('First answer');
+      signal = init?.signal;
+      return new Promise((resolve) => { finish = resolve; });
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Lecture room' }));
+    await screen.findByText('First answer');
+    const input = screen.getByRole('textbox', { name: /Ask a question/i });
+    fireEvent.change(input, { target: { value: 'Keep this question' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Ask Question' }));
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+    fireEvent.click(screen.getByRole('button', { name: 'Stop generation' }));
+    expect(signal?.aborted).toBe(true);
+    expect(input).toHaveValue('Keep this question');
+    expect(input).toBeEnabled();
+    await act(async () => finish(reply('Late reply')));
+    expect(screen.getByText('First answer')).toBeVisible();
+    expect(screen.queryByText('Late reply')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(calls).toBe(2);
+  });
+
+  it('explains a cold start, recovers from stalled requests and never resends automatically', async () => {
+    vi.useFakeTimers();
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, options) => new Promise((_resolve, reject) => {
+      options?.signal?.addEventListener('abort', () => reject(new Error('cancelled')));
+    }));
+    render(<App />);
+    expect(screen.queryByText(/Connecting to the demo/)).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(4500); });
+    expect(screen.getByText(/Connecting to the demo/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Lecture room' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(90_000); });
+    expect(screen.queryByText(/Connecting to the demo/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry loading documents' })).toBeEnabled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(90_000); });
+    expect(screen.getByRole('alert')).toHaveTextContent('The answer took too long');
+    expect(screen.getByRole('textbox', { name: /Ask a question/ })).toHaveValue('Where is the lecture room and when does class meet?');
+    expect(screen.getByRole('button', { name: 'Ask Question' })).toBeEnabled();
+    expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/ask'))).toHaveLength(1);
+  });
+
+  it('guards public questions at 4,000 Unicode characters and keeps malformed responses retryable', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).endsWith('/documents')) return new Response('[null]');
+      return new Response(JSON.stringify({ answer: 'Broken answer', citations: [{ file: 123, page: 1 }] }));
+    });
+    render(<App />);
+    expect(await screen.findByRole('button', { name: 'Retry loading documents' })).toBeEnabled();
+    const input = screen.getByRole('textbox', { name: /Ask a question/ });
+    const text = '🧪'.repeat(4000);
+    fireEvent.change(input, { target: { value: text + 'a' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(input).toHaveAccessibleDescription(/4,000 characters/);
+    expect(screen.getByRole('button', { name: 'Ask Question' })).toBeDisabled();
+    expect(fetch.mock.calls.some(([url]) => String(url).endsWith('/ask'))).toBe(false);
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.click(screen.getByRole('button', { name: 'Ask Question' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not read the answer');
+    expect(screen.getByRole('textbox', { name: /Ask a question/ })).toHaveValue(text);
+    expect(screen.queryByTestId('answer-view')).toBeNull();
+  });
+
+  it('does not show a second answer or an automatic citation for a provider failure', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (!String(url).endsWith('/ask')) return new Response('[]');
+      return new Response(JSON.stringify({
+        answer: 'Try again soon.', abstained: false, abstain_reason: 'generation_failed',
+        citations: [{ file: 'file.pdf', page: 1 }], retrieved: [],
+      }));
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Lecture room' }));
+    expect(await screen.findByTestId('abstained-view')).toHaveTextContent('Try again soon.');
+    expect(screen.queryByTestId('answer-view')).toBeNull();
+    expect(fetch.mock.calls.some(([url]) => String(url).includes('/passages'))).toBe(false);
   });
 
   it('on phones, waits to load citations and returns keyboard focus after closing either panel', async () => {

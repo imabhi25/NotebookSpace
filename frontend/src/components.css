@@ -671,6 +671,12 @@ button.settings-row:disabled { opacity: 1; cursor: default; }
 .workspace-change { overflow: auto; text-align: center; }
 .workspace-change .btn + .btn, .workspace-change textarea { margin-top: var(--space-3); }
 .workspace-change textarea { width: 100%; min-height: var(--size-120); }
+.demo-connection {
+  margin: var(--space-3) var(--space-4) 0;
+  text-align: center;
+  font-size: var(--type-small);
+  color: var(--color-text-secondary);
+}
 
 @media (max-width: 768px) {
   .mobile-sidebar-open-btn { display: inline-flex; position: static; align-self: flex-start; margin: var(--space-3) var(--space-3) 0; box-shadow: var(--shadow-1); border-radius: var(--radius-control); }

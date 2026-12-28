@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useModalFocus } from '../useModalFocus';
+import { exceedsCharacterLimit } from '../characterLimit';
 import { SourceTypeIcon } from './SourceRow';
 
 const fileKind = (name: string) => {
@@ -227,7 +228,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
       } else if (tab === 'paste') {
         if (!pasteTitle.trim()) throw new Error('Please enter a title for the pasted content.');
         if (!pasteText.trim()) throw new Error('Please enter or paste the text content.');
-        if (pasteText.length > 500000 && Array.from(pasteText.trim()).length > 500000) {
+        if (exceedsCharacterLimit(pasteText.trim(), 500000)) {
           throw new Error('Paste up to 500,000 characters at a time.');
         }
         await onPasteText(pasteTitle.trim(), pasteText.trim());

@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Source } from '../types';
 import { AnswerDepth, depthOption, depths } from '../answerDepth';
+import { exceedsCharacterLimit } from '../characterLimit';
 
 export interface ComposerScope {
   sources: Source[];
@@ -202,8 +203,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const submittingRef = useRef(false);
   const limitId = useId();
   const trimmed = question.trim();
-  // The notebook API counts code points. A pasted emoji may use two UTF-16 units.
-  const tooLong = !!scope && trimmed.length > 4000 && (trimmed.length > 8000 || Array.from(trimmed).length > 4000);
+  const tooLong = exceedsCharacterLimit(trimmed, 4000);
   const canSubmit = !loading && !blockedReason && !tooLong && !!trimmed;
 
   useEffect(() => {
@@ -254,7 +254,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const sendButton =
     loading && onStop ? (
-      <button type="button" className="composer-stop-btn" onClick={handleStopClick} aria-label="Stop generation" data-tooltip="Pause generation">
+      <button type="button" className="composer-stop-btn" onClick={handleStopClick} aria-label="Stop generation" data-tooltip="Stop generation">
         <svg className="stop-btn-icon" width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
           <rect x="0" y="0" width="10" height="10" rx="2" />
         </svg>
@@ -298,7 +298,7 @@ export const Composer: React.FC<ComposerProps> = ({
     <div className="composer-container">
       {tooLong && (
         <div className="form-error-banner" id={limitId} role="alert">
-          Shorten your question to 4,000 characters or fewer. You can add longer text as a source.
+          Shorten your question to 4,000 characters or fewer.{scope && ' You can add longer text as a source.'}
         </div>
       )}
       {scrollDown?.visible && (

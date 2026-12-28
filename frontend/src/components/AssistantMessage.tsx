@@ -1,4 +1,5 @@
-import React, { useMemo } from 'react';
+import React from 'react';
+import { demoCitations } from '../demo';
 import { AskResponse, Citation, normalizeFileName } from '../types';
 import { createCitationRegex, parsePageList, trailingPunctuationGap } from '../citationRefs';
 
@@ -156,31 +157,8 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
     selectedCitation && (!selectedCitation.messageId || selectedCitation.messageId === messageId)
   );
 
-  // Collect all unique validated citations for this message, including conflict claims
-  const allValidCitations = useMemo(() => {
-    const list: Citation[] = [];
-    const seen = new Set<string>();
-
-    for (const c of result.citations || []) {
-      const key = `${normalizeFileName(c.file)}:${c.page}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        list.push({ file: c.file, page: c.page });
-      }
-    }
-
-    for (const conf of result.conflicts || []) {
-      for (const claim of conf.claims || []) {
-        const key = `${normalizeFileName(claim.file)}:${claim.page}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          list.push({ file: claim.file, page: claim.page });
-        }
-      }
-    }
-
-    return list;
-  }, [result]);
+  const allValidCitations = demoCitations(result);
+  const abstained = result.abstained || result.abstain_reason === 'generation_failed';
 
   const handleSelect = (cit: Citation) => {
     onSelectCitation(cit, messageId);
@@ -200,7 +178,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
   return (
     <div className="assistant-message">
       {/* 3. NOT FOUND (ABSTAINED) STATE */}
-      {result.abstained || result.abstain_reason === 'generation_failed' ? (
+      {abstained ? (
         <div className={`card-not-found ${result.abstain_reason === 'generation_failed' ? 'card-generation-failed' : ''}`} data-testid="abstained-view">
           <div className={`not-found-badge ${result.abstain_reason === 'generation_failed' ? 'badge-failed' : ''}`}>
             {result.abstain_reason === 'generation_failed' ? 'GENERATION FAILED' : 'NOT FOUND IN YOUR DOCUMENTS'}
@@ -235,7 +213,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
       ) : null}
 
       {/* 4. CONFLICT STATE */}
-      {!result.abstained && result.conflict_detected && result.conflicts && result.conflicts.length > 0 && (
+      {!abstained && result.conflict_detected && result.conflicts && result.conflicts.length > 0 && (
         <div className="conflict-container" data-testid="conflict-view">
           <div className="conflict-header">
             <svg
@@ -296,7 +274,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
       )}
 
       {/* 5. ANSWERED STATE */}
-      {!result.abstained && (
+      {!abstained && (
         <div className="answer-view-container" data-testid="answer-view">
           <div className="answer-text">
             {renderFormattedAnswer(
