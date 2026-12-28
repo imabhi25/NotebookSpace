@@ -46,7 +46,12 @@ beforeEach(() => {
   window.localStorage.clear();
   vi.spyOn(api, 'getPassages').mockResolvedValue([]);
 });
-afterEach(() => { window.innerWidth = originalWidth; clearPrefetchCache(); vi.restoreAllMocks(); });
+afterEach(() => { window.innerWidth = originalWidth; clearPrefetchCache(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+const uuidV4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+function withoutRandomUUID() {
+  vi.stubGlobal('crypto', { getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto) });
+}
 
 describe('Workspace navigation and progressive disclosure', () => {
   it('keeps the old answer visible and offers retry again after a failed retry', async () => {
@@ -136,6 +141,7 @@ describe('Workspace navigation and progressive disclosure', () => {
   };
 
   it('keeps an unsaved note and retries only the selected conversation after a failed switch', async () => {
+    withoutRandomUUID();
     mockNotebook();
     vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Latest'), session('older', 'Earlier')]);
     const read = vi.spyOn(api, 'getMessages').mockResolvedValueOnce([message])
@@ -165,6 +171,7 @@ describe('Workspace navigation and progressive disclosure', () => {
     expect(screen.getByRole('textbox', { name: /Ask a question/ })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Retry save' }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(save.mock.calls[0][1].request_id).toMatch(uuidV4);
     expect(save.mock.calls[0]).toEqual(save.mock.calls[1]);
   });
 
@@ -269,7 +276,8 @@ describe('Workspace navigation and progressive disclosure', () => {
     expect(screen.queryByRole('group', { name: 'Suggested follow-up questions' })).toBeNull();
   });
 
-  it.each(['Retry', 'Send'])('replays a lost answer via %s without duplicating the question', async (action) => {
+  it.each(['Retry', 'Send', 'Retry without randomUUID'])('replays a lost answer via %s without duplicating the question', async (action) => {
+    if (action === 'Retry without randomUUID') withoutRandomUUID();
     mockNotebook();
     const send = vi.spyOn(api, 'sendMessage').mockRejectedValueOnce(new Error('Response lost'))
       .mockResolvedValue({ ...message, question_id: 'stored-user' });
@@ -280,8 +288,8 @@ describe('Workspace navigation and progressive disclosure', () => {
     const retry = await screen.findByRole('button', { name: 'Retry question' });
     expect(input).toHaveValue('What is the invariant?');
     const request = send.mock.calls[0][5]?.request_id;
-    expect(request).toEqual(expect.any(String));
-    fireEvent.click(action === 'Retry' ? retry : screen.getByRole('button', { name: 'Ask Question' }));
+    expect(request).toMatch(uuidV4);
+    fireEvent.click(action === 'Send' ? screen.getByRole('button', { name: 'Ask Question' }) : retry);
     expect(await screen.findByTestId('answer-view')).toBeVisible();
     expect(send.mock.calls[1][5]).toMatchObject({ request_id: request, is_retry: false });
     expect(screen.getAllByRole('heading', { name: 'What is the invariant?' })).toHaveLength(1);

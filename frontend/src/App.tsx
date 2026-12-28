@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { api, ApiError, apiErrorMessage, API_BASE_URL, watchWorkspaceChange } from './api';
 import { downloadFile } from './exportNotes';
+import { newRequestId } from './requestId';
 import { demoCitations, isDemoAnswer } from './demo';
 import { takePrefetched, clearPrefetchCache, invalidateNotebook } from './prefetch';
 import {
@@ -584,7 +585,7 @@ function NotebookApp({
     const repeat = !options?.is_retry && last?.id.startsWith('error-') && last.request_id
       && messages[messages.length - 2]?.content === trimmed;
     const target = repeat ? last : messages.find((m) => m.id === options?.retry_message_id);
-    const requestId = target?.request_id ?? (options?.is_retry ? undefined : globalThis.crypto?.randomUUID?.());
+    const requestId = target?.request_id ?? (options?.is_retry ? undefined : newRequestId());
     const localTurn = target?.request_id && /^(error|stopped)-/.test(target.id);
     const replay = localTurn && target?.id.startsWith('error-')
       && selectedSourceIds.length === target.selected_source_ids.length

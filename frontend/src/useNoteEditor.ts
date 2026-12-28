@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { looksLikeHtml, sanitizeNoteHtml, toEditorHtml } from './noteHtml';
 import { exceedsCharacterLimit } from './characterLimit';
+import { newRequestId } from './requestId';
 import type { Note } from './types';
 
 type SaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'deleting';
@@ -124,7 +125,7 @@ export function useNoteEditor(actions: Actions) {
     const title = note?.title ?? 'New Note';
     const html = toEditorHtml(note?.content ?? '');
     const d: Draft = {
-      requestId: note ? undefined : globalThis.crypto?.randomUUID?.(),
+      requestId: note ? undefined : newRequestId(),
       session: ++session.current, title, html, note, saved: { title, html: html.trim() }, version: 0,
       dirty: false, pending: null, status: note ? 'saved' : 'idle',
     };
