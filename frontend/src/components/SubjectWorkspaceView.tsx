@@ -1,6 +1,6 @@
 import { EmptyStateIcon } from './EmptyStateIcon';
-import React, { useState, useEffect, useLayoutEffect, useRef, startTransition } from 'react';
-import { yieldToMain } from '../yieldToMain';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import { useNoteEditor } from '../useNoteEditor';
 import { api } from '../api';
 import {
   Subject,
@@ -31,7 +31,7 @@ import { BackendStatus } from './BackendStatus';
 import { CrossSourceCheck } from './CrossSourceCheck';
 import { crossSourceCheck } from '../answerTelemetry';
 import { CommandItem, matchShortcut, shortcutLabel } from '../commandPalette';
-import { toEditorHtml, noteToText, sanitizeNoteHtml, safeNoteUrl } from '../noteHtml';
+import { noteToText, sanitizeNoteHtml, safeNoteUrl } from '../noteHtml';
 
 // Dialogs load when first opened and are fetched in the background once the workspace is idle.
 const SourceModal = lazyView(() => import('./SourceModal').then((m) => m.SourceModal));
@@ -204,7 +204,7 @@ interface SubjectWorkspaceViewProps {
   onSendMessage: (question: string, options?: { is_retry?: boolean; retry_message_id?: string }) => Promise<void>;
   onDeleteMessage?: (messageId: string) => Promise<void> | void;
   onUpdateSettings: (settings: SubjectSettings) => Promise<void>;
-  onCreateNote: (title: string, content: string) => Promise<Note | void>;
+  onCreateNote: (title: string, content: string, requestId?: string) => Promise<Note | void>;
   onSaveAnswerAsNote: (msg: MessageItem) => Promise<void>;
   onUpdateNote: (noteId: string, title: string, content: string) => Promise<void>;
   onDeleteNote: (noteId: string) => Promise<void>;
@@ -545,6 +545,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     setSelectedRetrievalMessageId(null);
   }, [activeConversationId]);
 
+  useEffect(() => {
+    if (selectedRetrievalMessageId && !messages.some((m) => m.id === selectedRetrievalMessageId)) {
+      setSelectedRetrievalMessageId(null);
+    }
+  }, [messages, selectedRetrievalMessageId]);
+
   // Search queries
   const [sourceSearch, setSourceSearch] = useState('');
   const [autoRename, setAutoRename] = useState<boolean>(readAutoRename);
@@ -624,11 +630,15 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   }, [chatLoading]);
 
   const withViewTransition = (fn: () => void) => {
-    if (typeof document !== 'undefined' && 'startViewTransition' in document) {
-      (document as any).startViewTransition(fn);
-    } else {
+    if (typeof document === 'undefined' || typeof document.startViewTransition !== 'function'
+      || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       fn();
+      return;
     }
+    // Resizing or starting another transition can skip the animation even
+    // though the browser still runs the update. Never replay that update.
+    const transition = document.startViewTransition(fn);
+    void transition.ready.catch(() => undefined);
   };
 
   useEffect(() => {
@@ -654,11 +664,13 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     }
   };
 
-  // Notes Modal
-  const [isCreateNoteOpen, setIsCreateNoteOpen] = useState(false);
-  const [editingNote, setEditingNote] = useState<Note | null>(null);
-  const [noteFormTitle, setNoteFormTitle] = useState('');
-  const [noteFormContent, setNoteFormContent] = useState('');
+  const editor = useNoteEditor({ create: onCreateNote, update: onUpdateNote, remove: onDeleteNote });
+  const isCreateNoteOpen = !!editor.view;
+  const editingNote = editor.view?.note;
+  const noteFormTitle = editor.view?.title ?? '';
+  const noteFormContent = editor.view?.html ?? '';
+  const noteSaveStatus = editor.view?.status ?? 'idle';
+  const backToNotebooks = () => { void editor.finish(onBackToDashboard); };
 
   // Focus trap refs
   const settingsModalRef = useModalFocus(isSettingsOpen, () => setIsSettingsOpen(false));
@@ -684,6 +696,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [savedNoteMsgId, setSavedNoteMsgId] = useState<string | null>(null);
   const [savingNoteMsgId, setSavingNoteMsgId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ id: string; text: string } | null>(null);
 
   // File replacement input ref
   const replaceFileInputRef = useRef<HTMLInputElement>(null);
@@ -728,7 +741,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
         } else if (isSettingsOpen) {
           setIsSettingsOpen(false);
         } else if (viewingSource) {
-          setViewingSource(null);
+          closeViewer();
         } else if (isAddSourceOpen) {
           setIsAddSourceOpen(false);
         } else if (contextOverlayOpen) {
@@ -797,24 +810,33 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
 
   const handleReplaceFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0] && replacingSourceId) {
-      await onReplaceSource(replacingSourceId, e.target.files[0]);
-      setReplacingSourceId(null);
-      e.target.value = '';
+      try {
+        await onReplaceSource(replacingSourceId, e.target.files[0]);
+      } catch (err: any) {
+        alert(err.message || 'Could not replace this source.');
+      } finally {
+        setReplacingSourceId(null);
+        e.target.value = '';
+      }
     }
   };
 
   // View full source content modal
+  const viewerRequest = useRef(0);
+  const closeViewer = () => { viewerRequest.current++; setViewingSource(null); };
   const handleOpenSourceViewer = async (s: Source) => {
+    const request = ++viewerRequest.current;
     setViewingSource(s);
     setViewerStatus('loading');
     try {
       const full = await api.getSourceDetail(subject.id, s.id);
+      if (request !== viewerRequest.current) return;
       if (full) {
         setViewingSource(full);
       }
       setViewerStatus('ready');
     } catch (err) {
-      console.error('Failed to load source detail:', err);
+      if (request !== viewerRequest.current) return;
       setViewerStatus('error');
     }
   };
@@ -836,118 +858,38 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   const toggleStudyPanel = () => (isContextCollapsed ? setContextCollapsed(false) : closeContextPanel());
   const openNoteEditor = (note: Note | null) => {
     withViewTransition(() => {
-      setEditingNote(note);
-      setNoteFormTitle(note?.title ?? 'New Note');
-      const html = toEditorHtml(note?.content ?? '');
-      noteInitialHtml.current = html;
-      setNoteFormContent(html);
-      noteSavedRef.current = { title: note?.title ?? 'New Note', content: html.trim() };
-      createdNoteRef.current = null; createInFlight.current = null;
-      setNoteEdits(0);
-      setNoteSaveStatus(note ? 'saved' : 'idle');
-      setNoteSession((n) => n + 1);
+      void editor.open(note);
       setNoteBlock('normal');
       setNoteMenu(null);
-      setIsCreateNoteOpen(true);
+      setReader(null);
+      setReaderExpanded(false);
       setContextView('notes');
       setContextCollapsed(false);
     });
   };
   const noteBodyRef = useRef<HTMLDivElement>(null);
-  const noteInitialHtml = useRef('');
-  const [noteSession, setNoteSession] = useState(0);
   const [noteMenu, setNoteMenu] = useState<null | 'block' | 'more'>(null);
   const [noteFormats, setNoteFormats] = useState({ bold: false, italic: false });
-  const noteSavedRef = useRef({ title: '', content: '' });
-  const [noteSaveStatus, setNoteSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [noteBlock, setNoteBlock] = useState('normal');
-  // Persist the open note (no Save button). A new note is created on the first save and the editor then keeps
-  // updating that same note, so the status line is honest for new and existing notes alike.
-  const createdNoteRef = useRef<Note | null>(null);
-  const createInFlight = useRef<Promise<Note | void> | null>(null);
-  const persistNote = async () => {
-    const title = noteFormTitle.trim() || 'New Note';
-    // Let the keystroke paint first, then sanitize what is about to be stored (the editor DOM is untrusted).
-    await yieldToMain();
-    // Read the live editor so a toolbar action is never lost to a state update that has not rendered yet.
-    const live = noteBodyRef.current;
-    const raw = live ? ((live.textContent ?? '').trim() || live.querySelector('hr,li,pre,img') ? live.innerHTML : '') : noteFormContent;
-    const content = sanitizeNoteHtml(raw).trim();
-    if (createInFlight.current) await createInFlight.current.catch(() => undefined);
-    const target = editingNote ?? createdNoteRef.current;
-    const saved = noteSavedRef.current;
-    if (title === saved.title && content === saved.content) {
-      setNoteSaveStatus(target || content || title !== 'New Note' ? 'saved' : 'idle');
-      return;
-    }
-    try {
-      if (target) {
-        noteSavedRef.current = { title, content };
-        await onUpdateNote(target.id, title, content);
-        setNoteSaveStatus('saved');
-      } else if (content || title !== 'New Note') {
-        noteSavedRef.current = { title, content };
-        const creating = onCreateNote(title, content);
-        createInFlight.current = creating;
-        const created = await creating;
-        createInFlight.current = null;
-        if (created) { createdNoteRef.current = created; setEditingNote(created); }
-        setNoteSaveStatus('saved');
-      } else {
-        setNoteSaveStatus('idle');
-      }
-    } catch {
-      createInFlight.current = null;
-      noteSavedRef.current = saved; // nothing was stored: the next edit retries
-      setNoteSaveStatus('idle');
-    }
-  };
-  const flushNote = async () => {
-    if (!isCreateNoteOpen) return;
-    await persistNote();
-    withViewTransition(() => {
-      setIsCreateNoteOpen(false);
-      setEditingNote(null);
-      setNoteSaveStatus('idle');
-    });
-  };
-  const closeNoteEditor = () => {
-    withViewTransition(() => {
-      setIsCreateNoteOpen(false);
-      setEditingNote(null);
-      setNoteSaveStatus('idle');
-    });
-  };
+  const flushNote = editor.finish;
   const flushRef = useRef(flushNote);
   flushRef.current = flushNote;
-  const persistRef = useRef(persistNote);
-  persistRef.current = persistNote;
-  // Debounced autosave. It runs on every edit (typing, title, toolbar action), not on state changes, so an action that
-  // leaves the HTML identical still settles the status line instead of leaving it on "Saving…".
-  const [noteEdits, setNoteEdits] = useState(0);
-  useEffect(() => {
-    if (!isCreateNoteOpen || noteEdits === 0) return;
-    const t = window.setTimeout(() => { void persistRef.current(); }, 500);
-    return () => window.clearTimeout(t);
-  }, [noteEdits, isCreateNoteOpen]);
 
-  // WYSIWYG canvas: the browser edits real HTML, the toolbar issues editing commands against the live selection.
+  // Populate only when mounting the canvas. Updating innerHTML on input would
+  // reset the browser selection and undo stack.
+  const canvasVisible = isCreateNoteOpen && contextView === 'notes' && !reader;
   useLayoutEffect(() => {
     const el = noteBodyRef.current;
-    if (!isCreateNoteOpen || !el) return;
-    el.innerHTML = noteInitialHtml.current;
+    if (!canvasVisible || !el) return;
+    el.innerHTML = sanitizeNoteHtml(noteFormContent);
     try { document.execCommand('defaultParagraphSeparator', false, 'p'); } catch { /* unsupported */ }
-  }, [isCreateNoteOpen, noteSession]);
+  }, [canvasVisible, editor.view?.session]);
   const noteIsBlank = (el: HTMLElement) => !(el.textContent ?? '').trim() && !el.querySelector('hr,li,pre,img');
   const noteInput = () => {
     const el = noteBodyRef.current;
     if (!el) return;
     const html = noteIsBlank(el) ? '' : el.innerHTML;
-    startTransition(() => {
-      setNoteFormContent(html);
-    });
-    setNoteSaveStatus('saving');
-    setNoteEdits((n) => n + 1);
+    editor.edit({ html });
     noteSyncFormats();
   };
   const noteExec = (cmd: string, value?: string) => {
@@ -1077,7 +1019,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
       { id: 'a-history', group: 'Actions', label: 'Conversation history', icon: 'history', keywords: 'sessions past chats', run: () => setHistoryOpen(true) },
       { id: 'a-sources-panel', group: 'Actions', label: isNavCollapsed ? 'Show sources panel' : 'Hide sources panel', icon: 'sources', keywords: 'sidebar rail', shortcut: 'B', run: toggleSourcesPanel },
       { id: 'a-study-panel', group: 'Actions', label: isContextCollapsed ? 'Show notes panel' : 'Hide notes panel', icon: 'notes', keywords: 'notes study evidence', shortcut: '\\', run: toggleStudyPanel },
-      { id: 'a-notebooks', group: 'Actions', label: 'Back to notebooks', icon: 'back', keywords: 'library home dashboard', run: onBackToDashboard },
+      { id: 'a-notebooks', group: 'Actions', label: 'Back to notebooks', icon: 'back', keywords: 'library home dashboard', run: backToNotebooks },
     );
     for (const c of conversations ?? []) {
       items.push({
@@ -1121,6 +1063,11 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     }, 0);
   };
 
+  // Filenames need not be unique. Use the saved ID whenever a citation has one.
+  const sourceForCitation = (cit: Citation) => cit.source_id
+    ? sources.find((s) => s.id === cit.source_id)
+    : sources.find((s) => normalizeFileName(s.file_name) === normalizeFileName(cit.file) || s.title === cit.file);
+
   const handleSelectCitation = (cit: Citation, messageId: string, options?: { keepOpener?: boolean }) => {
     const active = document.activeElement;
     if (!options?.keepOpener) {
@@ -1129,9 +1076,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     const activeCit: ActiveCitation = { ...cit, messageId };
     setSelectedCitation(activeCit);
 
-    const matchingSource =
-      sources.find((s) => s.id === cit.source_id) ??
-      sources.find((s) => normalizeFileName(s.file_name) === normalizeFileName(cit.file) || s.title === cit.file);
+    const matchingSource = sourceForCitation(cit);
 
     const fallbackSrc: Source = {
       id: cit.source_id || 'removed-source',
@@ -1159,12 +1104,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     );
   };
 
-  const handleSelectPassageFromRetrieval = (fileName: string, pageNumber: number) => {
-    const matchingSource = sources.find((s) => s.file_name === fileName || s.title === fileName);
+  const handleSelectPassageFromRetrieval = (fileName: string, pageNumber: number, sourceId: string) => {
+    const matchingSource = sources.find((s) => s.id === sourceId);
     const cit: Citation = {
       file: fileName,
       page: pageNumber,
-      source_id: matchingSource?.id,
+      source_id: sourceId,
       source_version: matchingSource?.version ?? 1,
     };
     handleSelectCitation(cit, '');
@@ -1192,7 +1137,9 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
       const file = r.file || r.file_name;
       const pg = r.page !== undefined ? r.page : r.page_number;
       const t = r.text || r.chunk_text;
-      return Boolean(file) && normalizeFileName(file as string) === normalizeFileName(cit.file) && pg === reader.page && typeof t === 'string' && t.trim().length > 0;
+      const matches = r.source_id && cit.source_id ? r.source_id === cit.source_id
+        : !!file && normalizeFileName(file) === normalizeFileName(cit.file);
+      return matches && pg === reader.page && typeof t === 'string' && t.trim().length > 0;
     });
     if (chunks.length) return chunks.map((r) => ({ text: (r.text || r.chunk_text) as string, kind: 'passage' as const }));
     return cit.excerpt && cit.page === reader.page ? [{ text: cit.excerpt, kind: 'excerpt' as const }] : [];
@@ -1404,22 +1351,47 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   // --------------------------------------------------------------------------
   // ANSWER ACTIONS
   // --------------------------------------------------------------------------
-  const handleCopyAnswer = (text: string, msgId: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedMsgId(msgId);
-    setTimeout(() => setCopiedMsgId(null), 2500);
+  const handleCopyAnswer = async (text: string, msgId: string) => {
+    setActionError(null);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMsgId(msgId);
+      setTimeout(() => setCopiedMsgId(null), 2500);
+    } catch {
+      setActionError({ id: msgId, text: 'Could not copy this answer. Select the text and copy it manually.' });
+    }
   };
 
   const handleSaveToNote = async (msg: MessageItem) => {
     if (savingNoteMsgId === msg.id || savedNoteMsgId === msg.id) return;
+    setActionError(null);
     setSavingNoteMsgId(msg.id);
     try {
       await onSaveAnswerAsNote(msg);
       setSavedNoteMsgId(msg.id);
       openContext('notes');
       setTimeout(() => setSavedNoteMsgId(null), 2500);
+    } catch {
+      setActionError({ id: msg.id, text: 'Could not save this answer to notes. Please try again.' });
     } finally {
       setSavingNoteMsgId(null);
+    }
+  };
+
+  const retryAnswer = async (message: MessageItem) => {
+    if (chatLoading || historyLoading) return;
+    const idx = messages.findIndex((m) => m.id === message.id);
+    const previous = messages[idx - 1];
+    if (previous?.role !== 'user') return;
+    setActionError(null);
+    setRetryingMessageId(message.id);
+    try {
+      await onSendMessage(previous.content, { is_retry: true, retry_message_id: message.id });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Please try again.';
+      setActionError({ id: message.id, text: `Could not retry this answer. ${reason}` });
+    } finally {
+      setRetryingMessageId(null);
     }
   };
 
@@ -1502,7 +1474,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
         <div className="workspace-header-left">
           <div className="workspace-brand">
             <button type="button" className="workspace-logo-btn workspace-back-btn"
-              onClick={onBackToDashboard} title="All notebooks" aria-label="Back to notebooks">
+              onClick={backToNotebooks} title="All notebooks" aria-label="Back to notebooks">
               <BrandLogo size={24} />
             </button>
           </div>
@@ -1539,7 +1511,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               : { response_length: 'concise', response_style: 'general' })}
             onConfigureChat={openSettings}
             onCustomize={() => setRenameTick((n) => n + 1)}
-            onRetrievalAnalytics={() => openContext('retrieval')}
+            onRetrievalAnalytics={() => { setSelectedRetrievalMessageId(null); openContext('retrieval'); }}
             onExportNotes={exportNotes}
             onClearChat={onClearChat}
             onResetWorkspace={onResetWorkspace} />
@@ -1597,7 +1569,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
             {!isNavCollapsed && resizeHandle('left', true)}
             <div className="rail-header sources-panel-header">
               <div className="rail-title-group">
-                <h2 className="rail-title">Sources<span className="sr-only"> ({sources.length})</span></h2>
+                <h2 className="rail-title" aria-label={`Sources (${sources.length})`}>Sources<span className="sr-only"> ({sources.length})</span></h2>
                 <span className="rail-count-pill" aria-hidden="true">{sources.length}</span>
               </div>
               <button type="button" className="rail-icon-btn workspace-nav-toggle" onClick={onNavToggle}
@@ -1712,10 +1684,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                             onView={() => handleOpenSourceViewer(s)}
                             onRead={() => openSourceInReader(s)}
                             onRename={() => { setRenamingSource(s); setNewSourceTitle(s.title); }}
-                            onRetry={() => onRetrySource(s.id)}
+                            onRetry={() => { void onRetrySource(s.id).catch((err) => alert(err.message || 'Could not retry this source.')); }}
                             onReplace={() => handleTriggerReplace(s.id)}
                             onRemove={() => {
-                              if (window.confirm(`Remove source "${s.title}" from this notebook?`)) onDeleteSource(s.id);
+                              if (window.confirm(`Remove source "${s.title}" from this notebook?`)) {
+                                void onDeleteSource(s.id).catch((err) => alert(err.message || 'Could not delete this source.'));
+                              }
                             }}
                           />
                         ))}
@@ -1789,10 +1763,16 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 <h1 className="study-intro-heading" data-testid="empty-state-heading">What do you want to study?</h1>
                 <p className="study-intro-sub">Ask a question across your selected sources—answers cite exact pages and flag conflicting updates.</p>
 
-                {readySources.length > 0 && (
+                {readySources.length > 0 && !someReadySelected && (
+                  <div className="workspace-no-sources-alert" role="status">
+                    <p>Choose a source for your question.</p>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={handleSelectAllSources}>Select all ready sources</button>
+                  </div>
+                )}
+                {someReadySelected && (
                   <div className="study-card-grid" role="group" aria-label="Starter questions">
                     {STARTER_PROMPTS.map((q) => (
-                      <button key={q} type="button" className="study-card" onClick={() => onSendMessage(q)}>
+                      <button key={q} type="button" className="study-card" onClick={() => { void Promise.resolve(onSendMessage(q)).catch(() => undefined); }}>
                         <span>{q}</span><span className="study-card-arrow" aria-hidden="true">→</span>
                       </button>
                     ))}
@@ -1819,7 +1799,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 <div className="thread-content-max">
                   <div className="thread-messages-list">
                     {messages.map((msg) => {
-                      const isThisRetrying = Boolean((retryingMessageId === msg.id && chatLoading) || (msg as any).is_retrying);
+                      const isThisRetrying = retryingMessageId === msg.id && chatLoading;
                       return (
                       <div key={msg.id} className={`thread-turn turn-${msg.role}`} data-turn-id={msg.id}>
                         {msg.role === 'user' ? (
@@ -1832,6 +1812,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                           </div>
                         ) : (
                           <div className="assistant-message">
+                            {actionError?.id === msg.id && <p role="alert" className="form-error-banner">{actionError.text}</p>}
                             {/* 1. Abstention / Not Found view */}
                             {msg.abstained || msg.abstain_reason === 'generation_failed' ? (
                               (() => {
@@ -1864,7 +1845,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                           key={chipText}
                                           type="button"
                                           className="starter-chip-btn abstain-recovery-chip"
-                                          onClick={() => onSendMessage(chipText)}
+                                          onClick={() => { void Promise.resolve(onSendMessage(chipText)).catch(() => undefined); }}
                                         >
                                           {chipText}
                                         </button>
@@ -1874,14 +1855,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                       <button
                                         type="button"
                                         className="answer-action-btn"
-                                        onClick={() => {
-                                          const msgIdx = messages.findIndex((m) => m.id === msg.id);
-                                          const prevUser = [...messages.slice(0, msgIdx)].reverse().find((m) => m.role === 'user');
-                                          if (prevUser) {
-                                            setRetryingMessageId(msg.id);
-                                            onSendMessage(prevUser.content, { is_retry: true, retry_message_id: msg.id });
-                                          }
-                                        }}
+                                        onClick={() => void retryAnswer(msg)} disabled={chatLoading || historyLoading || !someReadySelected}
                                         title="Retry question with current sources"
                                         aria-label="Retry question"
                                         data-tooltip="Retry"
@@ -1986,7 +1960,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                     aria-label="Copy" data-tooltip={copiedMsgId === msg.id ? 'Copied' : 'Copy'}>
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
                                   </button>
-                                  <button type="button" className="answer-action-btn" onClick={() => handleSaveToNote(msg)}
+                                  <button type="button" className="answer-action-btn" onClick={() => handleSaveToNote(msg)} disabled={!!savingNoteMsgId}
                                     data-tooltip={savedNoteMsgId === msg.id ? 'Saved to notes' : 'Save to notes'} aria-label="Save to note" data-testid={`save-note-btn-${msg.id}`}>
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /></svg>
                                   </button>
@@ -2000,7 +1974,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                       {answerMenu?.id === msg.id && answerMenu.kind === 'sources' && (
                                         <div className="answer-sources-menu" role="menu" aria-label="Sources for this answer">
                                           {(msg.citations || []).map((c, cIdx) => {
-                                            const src = sources.find((x) => x.id === c.source_id || normalizeFileName(x.file_name) === normalizeFileName(c.file));
+                                            const src = sourceForCitation(c);
                                             const label = src?.title || c.file?.replace(/\.(pdf|md|txt)$/i, '') || 'Source';
                                             const state = citationStateOf(c);
                                             if (state === 'removed') {
@@ -2025,14 +1999,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                     </span>
                                   )}
                                   <button type="button" className="answer-action-btn"
-                                    onClick={() => {
-                                      const msgIdx = messages.findIndex((m) => m.id === msg.id);
-                                      const prevUser = [...messages.slice(0, msgIdx)].reverse().find((m) => m.role === 'user');
-                                      if (prevUser) {
-                                        setRetryingMessageId(msg.id);
-                                        onSendMessage(prevUser.content, { is_retry: true, retry_message_id: msg.id });
-                                      }
-                                    }}
+                                    onClick={() => void retryAnswer(msg)} disabled={chatLoading || historyLoading || !someReadySelected}
                                     aria-label="Retry question" data-tooltip="Retry" data-testid={`retry-btn-${msg.id}`}>
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true"><polyline points="1 4 1 10 7 10" /><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" /></svg>
                                   </button>
@@ -2096,7 +2063,10 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 loading={chatLoading}
                 onStop={handleSafeStopGeneration}
                 scope={composerScope}
-                blockedReason={sources.length === 0 ? 'Add a source to start chatting' : readySources.length === 0 ? 'Waiting for a ready source' : undefined}
+                blockedReason={historyLoading ? 'Loading your conversation'
+                  : sources.length === 0 ? 'Add a source to start chatting'
+                  : readySources.length === 0 ? 'Waiting for a ready source'
+                  : !someReadySelected ? 'Select a source to ask a question' : undefined}
                 placeholder={phoneCopy ? 'Ask anything...' : 'Ask about your sources...'}
                 onAddSources={() => openAddSources()}
                 scrollDown={{ visible: showScrollDown, onClick: scrollThreadToBottom }}
@@ -2177,7 +2147,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                       <svg className="note-crumb-sep" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
                       <span className="note-crumb-current" aria-current="page">Note</span>
                     </nav>
-                    <button type="button" ref={contextToggleRef} className="rail-icon-btn context-collapse-btn" onClick={() => { void flushNote(); closeContextPanel(); }}
+                    <button type="button" ref={contextToggleRef} className="rail-icon-btn context-collapse-btn" onClick={() => { void flushNote(closeContextPanel); }}
                       title="Hide study panel" aria-label="Collapse panel">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true">
                         <rect x="3" y="3" width="18" height="18" rx="3" /><path d="M15 3v18" />
@@ -2186,15 +2156,21 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                   </div>
                   <div className="note-title-row">
                     <input id="note-title-input" className="note-editor-title note-studio-title" type="text" placeholder="New Note" aria-label="Note title"
-                      value={noteFormTitle} onChange={(e) => { setNoteFormTitle(e.target.value); setNoteSaveStatus('saving'); setNoteEdits((n) => n + 1); }} onFocus={(e) => { if (e.currentTarget.value === 'New Note') e.currentTarget.select(); }} />
-                    {noteSaveStatus !== 'idle' && (
+                      maxLength={200} disabled={noteSaveStatus === 'deleting'} value={noteFormTitle} onChange={(e) => editor.edit({ title: e.target.value })} onFocus={(e) => { if (e.currentTarget.value === 'New Note') e.currentTarget.select(); }} />
+                    {noteSaveStatus !== 'idle' && noteSaveStatus !== 'error' && (
                       <span className="note-save-status" aria-live="polite" data-testid="note-save-status">
-                        {noteSaveStatus === 'saving' ? 'Saving…' : '✓ Saved'}
+                        {noteSaveStatus === 'saving' ? 'Saving…' : noteSaveStatus === 'deleting' ? 'Deleting…' : '✓ Saved'}
                       </span>
                     )}
-                    <NoteDeleteButton variant="editor" label={editingNote?.title ?? 'note'} onConfirm={() => { if (editingNote) onDeleteNote(editingNote.id); closeNoteEditor(); }}
+                    <NoteDeleteButton variant="editor" label={editingNote?.title ?? 'note'} onConfirm={() => { void editor.remove(); }}
                       skipConfirm={!editingNote && !sanitizeNoteHtml(noteFormContent).replace(/<[^>]*>/g, '').trim() && (noteFormTitle.trim() === '' || noteFormTitle === 'New Note')} />
                   </div>
+                  {editor.error && (
+                    <div className="note-save-error" role="alert">
+                      {editor.error}
+                      {editor.view?.dirty && <button type="button" onClick={() => void editor.save()}>Retry save</button>}
+                    </div>
+                  )}
                   <div className="note-toolbar" role="toolbar" aria-label="Formatting">
                     <button type="button" className="note-tool tip-start" aria-label="Undo" data-tooltip="Undo" onMouseDown={(e) => e.preventDefault()} onClick={() => noteHistory('undo')}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H6" /></svg></button>
                     <button type="button" className="note-tool tip-start" aria-label="Redo" data-tooltip="Redo" onMouseDown={(e) => e.preventDefault()} onClick={() => noteHistory('redo')}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M15 14l5-5-5-5" /><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5v0A5.5 5.5 0 0 0 9.5 20H18" /></svg></button>
@@ -2241,7 +2217,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                     <div className="note-citations-chips">
                       {editingNote.citations.map((c, cIdx) => (
                         <button key={cIdx} type="button" className="citation-chip note-citation-chip"
-                          onClick={() => { void flushNote(); handleSelectCitation(c, editingNote.id); }}
+                          onClick={() => { void flushNote(() => handleSelectCitation(c, editingNote.id)); }}
                           title={`${c.file} (Page ${c.page})`}>
                           <span className="citation-chip-num">{cIdx + 1}</span>
                           <span className="citation-chip-name">{c.file}</span>
@@ -2250,7 +2226,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                       ))}
                     </div>
                   )}
-                  <div id="note-content-input" ref={noteBodyRef} className="note-editor-body note-studio-canvas" contentEditable suppressContentEditableWarning
+                  <div id="note-content-input" ref={noteBodyRef} className="note-editor-body note-studio-canvas" contentEditable={noteSaveStatus !== 'deleting'} suppressContentEditableWarning
                     role="textbox" aria-multiline="true" aria-label="Note body" data-placeholder="Write your study notes, formulas, or key takeaways..."
                     data-empty={noteFormContent === '' ? 'true' : 'false'} spellCheck
                     onInput={noteInput}
@@ -2346,7 +2322,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                           <span className="note-date">
                             {new Date(n.updated_at).toLocaleDateString()}
                           </span>
-                          <NoteDeleteButton variant="list" label={n.title} onConfirm={() => onDeleteNote(n.id)} />
+                          <NoteDeleteButton variant="list" label={n.title} onConfirm={() => { void onDeleteNote(n.id).catch(() => alert('Could not delete this note. Please try again.')); }} />
                         </div>
                       </li>
                     ))}
@@ -2367,7 +2343,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 subjectId={subject.id}
                 conversationId={activeConversationId || (messages.length > 0 ? messages[0].conversation_id : undefined)}
                 messageId={selectedRetrievalMessageId || undefined}
-                selectedSourceIds={selectedSourceIds}
+                selectedSourceIds={selectedRetrievalMessageId ? undefined : selectedSourceIds}
                 sources={sources}
                 onSelectPassage={handleSelectPassageFromRetrieval}
               />
@@ -2404,7 +2380,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
           source={viewingSource}
           status={viewerStatus}
           onRetry={() => { void handleOpenSourceViewer(viewingSource); }}
-          onClose={() => setViewingSource(null)}
+          onClose={closeViewer}
         />
       )}
 
@@ -2423,8 +2399,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (newSourceTitle.trim()) {
-                  await onRenameSource(renamingSource.id, newSourceTitle.trim());
-                  setRenamingSource(null);
+                  try {
+                    await onRenameSource(renamingSource.id, newSourceTitle.trim());
+                    setRenamingSource(null);
+                  } catch (err: any) {
+                    alert(err.message || 'Could not rename this source.');
+                  }
                 }
               }}
               className="modal-form"
@@ -2432,7 +2412,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               <div className="form-group">
                 <label htmlFor="rename-src-input">Display Title</label>
                 <input
-                  id="rename-src-input"
+                  id="rename-src-input" maxLength={200}
                   type="text"
                   required
                   value={newSourceTitle}

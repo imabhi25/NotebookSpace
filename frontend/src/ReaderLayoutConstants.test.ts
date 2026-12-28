@@ -5,7 +5,15 @@ import { READER_NAV_ROOM_MIN_WIDTH } from './viewport';
 
 // The nav-room breakpoint is a number derived from CSS. This reads the stylesheet and recomputes it,
 // so a changed width, padding or reader size fails here instead of silently crushing the conversation.
-const full = readFileSync(resolve(__dirname, 'workspace-layout.css'), 'utf8');
+const tokens = readFileSync(resolve(__dirname, 'tokens.css'), 'utf8');
+const layout = readFileSync(resolve(__dirname, 'workspace-layout.css'), 'utf8');
+// Resolve fixed lengths from the real scale, retaining the panel variables so
+// these assertions check both the layout expressions and their numeric values.
+const lengths = new Map(
+  [...tokens.matchAll(/(--(?:size|space)-[\w-]+):\s*(-?[\d.]+px);/g)].map(m => [m[1], m[2]]),
+);
+const full = tokens + '\n' + layout.replace(/var\((--(?:size|space)-[\w-]+)\)/g,
+  (original, name) => lengths.get(name) ?? original);
 // Slot sizes and body padding are set in the "Layout 2" block; media queries after it only narrow them,
 // so the first match after the marker is the wide-desktop value.
 const start = full.indexOf('Layout 2: native Framer dimensions');
@@ -19,7 +27,7 @@ function firstPx(pattern: RegExp, label: string): number {
 }
 function lastPx(pattern: RegExp, label: string): number {
   const all = [...full.matchAll(pattern)];
-  expect(all.length, `could not find ${label} in workspace-layout.css`).toBeGreaterThan(0);
+  expect(all.length, `could not find ${label} in the layout stylesheets`).toBeGreaterThan(0);
   return Number(all[all.length - 1][1]);
 }
 
@@ -43,6 +51,6 @@ describe('reader layout constants', () => {
 
   it('expands the reader by overriding --ctx-w, which the panel and its slot both read', () => {
     expect(readerMatch.length, 'could not find --reader-w').toBeGreaterThan(0);
-    expect(full).toMatch(/\[data-reader="expanded"\] \{ --ctx-w: var\(--reader-w\); \}/);
+    expect(full).toMatch(/\[data-reader="expanded"\]\s*\{\s*--ctx-w:\s*var\(--reader-w\);\s*\}/);
   });
 });

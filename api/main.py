@@ -20,7 +20,8 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from answering.answer import answer_question
-from answering.notebook_answer import answer_notebook_question
+from answering.llm import LLMServiceError
+from answering.notebook_answer import RetryUnavailable, answer_notebook_question
 from answering.retrieval_map import build_retrieval_map_payload, invalidate_retrieval_map_cache
 from api.auth import (
     DEMO_USER_EMAIL,
@@ -32,7 +33,11 @@ from api.auth import (
     hash_password,
     verify_password,
 )
+from db.connection import transaction
 from db.notebook_store import (
+    NoteRemovedError,
+    TurnChangedError,
+    clear_conversation_messages,
     check_duplicate_source,
     create_conversation,
     create_note,
@@ -59,7 +64,9 @@ from db.notebook_store import (
     get_user_by_email,
     save_message,
     search_scoped,
+    source_allocation,
     store_source_chunks,
+    subject_creation,
     update_conversation_title,
     update_note,
     update_source_status,
@@ -71,6 +78,7 @@ from db.store import get_all_documents, get_passages_for_page
 from ingestion.chunker import chunk_pages
 from ingestion.embedder import embed_batch
 from ingestion.parsers import (
+    SourceInputError,
     fetch_and_parse_url,
     parse_pdf_source,
     parse_text_source,
@@ -84,6 +92,21 @@ app = FastAPI(
     description="Vector search retrieval, notebook management, and grounded conversational assistant.",
     version="2.0.0",
 )
+
+@app.exception_handler(RetryUnavailable)
+async def _retry_unavailable_handler(request: Request, exc: RetryUnavailable) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(TurnChangedError)
+async def _turn_changed_handler(request: Request, exc: TurnChangedError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": "This conversation changed. Reload it and try again."})
+
+
+@app.exception_handler(NoteRemovedError)
+async def _note_removed_handler(request: Request, exc: NoteRemovedError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": "This note was deleted while it was being saved."})
+
 
 @app.exception_handler(psycopg.errors.InvalidTextRepresentation)
 async def _malformed_id_handler(request: Request, exc: psycopg.errors.InvalidTextRepresentation) -> JSONResponse:
@@ -203,8 +226,16 @@ def get_client_ip(request: Request) -> str:
     return request.client.host if request.client else "127.0.0.1"
 
 
+_rate_limit_lock = threading.Lock()
+
+
 def _enforce_rate_limit(history: dict[str, list[float]], key: str, limit: int, detail: str) -> None:
     """Sliding 60-second window. Raises 429 with a Retry-After header once the limit is reached."""
+    with _rate_limit_lock:
+        _record_request(history, key, limit, detail)
+
+
+def _record_request(history: dict[str, list[float]], key: str, limit: int, detail: str) -> None:
     now = time.time()
     timestamps = [ts for ts in history.get(key, []) if now - ts < RATE_LIMIT_WINDOW_SECONDS]
     if len(history) > 10_000:
@@ -250,6 +281,8 @@ def check_user_ask_rate_limit(user_id: str, limit: int = 15) -> None:
 
 
 guest_session_history: dict[str, list[float]] = defaultdict(list)
+retrieval_map_history: dict[str, list[float]] = defaultdict(list)
+sample_history: dict[str, list[float]] = defaultdict(list)
 
 
 def get_guest_sessions_limit() -> int:
@@ -278,6 +311,8 @@ def reset_rate_limits() -> None:
     ask_rate_limit_history.clear()
     user_ask_history.clear()
     guest_session_history.clear()
+    retrieval_map_history.clear()
+    sample_history.clear()
 
 
 # Response settings a notebook may store. Anything else is rejected.
@@ -470,17 +505,18 @@ class MessageSendRequest(BaseModel):
 
 
 class NoteCreateRequest(BaseModel):
+    request_id: UUID | None = None
     title: str = Field(..., max_length=200)
     content: str = Field(..., max_length=100000)
     is_saved_answer: bool = False
     citations: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
 
-    @field_validator("title", "content")
+    @field_validator("title")
     @classmethod
     def validate_text(cls, v: str) -> str:
         s = v.strip()
         if not s:
-            raise ValueError("Field cannot be empty or whitespace.")
+            raise ValueError("Title cannot be empty or whitespace.")
         return s
 
 
@@ -488,14 +524,14 @@ class NoteUpdateRequest(BaseModel):
     title: Optional[str] = Field(default=None, max_length=200)
     content: Optional[str] = Field(default=None, max_length=100000)
 
-    @field_validator("title", "content")
+    @field_validator("title")
     @classmethod
     def validate_optional_text(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return None
         s = v.strip()
         if not s:
-            raise ValueError("Field cannot be empty or whitespace.")
+            raise ValueError("Title cannot be empty or whitespace.")
         return s
 
 
@@ -595,6 +631,8 @@ _HEALTH_DB_TIMEOUT_SECONDS = 2
 _health_lock = threading.Lock()
 _health_db: dict[str, Any] = {"checked_at": 0.0, "state": "unknown"}
 _health_embedding_state = "cold"  # cold -> warming -> ready | error
+_health_embedding_retry_at = 0.0
+_HEALTH_RETRY_SECONDS = 30.0
 
 
 def _embedding_model_loaded() -> bool:
@@ -604,7 +642,7 @@ def _embedding_model_loaded() -> bool:
 
 
 def _warm_embedding_model() -> None:
-    global _health_embedding_state
+    global _health_embedding_state, _health_embedding_retry_at
     try:
         from ingestion.embedder import embed_text
 
@@ -615,21 +653,25 @@ def _warm_embedding_model() -> None:
         state = "error"
     with _health_lock:
         _health_embedding_state = state
+        _health_embedding_retry_at = time.monotonic() + _HEALTH_RETRY_SECONDS if state == "error" else 0.0
 
 
 def _embedding_readiness() -> str:
-    """Report the embedding model state, starting a one-time background warm-up if it is cold."""
+    """Warm the model in the background and retry transient failures after a cooldown."""
     global _health_embedding_state
-    if _embedding_model_loaded():
-        with _health_lock:
-            _health_embedding_state = "ready"
-        return "ready"
     with _health_lock:
         state = _health_embedding_state
-        if state == "cold" and os.getenv("NOTEBOOKSPACE_HEALTH_WARMUP", "1") != "0":
-            _health_embedding_state = state = "warming"
+        if state == "warming" or (state == "error" and time.monotonic() < _health_embedding_retry_at):
+            return state
+        # A cached constructor does not prove that the first inference succeeded.
+        if state != "error" and _embedding_model_loaded():
+            _health_embedding_state = "ready"
+        elif os.getenv("NOTEBOOKSPACE_HEALTH_WARMUP", "1") != "0":
+            _health_embedding_state = "warming"
             threading.Thread(target=_warm_embedding_model, name="embedding-warmup", daemon=True).start()
-        return state
+        else:
+            _health_embedding_state = "cold"
+        return _health_embedding_state
 
 
 def _database_readiness() -> str:
@@ -723,7 +765,12 @@ def search_endpoint(payload: SearchRequest):
 def ask_endpoint(payload: AskRequest, request: Request):
     """Answer a question using retrieved passages, citations, and support checks."""
     check_ask_rate_limit(get_client_ip(request))
-    result = answer_question(question=payload.question, k=payload.k)
+    try:
+        result = answer_question(question=payload.question, k=payload.k)
+    except LLMServiceError as exc:
+        detail = ("The AI service has reached its usage limit. Please try again later."
+                  if exc.category == "quota" else "The AI service is temporarily unavailable. Please try again.")
+        raise HTTPException(status_code=503, detail=detail) from exc
     return AskResponse(**result)
 
 
@@ -876,19 +923,23 @@ def create_subject_endpoint(
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
     settings = validate_subject_settings(payload.settings)
-    existing = get_subjects_for_user(user_id=current_user["id"], include_archived=True)
-    if len(existing) >= 10:
+    with subject_creation(current_user["id"]) as count:
+        _check_subject_limit(count)
+        return create_subject(
+            user_id=current_user["id"],
+            name=payload.name,
+            course_code=payload.course_code,
+            description=payload.description,
+            settings=settings,
+        )
+
+
+def _check_subject_limit(count: int) -> None:
+    if count >= 10:
         raise HTTPException(
             status_code=400,
             detail="Portfolio deployment limit reached: maximum 10 subjects per guest workspace.",
         )
-    return create_subject(
-        user_id=current_user["id"],
-        name=payload.name,
-        course_code=payload.course_code,
-        description=payload.description,
-        settings=settings,
-    )
 
 
 @app.get("/subjects/{subject_id}")
@@ -931,6 +982,7 @@ def delete_subject_endpoint(
     deleted = delete_subject(user_id=current_user["id"], subject_id=subject_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Subject not found.")
+    invalidate_retrieval_map_cache(subject_id)
     return {"message": "Subject successfully deleted."}
 
 
@@ -1029,21 +1081,42 @@ _SAMPLE_ANNOUNCEMENT = (
 
 @app.post("/subjects/sample")
 def create_sample_subject_endpoint(
+    replace_subject_id: UUID | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    """Create a one-click sample notebook with one small source and a suggested question with clickable citation."""
-    existing = get_subjects_for_user(user_id=current_user["id"], include_archived=True)
-    if len(existing) >= 10:
-        raise HTTPException(
-            status_code=400,
-            detail="Portfolio deployment limit reached: maximum 10 subjects per guest workspace.",
-        )
+    """Create both sample sources and the cited conversation in one transaction."""
+    user_id = current_user["id"]
+    _enforce_rate_limit(sample_history, user_id, 10, "Too many sample requests. Try again in a minute.")
+    try:
+        with _INGEST_LOCK, subject_creation(user_id) as count:
+            if replace_subject_id:
+                previous = get_subject_by_id(user_id=user_id, subject_id=replace_subject_id)
+                if not previous or previous["name"] != _SAMPLE_NAME or previous["course_code"] != "CS 401":
+                    raise HTTPException(status_code=404, detail="Sample notebook not found.")
+            _check_subject_limit(count - int(replace_subject_id is not None))
+            result = _build_sample(current_user)
+            if not result or result["source_count"] != 2:
+                raise RuntimeError("Sample sources incomplete")
+            if replace_subject_id and not delete_subject(user_id=user_id, subject_id=replace_subject_id):
+                raise HTTPException(status_code=409, detail="The sample changed. Refresh the notebook list.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to prepare sample notebook")
+        raise HTTPException(status_code=503, detail="Could not prepare the sample notebook. Please try again.") from exc
+    if replace_subject_id:
+        invalidate_retrieval_map_cache(str(replace_subject_id))
+    return result
 
-    check_user_ask_rate_limit(current_user["id"], limit=10)
+
+_SAMPLE_NAME = "CS 401: Systems Programming (Sample)"
+
+
+def _build_sample(current_user: dict[str, Any]) -> dict[str, Any]:
 
     subj = create_subject(
         user_id=current_user["id"],
-        name="CS 401: Systems Programming (Sample)",
+        name=_SAMPLE_NAME,
         course_code="CS 401",
         description="Sample course materials with interactive citations and 2D retrieval projection.",
     )
@@ -1234,24 +1307,26 @@ def _process_and_store_source(
         chunks = chunk_pages(pages)
         chunk_texts = [c.text for c in chunks]
         embeddings = embed_batch(chunk_texts)
-        store_source_chunks(
-            user_id=user_id,
-            subject_id=subject_id,
-            source_id=source_id,
-            source_version=version,
-            chunks=chunks,
-            embeddings=embeddings,
-        )
-        total_words = sum(c.word_count for c in chunks)
-        full_content = "\n\n".join(f"--- Page {p[1]} ---\n{p[2]}" for p in pages)
-        update_source_status(
-            source_id=source_id,
-            status="ready",
-            page_count=len(pages),
-            word_count=total_words,
-            raw_content=full_content,
-            version=version,
-        )
+        # Never publish only the chunks or only the matching source metadata.
+        with transaction():
+            store_source_chunks(
+                user_id=user_id,
+                subject_id=subject_id,
+                source_id=source_id,
+                source_version=version,
+                chunks=chunks,
+                embeddings=embeddings,
+            )
+            total_words = sum(c.word_count for c in chunks)
+            full_content = "\n\n".join(f"--- Page {p[1]} ---\n{p[2]}" for p in pages)
+            update_source_status(
+                source_id=source_id,
+                status="ready",
+                page_count=len(pages),
+                word_count=total_words,
+                raw_content=full_content,
+                version=version,
+            )
         invalidate_retrieval_map_cache(subject_id)
 
 
@@ -1294,90 +1369,92 @@ def get_sources_endpoint(
     return get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id, search=search)
 
 
+_FILE_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown"}
+_UNSUPPORTED_FILE = "Unsupported format. Only PDF, TXT, and Markdown (.md) files are supported."
+
+
+def _check_source_limit(count: int | None) -> None:
+    if count is None:
+        raise HTTPException(status_code=404, detail="Subject not found.")
+    if count >= 15:
+        raise HTTPException(status_code=400, detail="Portfolio deployment limit reached: maximum 15 materials per subject.")
+
+
+def _reserve_source(
+    user_id: str, subject_id: str, title: str, file_name: str, source_type: str,
+    *, file_hash: str | None = None, raw_content: str | None = None, source_url: str | None = None,
+    error_message: str | None = None,
+) -> dict[str, Any]:
+    with source_allocation(user_id, subject_id) as count:
+        _check_source_limit(count)
+        if file_hash and not error_message:
+            dup = check_duplicate_source(user_id, subject_id, file_name, file_hash)
+            if dup:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"A source with this name or content ('{dup['title']}') already exists in this subject.",
+                )
+        return create_source(
+            user_id=user_id, subject_id=subject_id, title=title, file_name=file_name,
+            source_type=source_type, source_url=source_url, file_hash=file_hash, raw_content=raw_content,
+            status="failed" if error_message else "processing", error_message=error_message,
+        )
+
+
+def _source_failure(exc: Exception) -> str:
+    # Database and model exceptions can include internal paths or the submitted text.
+    if isinstance(exc, SourceInputError):
+        return str(exc)
+    logger.error("Source processing failed (%s)", type(exc).__name__)
+    return "Could not process this source. Please try again or replace the file."
+
+
+def _finish_source(user_id: str, source_id: str, failure: Exception | None = None) -> dict[str, Any]:
+    if failure:
+        update_source_status(source_id=source_id, status="failed", error_message=_source_failure(failure))
+    result = get_source_by_id(user_id=user_id, source_id=source_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="Source not found.")
+    return result
+
+
+async def _read_source_upload(file: UploadFile, ext: str) -> bytes:
+    max_size = MAX_UPLOAD_SIZE_BYTES if ext == ".pdf" else MAX_TEXT_SIZE_BYTES
+    content = await _read_upload_capped(file, max_size)
+    if content is None:
+        limit_mb = max_size // (1024 * 1024)
+        raise HTTPException(status_code=413, detail=f"File exceeds maximum allowed size ({limit_mb} MB).")
+    return content
+
+
 @app.post("/subjects/{subject_id}/sources/upload")
 async def upload_source_endpoint(
     subject_id: str,
     file: UploadFile = File(...),
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
-    if not subj:
-        raise HTTPException(status_code=404, detail="Subject not found.")
-
-    existing_sources = [s for s in get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id) if s.get("status") != "failed"]
-    if len(existing_sources) >= 15:
-        raise HTTPException(
-            status_code=400,
-            detail="Portfolio deployment limit reached: maximum 15 materials per subject.",
-        )
-
+    user_id = current_user["id"]
     filename = file.filename or "uploaded_file"
     ext = Path(filename).suffix.lower()
-
-    if ext not in (".pdf", ".txt", ".md", ".markdown"):
-        src = create_source(
-            user_id=current_user["id"],
-            subject_id=subject_id,
-            title=filename,
-            file_name=filename,
-            source_type="doc",
-            file_hash=hashlib.sha256(b"").hexdigest(),
-            status="failed",
-            error_message="Unsupported format. Only PDF, TXT, and Markdown (.md) files are supported.",
+    if ext not in _FILE_EXTENSIONS:
+        return await run_in_threadpool(
+            _reserve_source, user_id, subject_id, filename, filename, "doc", error_message=_UNSUPPORTED_FILE,
         )
-        return src
+    content = await _read_source_upload(file, ext)
 
-    max_size = MAX_UPLOAD_SIZE_BYTES if ext == ".pdf" else MAX_TEXT_SIZE_BYTES
-    content = await _read_upload_capped(file, max_size)
-    if content is None:
-        limit_mb = max_size // (1024 * 1024)
-        raise HTTPException(status_code=413, detail=f"File exceeds maximum allowed size ({limit_mb} MB).")
-
-    file_hash = hashlib.sha256(content).hexdigest()
-
-    # Detect duplicates within subject
-    dup = check_duplicate_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        file_name=filename,
-        file_hash=file_hash,
-    )
-    if dup:
-        raise HTTPException(
-            status_code=409,
-            detail=f"A source with this name or content ('{dup['title']}') already exists in this subject.",
+    def ingest() -> dict[str, Any]:
+        src = _reserve_source(
+            user_id, subject_id, filename, filename, _upload_source_type(ext),
+            file_hash=hashlib.sha256(content).hexdigest(),
         )
+        try:
+            _parse_and_store_upload(user_id, subject_id, src["id"], 1, content, ext, filename)
+        except Exception as exc:
+            return _finish_source(user_id, src["id"], exc)
+        return _finish_source(user_id, src["id"])
 
-    source_type = _upload_source_type(ext)
-
-    # Create source in 'processing' state
-    src = create_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        title=filename,
-        file_name=filename,
-        source_type=source_type,
-        file_hash=file_hash,
-        status="processing",
-    )
-
-    try:
-        async with _INGEST_SLOT:
-            await run_in_threadpool(
-                _parse_and_store_upload,
-                user_id=current_user["id"],
-                subject_id=subject_id,
-                source_id=src["id"],
-                version=1,
-                content=content,
-                ext=ext,
-                file_name=filename,
-            )
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
-    except Exception as e:
-        logger.error(f"Failed to ingest source {filename}: {e}", exc_info=True)
-        update_source_status(source_id=src["id"], status="failed", error_message=str(e))
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
+    async with _INGEST_SLOT:
+        return await run_in_threadpool(ingest)
 
 
 @app.post("/subjects/{subject_id}/sources/paste")
@@ -1386,59 +1463,19 @@ def paste_source_endpoint(
     payload: SourcePasteRequest,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
-    if not subj:
-        raise HTTPException(status_code=404, detail="Subject not found.")
-
-    existing_sources = [s for s in get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id) if s.get("status") != "failed"]
-    if len(existing_sources) >= 15:
-        raise HTTPException(
-            status_code=400,
-            detail="Portfolio deployment limit reached: maximum 15 materials per subject.",
-        )
-
+    user_id = current_user["id"]
     title = payload.title.strip()
     text = payload.text.strip()
-    file_name = f"{title}.txt"
-    file_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-    dup = check_duplicate_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        file_name=file_name,
-        file_hash=file_hash,
+    src = _reserve_source(
+        user_id, subject_id, title, f"{title}.txt", "pasted",
+        file_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(), raw_content=text,
     )
-    if dup:
-        raise HTTPException(
-            status_code=409,
-            detail=f"A source with this name or content ('{dup['title']}') already exists in this subject.",
-        )
-
-    src = create_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        title=title,
-        file_name=file_name,
-        source_type="pasted",
-        file_hash=file_hash,
-        raw_content=text,
-        status="processing",
-    )
-
     try:
         pages = parse_text_source(content=text, file_name=title)
-        _process_and_store_source(
-            user_id=current_user["id"],
-            subject_id=subject_id,
-            source_id=src["id"],
-            version=1,
-            pages=pages,
-        )
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
-    except Exception as e:
-        logger.error(f"Failed to ingest pasted source {title}: {e}", exc_info=True)
-        update_source_status(source_id=src["id"], status="failed", error_message=str(e))
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
+        _process_and_store_source(user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages)
+    except Exception as exc:
+        return _finish_source(user_id, src["id"], exc)
+    return _finish_source(user_id, src["id"])
 
 
 @app.post("/subjects/{subject_id}/sources/url")
@@ -1447,48 +1484,19 @@ def url_source_endpoint(
     payload: SourceUrlRequest,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
-    if not subj:
-        raise HTTPException(status_code=404, detail="Subject not found.")
-
-    existing_sources = [s for s in get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id) if s.get("status") != "failed"]
-    if len(existing_sources) >= 15:
-        raise HTTPException(
-            status_code=400,
-            detail="Portfolio deployment limit reached: maximum 15 materials per subject.",
-        )
-
+    user_id = current_user["id"]
     raw_url = payload.url.strip()
-    placeholder_title = (payload.title or raw_url).strip()
-
-    src = create_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        title=placeholder_title,
-        file_name=placeholder_title,
-        source_type="url",
-        source_url=raw_url,
-        status="processing",
-    )
-
+    placeholder = (payload.title or raw_url).strip()
+    src = _reserve_source(user_id, subject_id, placeholder, placeholder, "url", source_url=raw_url)
     try:
         resolved_title, pages = fetch_and_parse_url(url=raw_url, title=payload.title)
-        update_source_title(user_id=current_user["id"], source_id=src["id"], title=resolved_title)
-        _process_and_store_source(
-            user_id=current_user["id"],
-            subject_id=subject_id,
-            source_id=src["id"],
-            version=1,
-            pages=pages,
-        )
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
-    except Exception as e:
-        logger.error(f"Failed to fetch webpage source {raw_url}: {e}", exc_info=True)
-        failure = str(e) or "Failed to fetch webpage."
-
-    # A link that could not be added leaves nothing behind: no dead row, no slot used.
-    delete_source(user_id=current_user["id"], source_id=src["id"])
-    raise HTTPException(status_code=400, detail=failure)
+        update_source_title(user_id=user_id, source_id=src["id"], title=resolved_title)
+        _process_and_store_source(user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages)
+    except Exception as exc:
+        # A refused link must not leave a dead row or consume a source slot.
+        delete_source(user_id=user_id, source_id=src["id"])
+        raise HTTPException(status_code=400 if isinstance(exc, SourceInputError) else 503, detail=_source_failure(exc)) from exc
+    return _finish_source(user_id, src["id"])
 
 
 @app.get("/subjects/{subject_id}/sources/{source_id}")
@@ -1549,56 +1557,50 @@ def delete_source_endpoint(
     return {"message": "Source successfully deleted."}
 
 
+def _source_for_change(
+    user_id: str, subject_id: str, source_id: str, count: int | None, *, include_text: bool = False,
+) -> dict[str, Any]:
+    src = get_source_by_id(user_id=user_id, source_id=source_id, include_raw_content=include_text)
+    if count is None or not src or src["subject_id"] != subject_id:
+        raise HTTPException(status_code=404, detail="Source not found.")
+    if src["status"] in {"processing", "uploading"}:
+        raise HTTPException(status_code=409, detail="This source is still processing. Please try again shortly.")
+    if src["status"] == "failed":
+        _check_source_limit(count)
+    return src
+
+
 @app.post("/subjects/{subject_id}/sources/{source_id}/retry")
 def retry_source_endpoint(
     subject_id: str,
     source_id: str,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    fail_stale_processing_sources(
-        user_id=current_user["id"], subject_id=subject_id, max_age_minutes=_stale_processing_minutes()
-    )
-    src = get_source_by_id(user_id=current_user["id"], source_id=source_id, include_raw_content=True)
-    if not src or src["subject_id"] != subject_id:
-        raise HTTPException(status_code=404, detail="Source not found.")
-
-    # A source whose text was already saved can be processed again without the original file.
-    if src["source_type"] != "url" and src["status"] == "failed" and (src.get("raw_content") or "").strip():
-        try:
-            update_source_status(source_id=source_id, status="processing", error_message=None)
-            page_name = src["title"] if src["source_type"] == "pasted" else src["file_name"]
-            pages = _pages_from_saved_content(src["raw_content"], page_name)
-            _process_and_store_source(
-                user_id=current_user["id"],
-                subject_id=subject_id,
-                source_id=source_id,
-                version=src["version"],
-                pages=pages,
+    user_id = current_user["id"]
+    fail_stale_processing_sources(user_id=user_id, subject_id=subject_id, max_age_minutes=_stale_processing_minutes())
+    with source_allocation(user_id, subject_id) as count:
+        src = _source_for_change(user_id, subject_id, source_id, count, include_text=True)
+        is_url = src["source_type"] == "url" and bool(src.get("source_url"))
+        if not is_url and (src["status"] != "failed" or not (src.get("raw_content") or "").strip()):
+            raise HTTPException(
+                status_code=400,
+                detail="This source has no saved text to retry from. For uploaded files, use Replace.",
             )
-        except Exception as e:
-            update_source_status(source_id=source_id, status="failed", error_message=str(e))
-        return get_source_by_id(user_id=current_user["id"], source_id=source_id)
+        update_source_status(source_id=source_id, status="processing")
 
-    if src["source_type"] == "url" and src.get("source_url"):
-        try:
-            update_source_status(source_id=source_id, status="processing", error_message=None)
-            resolved_title, pages = fetch_and_parse_url(url=src["source_url"], title=src["title"])
-            _process_and_store_source(
-                user_id=current_user["id"],
-                subject_id=subject_id,
-                source_id=source_id,
-                version=src["version"] + 1,
-                pages=pages,
-            )
-            return get_source_by_id(user_id=current_user["id"], source_id=source_id)
-        except Exception as e:
-            update_source_status(source_id=source_id, status="failed", error_message=str(e))
-            return get_source_by_id(user_id=current_user["id"], source_id=source_id)
-
-    raise HTTPException(
-        status_code=400,
-        detail="This source has no saved text to retry from. For uploaded files, use Replace.",
-    )
+    try:
+        if is_url:
+            _, pages = fetch_and_parse_url(url=src["source_url"], title=src["title"])
+        else:
+            name = src["title"] if src["source_type"] == "pasted" else src["file_name"]
+            pages = _pages_from_saved_content(src["raw_content"], name)
+        _process_and_store_source(
+            user_id=user_id, subject_id=subject_id, source_id=source_id,
+            version=src["version"] + int(is_url), pages=pages,
+        )
+    except Exception as exc:
+        return _finish_source(user_id, source_id, exc)
+    return _finish_source(user_id, source_id)
 
 
 @app.post("/subjects/{subject_id}/sources/{source_id}/replace")
@@ -1608,83 +1610,38 @@ async def replace_source_endpoint(
     file: UploadFile = File(...),
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    src = get_source_by_id(user_id=current_user["id"], source_id=source_id)
-    if not src or src["subject_id"] != subject_id:
+    user_id = current_user["id"]
+    original = await run_in_threadpool(get_source_by_id, user_id=user_id, source_id=source_id)
+    if not original or original["subject_id"] != subject_id:
         raise HTTPException(status_code=404, detail="Source not found.")
-
-    filename = file.filename or src["file_name"]
+    filename = file.filename or original["file_name"]
     ext = Path(filename).suffix.lower()
-    user_renamed = src.get("title") != src.get("file_name")
-    new_title = None if user_renamed else filename
+    supported = ext in _FILE_EXTENSIONS
+    content = await _read_source_upload(file, ext) if supported else b""
 
-    if ext not in (".pdf", ".txt", ".md", ".markdown"):
-        update_source_status(
-            source_id=source_id,
-            status="failed",
-            error_message="Unsupported format. Only PDF, TXT, and Markdown (.md) files are supported.",
-            file_name=filename,
-            title=new_title,
-        )
-        return get_source_by_id(user_id=current_user["id"], source_id=source_id)
-
-    max_size = MAX_UPLOAD_SIZE_BYTES if ext == ".pdf" else MAX_TEXT_SIZE_BYTES
-    content = await _read_upload_capped(file, max_size)
-    if content is None:
-        limit_mb = max_size // (1024 * 1024)
-        raise HTTPException(status_code=413, detail=f"File exceeds maximum allowed size ({limit_mb} MB).")
-
-    file_hash = hashlib.sha256(content).hexdigest()
-
-    # The source is now this uploaded file. Dropping the old type and saved text means a
-    # retry after a failed replace can't fetch the old link or reprocess the old text.
-    update_source_status(
-        source_id=source_id,
-        status="processing",
-        error_message=None,
-        raw_content="",
-        source_type=_upload_source_type(ext),
-        file_name=filename,
-        title=new_title,
-    )
-
-    def replace_locked() -> None:
-        # Read the version under the lock so overlapping replacements of the same
-        # source can't store one upload's chunks under the other's metadata.
-        with _INGEST_LOCK:
-            current = get_source_by_id(user_id=current_user["id"], source_id=source_id)
-            new_version = current["version"] + 1
-            _parse_and_store_upload(
-                user_id=current_user["id"],
-                subject_id=subject_id,
-                source_id=source_id,
-                version=new_version,
-                content=content,
-                ext=ext,
-                file_name=filename,
-            )
+    def replace() -> dict[str, Any]:
+        file_hash = hashlib.sha256(content).hexdigest()
+        with source_allocation(user_id, subject_id) as count:
+            src = _source_for_change(user_id, subject_id, source_id, count)
+            # A replacement, even an unreadable one, must never retry a previous
+            # URL or expose text and passages belonging to the old file.
             update_source_status(
-                source_id=source_id,
-                status="ready",
-                file_hash=file_hash,
-                version=new_version,
-                file_name=filename,
-                title=new_title,
+                source_id=source_id, status="processing" if supported else "failed",
+                error_message=None if supported else _UNSUPPORTED_FILE,
+                source_type=_upload_source_type(ext) if supported else "doc",
+                raw_content="", file_name=filename, file_hash=file_hash, word_count=0, page_count=0,
+                title=filename if src["title"] == src["file_name"] else None,
             )
+        invalidate_retrieval_map_cache(subject_id)
+        if supported:
+            try:
+                _parse_and_store_upload(user_id, subject_id, source_id, src["version"] + 1, content, ext, filename)
+            except Exception as exc:
+                return _finish_source(user_id, source_id, exc)
+        return _finish_source(user_id, source_id)
 
-    try:
-        async with _INGEST_SLOT:
-            await run_in_threadpool(replace_locked)
-        return get_source_by_id(user_id=current_user["id"], source_id=source_id)
-    except Exception as e:
-        logger.error(f"Failed to replace source {source_id}: {e}", exc_info=True)
-        update_source_status(
-            source_id=source_id,
-            status="failed",
-            error_message=str(e),
-            file_name=filename,
-            title=new_title,
-        )
-        return get_source_by_id(user_id=current_user["id"], source_id=source_id)
+    async with _INGEST_SLOT:
+        return await run_in_threadpool(replace)
 
 
 # ============================================================================
@@ -1821,6 +1778,23 @@ def send_message_endpoint(
     return asst_msg
 
 
+@app.delete("/subjects/{subject_id}/conversations/{conversation_id}/messages")
+def clear_messages_endpoint(
+    subject_id: str,
+    conversation_id: str,
+    message_ids: Optional[list[UUID]] = Query(None, max_length=2),
+    current_user: dict[str, Any] = Depends(get_current_user_or_404),
+):
+    conv = get_conversation_by_id(user_id=current_user["id"], conversation_id=conversation_id)
+    if not conv or conv["subject_id"] != subject_id:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    count = clear_conversation_messages(
+        user_id=current_user["id"], subject_id=subject_id, conversation_id=conversation_id,
+        message_ids=[str(mid) for mid in message_ids] if message_ids is not None else None,
+    )
+    return {"deleted": count}
+
+
 @app.delete("/subjects/{subject_id}/conversations/{conversation_id}/messages/{message_id}")
 def delete_message_endpoint(
     subject_id: str,
@@ -1828,7 +1802,6 @@ def delete_message_endpoint(
     message_id: str,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    check_user_ask_rate_limit(current_user["id"])
     conv = get_conversation_by_id(user_id=current_user["id"], conversation_id=conversation_id)
     if not conv or str(conv.get("subject_id")) != str(subject_id):
         raise HTTPException(status_code=404, detail="Conversation not found.")
@@ -1856,47 +1829,50 @@ def get_retrieval_map_endpoint(
     Optionally projects a question and computes raw cosine similarity, keyword-boosted score,
     matched terms, and whether the answer abstained.
     """
-    check_user_ask_rate_limit(current_user["id"])
-    subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
-    if not subj:
+    user_id = current_user["id"]
+    _enforce_rate_limit(retrieval_map_history, user_id, 30, "Too many retrieval views. Try again in a minute.")
+    if not get_subject_by_id(user_id=user_id, subject_id=subject_id):
         raise HTTPException(status_code=404, detail="Subject not found.")
 
-    sources = get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id)
-
-    # If selected_source_ids not explicitly provided, use all ready sources
-    if not selected_source_ids:
-        selected_source_ids = [s["id"] for s in sources if s["status"] == "ready"]
-    else:
-        # validate they belong to this subject
-        valid_ids = {s["id"] for s in sources}
-        selected_source_ids = [sid for sid in selected_source_ids if sid in valid_ids]
-
-    target_msg = None
     all_msgs = []
     if conversation_id:
-        all_msgs = get_messages_for_conversation(user_id=current_user["id"], conversation_id=conversation_id)
+        conv = get_conversation_by_id(user_id=user_id, conversation_id=conversation_id)
+        if not conv or conv["subject_id"] != subject_id:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        all_msgs = get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id)
 
-    if message_id and all_msgs:
-        target_msg = next((m for m in all_msgs if str(m.get("id")) == str(message_id)), None)
-    elif all_msgs:
-        target_msg = next((m for m in reversed(all_msgs) if m.get("role") == "assistant"), None)
+    target_msg = next((
+        m for m in reversed(all_msgs)
+        if m["role"] == "assistant" and (not message_id or m["id"] == message_id)
+    ), None)
+    if message_id and not target_msg:
+        raise HTTPException(status_code=404, detail="Message not found.")
 
+    sources = get_sources_for_subject(user_id=user_id, subject_id=subject_id)
+    ready = {s["id"]: s["version"] for s in sources if s["status"] == "ready"}
     q_text = question
     msg_retrieved = None
     abstained = False
     abstain_reason = None
-
-    if target_msg:
+    # Omitting the selection requests the saved scope. An explicitly empty
+    # selection is intentional and must never expand to the whole notebook.
+    saved_ids = set(target_msg.get("selected_source_ids") or []) if target_msg else set()
+    versions = (target_msg.get("source_versions") or {}) if target_msg else {}
+    saved_scope = {sid for sid in saved_ids if sid in ready and versions.get(sid, ready[sid]) == ready[sid]}
+    chosen = set(selected_source_ids) if selected_source_ids is not None else set(ready)
+    inspect_saved = bool(message_id) or (question is None and selected_source_ids is None)
+    if target_msg and inspect_saved:
+        chosen &= saved_scope
+    if target_msg and (inspect_saved or (question is None and chosen == saved_scope == saved_ids)):
         msg_retrieved = target_msg.get("retrieved") or []
         abstained = bool(target_msg.get("abstained", False))
         abstain_reason = target_msg.get("abstain_reason")
         if not q_text:
-            # Look for corresponding user question in conversation
-            for m in all_msgs:
-                if m.get("role") == "user" and m.get("created_at") <= target_msg.get("created_at"):
-                    q_text = m.get("content")
-        if target_msg.get("selected_source_ids"):
-            selected_source_ids = target_msg["selected_source_ids"]
+            index = all_msgs.index(target_msg)
+            q_text = next((m["content"] for m in reversed(all_msgs[:index]) if m["role"] == "user"), None)
+    selected_source_ids = [sid for sid in ready if sid in chosen]
+    if msg_retrieved is not None:
+        msg_retrieved = [r for r in msg_retrieved if r.get("source_id") in selected_source_ids]
 
     support_min_score = float(os.getenv("SUPPORT_MIN_SCORE", "0.20"))
 
@@ -1946,6 +1922,7 @@ def create_note_endpoint(
         content=payload.content,
         is_saved_answer=payload.is_saved_answer,
         citations=payload.citations,
+        request_id=payload.request_id,
     )
 
 

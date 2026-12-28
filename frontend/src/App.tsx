@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { api } from './api';
-import { takePrefetched } from './prefetch';
+import { api, ApiError, API_BASE_URL } from './api';
+import { takePrefetched, clearPrefetchCache } from './prefetch';
 import {
   Subject,
   Source,
@@ -27,10 +27,6 @@ import { AssistantMessage } from './components/AssistantMessage';
 import { SourcePanel } from './components/SourcePanel';
 import { useKeyboardInset } from './viewport';
 
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
-).replace(/\/+$/, '');
-
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -49,6 +45,19 @@ interface AppProps {
 const isDemoFromQuery =
   typeof window !== 'undefined' &&
   new URLSearchParams(window.location.search).get('demo') === 'true';
+
+// Remember exclusions per notebook. Newly added sources start selected and an
+// explicit "clear" remains empty on reload when nothing new has been added.
+function initialSelection(subjectId: string, sources: Source[]): string[] {
+  let excluded = new Set<string>();
+  try {
+    const ids = JSON.parse(localStorage.getItem(`notebookspace_excluded_${subjectId}`) || '[]');
+    if (Array.isArray(ids)) excluded = new Set(ids);
+  } catch { /* storage is optional */ }
+  return sources.filter((s) => s.status === 'ready' && !excluded.has(s.id)).map((s) => s.id);
+}
+
+const processing = (source: Source) => source.status === 'processing' || source.status === 'uploading';
 
 // The workspace (chat, sources, inspector, math rendering) is the largest view; load it on demand.
 const SubjectWorkspaceView = lazyView(
@@ -130,32 +139,18 @@ export function App({
   // --------------------------------------------------------------------------
   const [currentUser, setCurrentUser] = useState<User | null>(null);
 
-  useEffect(() => {
-    api.ensureSession()
-      .then((user) => {
-        if (user) {
-          setCurrentUser(user);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  const ensureAuthenticated = async (): Promise<boolean> => {
-    if (currentUser) return true;
-    try {
-      const user = await api.ensureSession();
-      setCurrentUser(user);
-      return true;
-    } catch {
-      return false;
-    }
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const retryLoad = () => {
+    setLoadError(null);
+    setLoadAttempt((n) => n + 1);
   };
 
   // --------------------------------------------------------------------------
   // NOTEBOOKS / SUBJECTS STATE
   // --------------------------------------------------------------------------
   const [subjects, setSubjects] = useState<Subject[]>([]);
-  const [subjectsLoading, setSubjectsLoading] = useState(false);
+  const [subjectsLoading, setSubjectsLoading] = useState(true);
 
   // Active Subject Notebook state
   const [activeSubject, setActiveSubject] = useState<Subject | null>(null);
@@ -170,125 +165,125 @@ export function App({
   const [historyLoading, setHistoryLoading] = useState(false);
   const [isMobileNotebooksOpen, setIsMobileNotebooksOpen] = useState(false);
   const chatAbortRef = useRef<AbortController | null>(null);
+  const retryInFlight = useRef(false);
   const lastSendTimeRef = useRef<number>(0);
 
-  // Fetch subjects whenever not in demo mode
-  useEffect(() => {
-    if (route.view !== 'demo') {
-      fetchSubjects();
-    }
-  }, [route.view, currentUser]);
+  // Only the current route can publish a response. In particular, a slow notebook
+  // must never render its messages or redirect a newer one back to the library.
+  const routeRef = useRef(route);
+  React.useLayoutEffect(() => { routeRef.current = route; }, [route]);
+  const stillHere = () => routeRef.current === route;
+  const conversationRequest = useRef(0);
 
-  const fetchSubjects = async () => {
+  useEffect(() => {
+    if (route.view === 'demo') return;
+    let cancelled = false;
+    setLoadError(null);
+    setActiveSubject(null);
     setSubjectsLoading(true);
-    try {
-      const authed = await ensureAuthenticated();
-      if (!authed) return;
-      const data = await api.getSubjects(true);
-      setSubjects(data);
-    } catch {
-      // ignore
-    } finally {
-      setSubjectsLoading(false);
-    }
-  };
+    setMessages([]);
+    setActiveConversationId(null);
+    setHistoryLoading(false);
+    setChatLoading(false);
 
-  // Load active subject when route is workspace
-  useEffect(() => {
-    if (route.view === 'workspace' && route.subjectId) {
-      loadSubjectData(route.subjectId);
-    }
-  }, [route.view, route.subjectId, currentUser]);
+    const load = async () => {
+      if (!currentUser) {
+        const user = await api.ensureSession();
+        if (!cancelled) setCurrentUser(user);
+        return; // The user change starts a single data load.
+      }
+      const id = route.subjectId;
+      if (route.view !== 'workspace' || !id) {
+        const data = await api.getSubjects(true);
+        if (!cancelled) setSubjects(data);
+        return;
+      }
 
-  const loadSubjectData = async (subjectId: string) => {
-    try {
-      const authed = await ensureAuthenticated();
-      if (!authed) return;
-
-      const warmed = await takePrefetched(subjectId);
+      const warmed = await takePrefetched(id);
+      if (cancelled) return;
       const [subj, srcs, convs, nts, sqs] = warmed
         ? [warmed.subject, warmed.sources, warmed.conversations, warmed.notes, warmed.starterQuestions] as const
         : await Promise.all([
-            api.getSubject(subjectId),
-            api.getSources(subjectId),
-            api.getConversations(subjectId),
-            api.getNotes(subjectId),
-            api.getStarterQuestions(subjectId),
+            api.getSubject(id), api.getSources(id), api.getConversations(id), api.getNotes(id),
+            api.getStarterQuestions(id).catch(() => []),
           ]);
-
+      if (cancelled) return;
+      const first = convs[0] ?? await api.createConversation(id, 'New Conversation');
+      if (cancelled) return;
       setActiveSubject(subj);
       setSources(srcs);
-      setConversations(convs);
+      setConversations(convs.length ? convs : [first]);
       setNotes(nts);
       setStarterQuestions(sqs);
-
-      // Default: select all ready sources
-      const readyIds = srcs.filter((s) => s.status === 'ready').map((s) => s.id);
-      setSelectedSourceIds(readyIds);
-
-      // Set active conversation
-      if (convs.length > 0) {
-        const firstConvId = convs[0].id;
-        setActiveConversationId(firstConvId);
+      setSelectedSourceIds(initialSelection(id, srcs));
+      setActiveConversationId(first.id);
+      if (convs.length) {
+        const request = ++conversationRequest.current;
         setHistoryLoading(true);
         try {
-          const msgs = warmed?.firstMessages ?? await api.getMessages(subjectId, firstConvId);
-          setMessages(applyStoppedFilter(firstConvId, msgs));
+          const msgs = warmed?.firstMessages ?? await api.getMessages(id, first.id);
+          if (!cancelled && request === conversationRequest.current) {
+            setMessages(applyStoppedFilter(first.id, msgs));
+          }
+        } catch (err) {
+          if (request === conversationRequest.current) throw err;
         } finally {
-          setHistoryLoading(false);
+          if (!cancelled && request === conversationRequest.current) setHistoryLoading(false);
         }
-      } else {
-        // Auto-create initial conversation
-        const newConv = await api.createConversation(subjectId, 'New Conversation');
-        setConversations([newConv]);
-        setActiveConversationId(newConv.id);
-        setMessages([]);
-        setHistoryLoading(false);
       }
-    } catch {
-      // If subject not found or unauthorized, return to dashboard
-      navigateTo('notebooks');
-    }
-  };
+    };
+
+    void load().catch((err) => {
+      if (cancelled) return;
+      setLoadError(err instanceof ApiError && err.status === 404
+        ? 'This notebook is unavailable in this workspace.'
+        : err instanceof ApiError && err.status === 429
+          ? err.message
+          : 'Could not load your notebooks. Check your connection and try again.');
+    }).finally(() => {
+      if (!cancelled && currentUser) setSubjectsLoading(false);
+    });
+    return () => {
+      cancelled = true;
+      conversationRequest.current++;
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+    };
+  }, [route, currentUser, loadAttempt]);
 
   const applyStoppedFilter = (convId: string, msgs: MessageItem[]): MessageItem[] => {
     try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        const stoppedKey = `notebookspace_stopped_${convId}`;
-        const stoppedVal = window.localStorage.getItem(stoppedKey);
-        if (stoppedVal && msgs.length > 0) {
-          const lastMsg = msgs[msgs.length - 1];
-          if (lastMsg && lastMsg.role === 'assistant' && !lastMsg.abstained && lastMsg.abstain_reason !== 'generation_failed') {
-            return msgs.map((m, idx) => {
-              if (idx === msgs.length - 1) {
-                return {
-                  ...m,
-                  content: 'Generation stopped by user.',
-                  abstained: true,
-                  abstain_reason: 'stopped',
-                };
-              }
-              return m;
-            });
-          }
-        }
+      const value = localStorage.getItem(`notebookspace_stopped_${convId}`);
+      if (!value) return msgs;
+      const { question, previousId } = JSON.parse(value);
+      const last = msgs[msgs.length - 1];
+      const user = msgs[msgs.length - 2];
+      if (last?.role !== 'assistant' || last.id === previousId || user?.role !== 'user' || user.content !== question) {
+        return msgs;
       }
-    } catch {}
-    return msgs;
+      return [...msgs.slice(0, -1), {
+        ...last, content: 'Generation stopped by user.', abstained: true, abstain_reason: 'stopped',
+      }];
+    } catch { return msgs; }
   };
 
   // Switch conversation
   const handleSelectConversation = async (convId: string) => {
     if (!activeSubject) return;
+    const request = ++conversationRequest.current;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setChatLoading(false);
+    setMessages([]);
     setActiveConversationId(convId);
     setHistoryLoading(true);
     try {
       const msgs = await api.getMessages(activeSubject.id, convId);
-      setMessages(applyStoppedFilter(convId, msgs));
+      if (request === conversationRequest.current) setMessages(applyStoppedFilter(convId, msgs));
     } catch {
-      setMessages([]);
+      if (request === conversationRequest.current) setLoadError('Could not load this conversation. Please try again.');
     } finally {
-      setHistoryLoading(false);
+      if (request === conversationRequest.current) setHistoryLoading(false);
     }
   };
 
@@ -297,6 +292,12 @@ export function App({
     if (!activeSubject) return;
     try {
       const conv = await api.createConversation(activeSubject.id, 'New Conversation');
+      if (!stillHere()) return;
+      conversationRequest.current++;
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+      setChatLoading(false);
+      setHistoryLoading(false);
       setConversations((prev) => [conv, ...prev]);
       setActiveConversationId(conv.id);
       setMessages([]);
@@ -321,6 +322,7 @@ export function App({
     if (!activeSubject) return;
     try {
       await api.deleteConversation(activeSubject.id, convId);
+      if (!stillHere()) return;
       const remaining = conversations.filter((c) => c.id !== convId);
       setConversations(remaining);
       if (activeConversationId === convId) {
@@ -335,82 +337,124 @@ export function App({
     }
   };
 
-  // Source upload / add handlers
+  const selectSources = (ids: string[]) => {
+    if (!activeSubject) return;
+    const selected = new Set(ids);
+    const ready = sources.filter((s) => s.status === 'ready');
+    setSelectedSourceIds(ready.filter((s) => selected.has(s.id)).map((s) => s.id));
+    try {
+      const excluded = ready.filter((s) => !selected.has(s.id)).map((s) => s.id);
+      localStorage.setItem(`notebookspace_excluded_${activeSubject.id}`, JSON.stringify(excluded));
+    } catch { /* selection remains available in memory */ }
+  };
+
+  const starterRequest = useRef(0);
+  const refreshStarters = async (subjectId: string) => {
+    const request = ++starterRequest.current;
+    const suggestions = await api.getStarterQuestions(subjectId).catch(() => []);
+    if (stillHere() && request === starterRequest.current) setStarterQuestions(suggestions);
+  };
+
+  // Opening a notebook during an import can capture a processing row with no
+  // upload promise in this tab. Refresh just those rows until they settle.
+  const pendingSources = sources.filter(processing).map((s) => s.id).join(',');
+  useEffect(() => {
+    const id = activeSubject?.id;
+    if (!pendingSources || !id || route.subjectId !== id) return;
+    const pending = new Set(pendingSources.split(','));
+    let cancelled = false;
+    let checking = false;
+    let delay = 1500;
+    let timer: number;
+    const check = async () => {
+      if (document.hidden || checking || cancelled) return;
+      checking = true;
+      try {
+        const rows = await api.getSources(id);
+        if (cancelled) return;
+        const fresh = new Map(rows.map((s) => [s.id, s]));
+        const settled = [...pending].filter((key) => !fresh.has(key) || !processing(fresh.get(key)!));
+        if (settled.length) {
+          const ready = initialSelection(id, rows.filter((s) => settled.includes(s.id)));
+          setSources((prev) => prev.flatMap((s) => processing(s) && pending.has(s.id) ? fresh.get(s.id) ?? [] : s));
+          setSelectedSourceIds((prev) => [...new Set([...prev, ...ready])]);
+          void refreshStarters(id);
+          return;
+        }
+      } catch (error) {
+        if (error instanceof ApiError && [401, 404].includes(error.status)) return;
+      } finally {
+        checking = false;
+      }
+      delay = Math.min(delay * 2, 15_000);
+      if (!cancelled) timer = window.setTimeout(check, delay);
+    };
+    const resume = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) void check();
+    };
+    timer = window.setTimeout(check, delay);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [route, activeSubject?.id, pendingSources]);
+
+  // A 200 response can carry a failed source. Keep the row for Retry, leave it
+  // out of the selection and surface the error without discarding pasted text.
+  const receiveSource = (source: Source, added = true) => {
+    if (!stillHere()) return;
+    const autoSelect = initialSelection(source.subject_id, [source]).length > 0;
+    setSources((prev) => added
+      ? [source, ...prev.filter((s) => s.id !== source.id)]
+      : prev.map((s) => s.id === source.id ? source : s));
+    setSelectedSourceIds((prev) => {
+      if (source.status !== 'ready') return prev.filter((id) => id !== source.id);
+      if (prev.includes(source.id) || !autoSelect) return prev;
+      return [...prev, source.id];
+    });
+    void refreshStarters(source.subject_id);
+    if (source.status === 'failed') throw new Error(source.error_message || 'Could not process this source.');
+  };
+
   const handleUploadFiles = async (files: File[]) => {
     if (!activeSubject) return;
-    for (const f of files) {
-      try {
-        const newSrc = await api.uploadSource(activeSubject.id, f);
-        setSources((prev) => [newSrc, ...prev.filter((s) => s.id !== newSrc.id)]);
-        if (newSrc.status === 'ready') {
-          setSelectedSourceIds((prev) => [...prev, newSrc.id]);
-        } else if (newSrc.status === 'failed') {
-          throw new Error(newSrc.error_message || 'Processing failed');
-        }
-      } catch (err: any) {
-        throw err;
-      }
-    }
-    const sqs = await api.getStarterQuestions(activeSubject.id).catch(() => []);
-    setStarterQuestions(sqs);
+    for (const file of files) receiveSource(await api.uploadSource(activeSubject.id, file));
   };
 
   const handlePasteText = async (title: string, text: string) => {
-    if (!activeSubject) return;
-    const newSrc = await api.pasteSource(activeSubject.id, title, text);
-    setSources((prev) => [newSrc, ...prev.filter((s) => s.id !== newSrc.id)]);
-    if (newSrc.status === 'ready') {
-      setSelectedSourceIds((prev) => [...prev, newSrc.id]);
-    }
-    const sqs = await api.getStarterQuestions(activeSubject.id);
-    setStarterQuestions(sqs);
+    if (activeSubject) receiveSource(await api.pasteSource(activeSubject.id, title, text));
   };
 
   const handleAddUrl = async (url: string, title?: string) => {
-    if (!activeSubject) return;
-    const newSrc = await api.urlSource(activeSubject.id, url, title);
-    setSources((prev) => [newSrc, ...prev.filter((s) => s.id !== newSrc.id)]);
-    if (newSrc.status === 'ready') {
-      setSelectedSourceIds((prev) => [...prev, newSrc.id]);
-    }
-    const sqs = await api.getStarterQuestions(activeSubject.id);
-    setStarterQuestions(sqs);
-    if (newSrc.status === 'failed') {
-      throw new Error(newSrc.error_message || 'Failed to fetch webpage.');
-    }
+    if (activeSubject) receiveSource(await api.urlSource(activeSubject.id, url, title));
   };
 
   const handleRenameSource = async (sourceId: string, title: string) => {
     if (!activeSubject) return;
     const updated = await api.renameSource(activeSubject.id, sourceId, title);
+    if (!stillHere()) return;
     setSources((prev) => prev.map((s) => (s.id === sourceId ? { ...s, title: updated.title } : s)));
+    void refreshStarters(activeSubject.id);
   };
 
   const handleDeleteSource = async (sourceId: string) => {
     if (!activeSubject) return;
     await api.deleteSource(activeSubject.id, sourceId);
+    if (!stillHere()) return;
     setSources((prev) => prev.filter((s) => s.id !== sourceId));
     setSelectedSourceIds((prev) => prev.filter((id) => id !== sourceId));
-    const sqs = await api.getStarterQuestions(activeSubject.id);
-    setStarterQuestions(sqs);
+    void refreshStarters(activeSubject.id);
   };
 
   const handleRetrySource = async (sourceId: string) => {
-    if (!activeSubject) return;
-    const retried = await api.retrySource(activeSubject.id, sourceId);
-    setSources((prev) => prev.map((s) => (s.id === sourceId ? retried : s)));
-    if (retried.status === 'ready') {
-      setSelectedSourceIds((prev) => [...prev, retried.id]);
-    }
+    if (activeSubject) receiveSource(await api.retrySource(activeSubject.id, sourceId), false);
   };
 
   const handleReplaceSource = async (sourceId: string, file: File) => {
-    if (!activeSubject) return;
-    const replaced = await api.replaceSource(activeSubject.id, sourceId, file);
-    setSources((prev) => prev.map((s) => (s.id === sourceId ? replaced : s)));
-    if (replaced.status === 'ready' && !selectedSourceIds.includes(replaced.id)) {
-      setSelectedSourceIds((prev) => [...prev, replaced.id]);
-    }
+    if (activeSubject) receiveSource(await api.replaceSource(activeSubject.id, sourceId, file), false);
   };
 
   // Send grounded chat message
@@ -418,25 +462,16 @@ export function App({
     queryText: string,
     options?: { is_retry?: boolean; retry_message_id?: string }
   ) => {
-    if (!activeSubject || !activeConversationId || chatLoading) return;
+    if (!activeSubject || !activeConversationId || chatLoading || historyLoading || chatAbortRef.current) return;
     const trimmed = queryText.trim();
     if (!trimmed) return;
 
     lastSendTimeRef.current = Date.now();
 
-    if (typeof window !== 'undefined' && window.localStorage) {
-      try {
-        window.localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`);
-      } catch {}
-    }
+    try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
 
-    if (options?.is_retry && options?.retry_message_id) {
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === options.retry_message_id ? { ...m, is_retrying: true } : m
-        )
-      );
-    } else if (!options?.is_retry) {
+    retryInFlight.current = !!options?.is_retry;
+    if (!options?.is_retry) {
       // Optimistic user turn only if not retrying
       const tempUserMsg: MessageItem = {
         id: `temp-${Date.now()}`,
@@ -463,7 +498,7 @@ export function App({
     chatAbortRef.current = controller;
 
     try {
-      await api.sendMessage(
+      const answer = await api.sendMessage(
         activeSubject.id,
         activeConversationId,
         trimmed,
@@ -471,20 +506,25 @@ export function App({
         controller.signal,
         options
       );
-      // Reload actual persisted messages AND conversations so auto-renamed title updates immediately
+      if (controller.signal.aborted) return;
+      // A failed refresh must not turn a successfully persisted answer into a
+      // retryable error (which could submit the same question twice).
       const [msgs, convs] = await Promise.all([
-        api.getMessages(activeSubject.id, activeConversationId),
-        api.getConversations(activeSubject.id),
+        api.getMessages(activeSubject.id, activeConversationId).catch(() => null),
+        api.getConversations(activeSubject.id).catch(() => null),
       ]);
-      const filteredMsgs = options?.is_retry && options?.retry_message_id
-        ? msgs.filter((m) => m.id !== options.retry_message_id)
-        : msgs;
-      setMessages(applyStoppedFilter(activeConversationId, filteredMsgs));
-      setConversations(convs);
-    } catch (err: any) {
-      if (err.name === 'AbortError' || err.message?.includes('aborted')) {
-        return;
+      if (controller.signal.aborted) return;
+      if (msgs) {
+        setMessages(msgs);
+      } else {
+        setMessages((prev) => options?.retry_message_id
+          ? prev.map((m) => m.id === options.retry_message_id ? answer : m)
+          : [...prev, answer]);
       }
+      if (convs) setConversations(convs);
+    } catch (err: any) {
+      if (controller.signal.aborted) return;
+      if (options?.is_retry) throw err;
       // Inline error on failed question with Retry button
       const errorMsg: MessageItem = {
         id: `error-${Date.now()}`,
@@ -508,8 +548,10 @@ export function App({
       // Re-throw so composer in SubjectWorkspaceView preserves question text
       throw err;
     } finally {
-      setChatLoading(false);
-      chatAbortRef.current = null;
+      if (chatAbortRef.current === controller) {
+        setChatLoading(false);
+        chatAbortRef.current = null;
+      }
     }
   };
 
@@ -517,17 +559,17 @@ export function App({
     if (Date.now() - lastSendTimeRef.current < 500) {
       return;
     }
-    if (chatAbortRef.current) {
-      chatAbortRef.current.abort();
-      chatAbortRef.current = null;
-    }
+    if (!chatAbortRef.current) return;
+    chatAbortRef.current.abort();
+    chatAbortRef.current = null;
     setChatLoading(false);
+    if (retryInFlight.current) return;
     if (activeSubject && activeConversationId) {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        try {
-          window.localStorage.setItem(`notebookspace_stopped_${activeConversationId}`, 'true');
-        } catch {}
-      }
+      try {
+        const question = messages[messages.length - 1]?.content;
+        const previousId = messages[messages.length - 2]?.id;
+        localStorage.setItem(`notebookspace_stopped_${activeConversationId}`, JSON.stringify({ question, previousId }));
+      } catch { /* optional */ }
       const stoppedMsg: MessageItem = {
         id: `stopped-${Date.now()}`,
         conversation_id: activeConversationId,
@@ -556,60 +598,50 @@ export function App({
     }
   };
 
-  // Removes every turn of the open chat; the thread is re-synced if any deletion does not persist.
-  const handleClearChat = async () => {
-    if (!activeSubject || !activeConversationId) return;
-    const subjectId = activeSubject.id;
-    const conversationId = activeConversationId;
-    const ids = messages.map((m) => m.id);
-    setMessages([]);
-    const results = await Promise.allSettled(ids.map((id) => api.deleteMessage(subjectId, conversationId, id)));
-    if (results.some((r) => r.status === 'rejected')) {
-      try { setMessages(await api.getMessages(subjectId, conversationId)); } catch { /* leave the thread empty */ }
+  // Keep the thread intact until the server has committed the deletion.
+  const removeMessages = async (ids?: string[]) => {
+    if (!activeSubject || !activeConversationId || historyLoading || chatLoading) return;
+    const request = ++conversationRequest.current;
+    setHistoryLoading(true);
+    try {
+      const stored = ids?.filter((id) => !/^(temp|stopped|error)-/.test(id));
+      await api.deleteMessages(activeSubject.id, activeConversationId, stored);
+      if (request !== conversationRequest.current) return;
+      setMessages((prev) => ids ? prev.filter((m) => !ids.includes(m.id)) : []);
+      if (!ids) {
+        try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
+      }
+    } catch {
+      if (request === conversationRequest.current) alert('Could not delete these messages. Please try again.');
+    } finally {
+      if (request === conversationRequest.current) setHistoryLoading(false);
     }
   };
 
   const handleDeleteMessage = async (msgId: string) => {
-    if (!activeSubject || !activeConversationId) return;
-    const subjectId = activeSubject.id;
-    const conversationId = activeConversationId;
-    // A turn is a question plus the answer that follows it; remove both together.
     const idx = messages.findIndex((m) => m.id === msgId);
     if (idx < 0) return;
-    const userIdx = messages[idx].role === 'user' ? idx : (idx > 0 && messages[idx - 1].role === 'user' ? idx - 1 : -1);
-    const ids = new Set<string>([msgId]);
-    if (userIdx >= 0) {
-      ids.add(messages[userIdx].id);
-      const answer = messages[userIdx + 1];
-      if (answer && answer.role === 'assistant') ids.add(answer.id);
-    }
-    setMessages((prev) => prev.filter((m) => !ids.has(m.id)));
-    const results = await Promise.allSettled(
-      [...ids].map((id) => api.deleteMessage(subjectId, conversationId, id)),
-    );
-    if (results.some((r) => r.status === 'rejected')) {
-      console.error('Failed to delete turn:', results);
-      // Re-sync with the server so the thread never shows a deletion that did not persist.
-      try {
-        setMessages(await api.getMessages(subjectId, conversationId));
-      } catch (err) {
-        console.error('Failed to reload messages:', err);
-      }
-    }
+    const first = messages[idx].role === 'assistant' && messages[idx - 1]?.role === 'user' ? idx - 1 : idx;
+    const pair = messages[first].role === 'user' && messages[first + 1]?.role === 'assistant';
+    await removeMessages(messages.slice(first, first + (pair ? 2 : 1)).map((m) => m.id));
   };
 
   // Settings
   const handleUpdateSettings = async (settings: SubjectSettings) => {
     if (!activeSubject) return;
     const updated = await api.updateSubject(activeSubject.id, { settings });
-    setActiveSubject(updated);
+    if (stillHere()) setActiveSubject(updated);
   };
 
   // Notes
-  const handleCreateNote = async (title: string, content: string): Promise<Note | void> => {
+  const handleCreateNote = async (title: string, content: string, requestId?: string): Promise<Note | void> => {
     if (!activeSubject) return;
-    const note = await api.createNote(activeSubject.id, { title, content });
-    setNotes((prev) => [note, ...prev]);
+    let note = await api.createNote(activeSubject.id, { title, content, request_id: requestId });
+    // A previous save may have reached the server before the connection failed.
+    if (requestId && (note.title !== title || note.content !== content)) {
+      note = await api.updateNote(activeSubject.id, note.id, { title, content });
+    }
+    if (stillHere()) setNotes((prev) => [note, ...prev.filter((n) => n.id !== note.id)]);
     return note;
   };
 
@@ -617,13 +649,14 @@ export function App({
     if (!activeSubject) return;
     const msgIdx = messages.findIndex((m) => m.id === msg.id);
     const prevUser = [...messages.slice(0, msgIdx)].reverse().find((m) => m.role === 'user');
-    const questionTitle = prevUser?.content?.trim() || (msg.citations?.[0]?.file
+    const title = prevUser?.content?.trim() || (msg.citations?.[0]?.file
       ? `Answer from ${msg.citations[0].file}`
       : `Answer: ${msg.content.slice(0, 30)}...`);
+    const questionTitle = Array.from(title).slice(0, 200).join('');
 
     // Idempotent: prevent duplicate note creation on double-save
     const alreadySaved = notes.find(
-      (n) => n.is_saved_answer && (n.content === msg.content || n.title === questionTitle)
+      (n) => n.is_saved_answer && n.content === msg.content && n.title === questionTitle
     );
     if (alreadySaved) {
       return;
@@ -632,22 +665,23 @@ export function App({
     const note = await api.createNote(activeSubject.id, {
       title: questionTitle,
       content: msg.content,
+      request_id: msg.id,
       is_saved_answer: true,
       citations: msg.citations,
     });
-    setNotes((prev) => [note, ...prev]);
+    if (stillHere()) setNotes((prev) => [note, ...prev.filter((n) => n.id !== note.id)]);
   };
 
   const handleUpdateNote = async (noteId: string, title: string, content: string) => {
     if (!activeSubject) return;
     const updated = await api.updateNote(activeSubject.id, noteId, { title, content });
-    setNotes((prev) => prev.map((n) => (n.id === noteId ? updated : n)));
+    if (stillHere()) setNotes((prev) => prev.map((n) => (n.id === noteId ? updated : n)));
   };
 
   const handleDeleteNote = async (noteId: string) => {
     if (!activeSubject) return;
     await api.deleteNote(activeSubject.id, noteId);
-    setNotes((prev) => prev.filter((n) => n.id !== noteId));
+    if (stillHere()) setNotes((prev) => prev.filter((n) => n.id !== noteId));
   };
 
   // Subject CRUD for Dashboard
@@ -659,10 +693,26 @@ export function App({
 
   // The sample notebook is three real stages; each is shown as it runs so a cold start reads as progress.
   const [sampleProgress, setSampleProgress] = useState<SampleProgressState | null>(null);
-  const sampleRunRef = useRef(0);
-  const handleCreateSampleSubject = async () => {
-    const run = ++sampleRunRef.current;
-    const live = () => sampleRunRef.current === run;
+  const sampleRunRef = useRef<AbortController | null>(null);
+  const sampleReplaceId = useRef<string>();
+  const dismissSampleProgress = () => {
+    sampleRunRef.current?.abort();
+    sampleRunRef.current = null;
+    setSampleProgress(null);
+  };
+  useEffect(() => {
+    setSampleProgress(null);
+    return () => {
+      sampleRunRef.current?.abort();
+      sampleRunRef.current = null;
+    };
+  }, [route]);
+  const handleCreateSampleSubject = async (replaceId?: string) => {
+    if (sampleRunRef.current) return;
+    sampleReplaceId.current = replaceId;
+    const run = new AbortController();
+    sampleRunRef.current = run;
+    const live = () => sampleRunRef.current === run && stillHere();
     const startedAt = Date.now();
     const doneAt: number[] = [];
     let step = 1;
@@ -671,30 +721,32 @@ export function App({
     };
     try {
       show();
-      await backendHealth.whenOnline(); // 1. the host and the ONNX runtime are up
+      await backendHealth.whenReady(run.signal);
+      if (!live()) return;
       doneAt.push(Date.now());
       step = 2;
       show();
-      const subj = await api.createSampleSubject(); // 2. ingest + embed + query pgvector
+      const subj = await api.createSampleSubject(replaceId);
+      if (!live()) return;
       doneAt.push(Date.now());
       step = 3;
       show();
       try {
-        await api.getRetrievalMap(subj.id, {}); // 3. fit the 2D PCA projection so the inspector opens instantly
+        await api.getRetrievalMap(subj.id, { signal: AbortSignal.timeout(2500) });
       } catch {
         // The projection is recomputed when the inspector opens; do not block the notebook on it.
       }
       doneAt.push(Date.now());
       if (!live()) return;
-      setSubjects((prev) => [subj, ...prev]);
+      setSubjects((prev) => [subj, ...prev.filter((s) => s.id !== replaceId && s.id !== subj.id)]);
       setSampleProgress(null);
       navigateTo('workspace', subj.id);
     } catch (err: any) {
-      console.error('Failed to create sample notebook:', err);
       show(err?.message || 'The sample notebook could not be created.');
+    } finally {
+      if (sampleRunRef.current === run) sampleRunRef.current = null;
     }
   };
-  const dismissSampleProgress = () => { sampleRunRef.current++; setSampleProgress(null); };
 
   const handleUpdateSubject = async (
     subjId: string,
@@ -755,39 +807,21 @@ export function App({
 
   const handleDeleteSubject = async (subjId: string) => {
     await api.deleteSubject(subjId);
-    setSubjects((prev) => {
-      const next = prev.filter((s) => s.id !== subjId);
-      if (activeSubject?.id === subjId) {
-        if (next.length > 0) {
-          const first = next.find((s) => !s.is_archived) || next[0];
-          navigateTo('workspace', first.id);
-          loadSubjectData(first.id);
-        } else {
-          setActiveSubject(null);
-          setSources([]);
-          setConversations([]);
-          setMessages([]);
-          navigateTo('notebooks');
-        }
-      }
-      return next;
-    });
+    clearPrefetchCache();
+    setSubjects((prev) => prev.filter((s) => s.id !== subjId));
+    if (stillHere() && route.subjectId === subjId) navigateTo('notebooks');
   };
 
   const handleResetWorkspace = async () => {
     try {
-      await api.logout();
+      const session = await api.resetGuestSession();
+      clearPrefetchCache();
+      setCurrentUser(session.user);
+      setSubjects([]);
+      navigateTo('notebooks');
     } catch {
-      // ignore
+      alert('Could not start a new workspace. Your current workspace is still available.');
     }
-    const res = await api.createGuestSession();
-    setCurrentUser(res.user);
-    setActiveSubject(null);
-    setSources([]);
-    setConversations([]);
-    setMessages([]);
-    navigateTo('notebooks');
-    fetchSubjects();
   };
 
   // --------------------------------------------------------------------------
@@ -848,10 +882,7 @@ export function App({
     setDemoSelectedCitation({ messageId, file: citation.file, page: citation.page });
     setDemoPassageLoading(true);
     try {
-      const res = await fetch(
-        `${API_BASE_URL}/passages?file=${encodeURIComponent(citation.file)}&page=${citation.page}`
-      );
-      const data = res.ok ? await res.json() : [];
+      const data = await api.getPassages(citation.file, citation.page);
       if (reqId !== demoPassageReqId.current) return;
       setDemoPassages(data);
     } catch {
@@ -1187,6 +1218,8 @@ export function App({
           subjects={subjects}
           workspaceMode={route.view === 'workspace'}
           loading={subjectsLoading}
+          loadError={loadError}
+          onRetryLoad={retryLoad}
           activeSubjectId={activeSubject?.id}
           currentUser={currentUser}
           onOpenSubject={(id) => navigateTo('workspace', id)}
@@ -1200,9 +1233,16 @@ export function App({
           isMobileSidebarOpen={isMobileNotebooksOpen}
           onSetMobileSidebarOpen={setIsMobileNotebooksOpen}
         >
-          {route.view === 'workspace' && activeSubject ? (
+          {route.view === 'workspace' && loadError ? (
+            <div className="dashboard-empty-state" role="alert">
+              <p>{loadError}</p>
+              <button className="btn btn-primary" type="button" onClick={retryLoad}>Try again</button>
+              <button className="btn btn-secondary" type="button" onClick={() => navigateTo('notebooks')}>Back to notebooks</button>
+            </div>
+          ) : route.view === 'workspace' && activeSubject && activeSubject.id === route.subjectId ? (
             /* Selected Notebook Workspace View */
             <SubjectWorkspaceView
+              key={activeSubject.id}
               subject={activeSubject}
               sources={sources}
               conversations={conversations}
@@ -1213,7 +1253,7 @@ export function App({
               isDemoMode={isDemoMode}
               currentUser={currentUser}
               onBackToDashboard={() => navigateTo('notebooks')}
-              onSelectSources={setSelectedSourceIds}
+              onSelectSources={selectSources}
               onSelectConversation={handleSelectConversation}
               onCreateConversation={handleCreateConversation}
               onRenameConversation={handleRenameConversation}
@@ -1233,20 +1273,21 @@ export function App({
               onUpdateNote={handleUpdateNote}
               onDeleteNote={handleDeleteNote}
               onDeleteMessage={handleDeleteMessage}
-              onClearChat={handleClearChat}
+              onClearChat={chatLoading || historyLoading ? undefined : () => removeMessages()}
               messages={messages}
               chatLoading={chatLoading}
               historyLoading={historyLoading}
               onStopGeneration={handleStopGeneration}
               onResetWorkspace={handleResetWorkspace}
             />
-          ) : route.view === 'workspace' && subjectsLoading ? (
+          ) : route.view === 'workspace' ? (
             <WorkspaceSkeleton />
           ) : null}
         </DashboardView>
       )}
       {sampleProgress && (
-        <SampleProgress state={sampleProgress} onDismiss={dismissSampleProgress} onRetry={handleCreateSampleSubject} />
+        <SampleProgress state={sampleProgress} onDismiss={dismissSampleProgress}
+          onRetry={() => { void handleCreateSampleSubject(sampleReplaceId.current); }} />
       )}
     </div>
   );

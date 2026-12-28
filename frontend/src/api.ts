@@ -12,12 +12,24 @@ import {
 } from './types';
 
 export const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
+  import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:8000')
 ).replace(/\/+$/, '');
 
 const TOKEN_KEY = 'notebook_auth_token';
+let volatileToken: string | null | undefined;
+let sessionRevision = 0;
+
+export const hasTemporarySession = (): boolean => typeof volatileToken === 'string';
+
+export class ApiError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
 
 export const getToken = (): string | null => {
+  if (volatileToken !== undefined) return volatileToken;
   try {
     return localStorage.getItem(TOKEN_KEY);
   } catch {
@@ -26,14 +38,18 @@ export const getToken = (): string | null => {
 };
 
 export const setToken = (token: string | null): void => {
+  sessionRevision++;
+  sessionInitPromise = null;
   try {
     if (token) {
       localStorage.setItem(TOKEN_KEY, token);
     } else {
       localStorage.removeItem(TOKEN_KEY);
     }
+    volatileToken = undefined;
   } catch {
-    // Ignore localStorage errors
+    // Storage may be blocked. Keep one workspace for the lifetime of this tab.
+    volatileToken = token;
   }
   clearInFlightRequests();
 };
@@ -62,28 +78,32 @@ export function clearInFlightRequests(endpointPrefix?: string): void {
   }
 }
 
-let sessionInitPromise: Promise<string | null> | null = null;
+type Session = { token: string; user: User };
+let sessionInitPromise: Promise<Session> | null = null;
 
-async function getOrInitToken(): Promise<string | null> {
-  const current = getToken();
-  if (current) return current;
-  if (!sessionInitPromise) {
-    sessionInitPromise = fetch(`${API_BASE_URL}/auth/guest-session`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+// Startup, an early user action and session recovery must all join the same request.
+function createGuestSession(): Promise<Session> {
+  if (sessionInitPromise) return sessionInitPromise;
+  const revision = sessionRevision;
+  const initialToken = getToken();
+  const pending = rawApiFetch<Session>('/auth/guest-session', { method: 'POST' })
+    .then((session) => {
+      if (!session?.token || !session.user?.id) throw new Error('Could not start a guest workspace.');
+      if (revision !== sessionRevision || initialToken !== getToken()) {
+        throw new Error('The active workspace changed. Please try again.');
+      }
+      setToken(session.token);
+      return session;
     })
-      .then(async (res) => {
-        if (!res.ok) throw new Error('Guest session initialization failed');
-        const data = await res.json();
-        setToken(data.token);
-        return data.token;
-      })
-      .catch(() => null)
-      .finally(() => {
-        sessionInitPromise = null;
-      });
-  }
-  return sessionInitPromise;
+    .finally(() => {
+      if (sessionInitPromise === pending) sessionInitPromise = null;
+    });
+  sessionInitPromise = pending;
+  return pending;
+}
+
+async function getOrInitToken(): Promise<string> {
+  return getToken() || (await createGuestSession()).token;
 }
 
 // True when the session a request was sent with is missing, expired or unknown to the server.
@@ -92,52 +112,51 @@ async function isSessionLost(tokenUsed: string | null): Promise<boolean> {
   // Another request already replaced the session: retry with the current one, no probe needed.
   if (getToken() !== tokenUsed) return true;
   try {
-    const me = await fetch(`${API_BASE_URL}/auth/me`, { headers: { Authorization: `Bearer ${tokenUsed}` } });
-    return me.status === 401;
-  } catch {
-    return false;
+    // A private or removed notebook can fail several parallel resources at
+    // once. Share one identity check with those requests and with startup.
+    await apiFetch<User>('/auth/me');
+    return getToken() !== tokenUsed;
+  } catch (error) {
+    return getToken() !== tokenUsed || (error instanceof ApiError && error.status === 401);
   }
 }
 
 // Generic fetch wrapper with error parsing and automatic guest session init
 async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const url = `${API_BASE_URL}${endpoint}`;
-  if (!endpoint.startsWith('/auth/') && !getToken()) {
-    try {
-      await getOrInitToken();
-    } catch {
-      // ignore
+  const needsSession = !endpoint.startsWith('/auth/');
+  if (needsSession && !getToken()) await getOrInitToken();
+  const send = () => {
+    const headers = getAuthHeaders(options.headers as Record<string, string>);
+    if (!headers['Content-Type'] && options.body && !(options.body instanceof FormData)) {
+      headers['Content-Type'] = 'application/json';
     }
-  }
-
-  let headers = getAuthHeaders((options.headers as Record<string, string>) || {});
-  if (!headers['Content-Type'] && !(options.body instanceof FormData)) {
-    headers['Content-Type'] = 'application/json';
-  }
-
+    // Allow for an idle API host to start. Bound reads, session checks and
+    // sample setup without interrupting long document uploads or chat streams.
+    const bounded = !options.method || options.method === 'GET' || !needsSession || endpoint.startsWith('/subjects/sample');
+    const signal = options.signal ?? (bounded ? AbortSignal.timeout?.(90_000) : undefined);
+    return fetch(url, { ...options, headers, signal });
+  };
   const tokenUsed = getToken();
-  let res = await fetch(url, { ...options, headers });
+  let res = await send();
 
   // User-data routes answer 404 for a missing or expired session, exactly as they do for a
   // resource that does not exist. The session probe (/auth/me) still answers 401, so it is
   // asked which of the two happened before a fresh guest session replaces the old one.
   const sessionLost =
-    !endpoint.startsWith('/auth/') &&
+    needsSession &&
     (res.status === 401 || (res.status === 404 && (await isSessionLost(tokenUsed))));
 
   if (sessionLost) {
     // Parallel requests can all notice the lost session. Only the first clears it, so the
     // rest reuse the replacement instead of each creating another guest account.
     if (getToken() === tokenUsed) setToken(null);
-    try {
+    // Never replay a write under another identity.
+    if (!options.method || options.method === 'GET') {
       await getOrInitToken();
-      headers = getAuthHeaders((options.headers as Record<string, string>) || {});
-      if (!headers['Content-Type'] && !(options.body instanceof FormData)) {
-        headers['Content-Type'] = 'application/json';
-      }
-      res = await fetch(url, { ...options, headers });
-    } catch {
-      // ignore
+      res = await send();
+    } else {
+      throw new ApiError(401, 'Your workspace session changed. Reload before trying again.');
     }
   }
 
@@ -151,7 +170,7 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     } catch {
       // ignore
     }
-    throw new Error(errorDetail);
+    throw new ApiError(res.status, errorDetail);
   }
   return res.json();
 }
@@ -166,10 +185,11 @@ async function apiFetch<T>(endpoint: string, options: RequestInit = {}): Promise
   const method = (options.method || 'GET').toUpperCase();
   const isGet = method === 'GET' && !options.body && !options.signal;
 
-  if (!isGet) {
+  if (method !== 'GET') {
     clearInFlightRequests();
-    return rawApiFetch<T>(endpoint, options);
+    return rawApiFetch<T>(endpoint, options).finally(clearInFlightRequests);
   }
+  if (!isGet) return rawApiFetch<T>(endpoint, options);
 
   const key = `GET:${endpoint}`;
   const existing = inFlightRequests.get(key);
@@ -216,34 +236,42 @@ export const api = {
   },
 
   async getMe(): Promise<User | null> {
-    if (!getToken()) return null;
+    const token = getToken();
+    if (!token) return null;
     try {
-      return await apiFetch<User>('/auth/me');
-    } catch {
+      const user = await apiFetch<User>('/auth/me');
+      if (getToken() !== token) return this.getMe();
+      if (!user?.id) throw new Error('Could not verify this workspace.');
+      return user;
+    } catch (error) {
+      if (getToken() !== token) return this.getMe();
+      // A cold host, network error, or 5xx does not invalidate a guest's only key.
+      if (!(error instanceof ApiError && error.status === 401)) throw error;
       setToken(null);
       return null;
     }
   },
 
-  async createGuestSession(): Promise<{ token: string; user: User }> {
-    const data = await apiFetch<{ token: string; user: User }>('/auth/guest-session', {
-      method: 'POST',
-    });
-    setToken(data.token);
-    return data;
+  createGuestSession,
+
+  async resetGuestSession(): Promise<Session> {
+    // Keep the only key to the old workspace until a new one actually exists.
+    const previous = getToken();
+    const session = await createGuestSession();
+    if (previous && previous !== session.token) {
+      void fetch(`${API_BASE_URL}/auth/logout`, {
+        method: 'POST', headers: { Authorization: `Bearer ${previous}` },
+      }).catch(() => undefined);
+    }
+    return session;
   },
 
   async ensureSession(): Promise<User> {
     if (getToken()) {
-      try {
-        const u = await apiFetch<User>('/auth/me');
-        if (u) return u;
-      } catch {
-        setToken(null);
-      }
+      const user = await this.getMe();
+      if (user) return user;
     }
-    const res = await this.createGuestSession();
-    return res.user;
+    return (await createGuestSession()).user;
   },
 
   async getAuthConfig(): Promise<{ allow_demo_login: boolean; demo_mode: boolean }> {
@@ -297,18 +325,19 @@ export const api = {
     if (!res.ok) return null;
     try {
       const body = await res.json();
+      if (!body || typeof body !== 'object' || Array.isArray(body) || (body.status && body.status !== 'ok')) return null;
       return {
         database: typeof body?.database === 'string' ? body.database : undefined,
         embedding: typeof body?.embedding === 'string' ? body.embedding : undefined,
       };
     } catch {
-      return {};
+      return null;
     }
   },
 
-  async createSampleSubject(): Promise<Subject> {
-    await getOrInitToken();
-    return apiFetch<Subject>('/subjects/sample', {
+  async createSampleSubject(replaceId?: string): Promise<Subject> {
+    const query = replaceId ? `?replace_subject_id=${encodeURIComponent(replaceId)}` : '';
+    return apiFetch<Subject>(`/subjects/sample${query}`, {
       method: 'POST',
     });
   },
@@ -469,6 +498,15 @@ export const api = {
     });
   },
 
+  async deleteMessages(subjectId: string, conversationId: string, ids?: string[]): Promise<void> {
+    if (ids && !ids.length) return;
+    const query = new URLSearchParams();
+    ids?.forEach((id) => query.append('message_ids', id));
+    await apiFetch(`/subjects/${subjectId}/conversations/${conversationId}/messages${ids ? `?${query}` : ''}`, {
+      method: 'DELETE',
+    });
+  },
+
   // Notes
   async getNotes(subjectId: string, search?: string): Promise<Note[]> {
     const params = search ? `?search=${encodeURIComponent(search)}` : '';
@@ -478,15 +516,16 @@ export const api = {
   async createNote(
     subjectId: string,
     data: {
+      request_id?: string;
       title: string;
       content: string;
       is_saved_answer?: boolean;
       citations?: any[];
     }
   ): Promise<Note> {
+    const body = JSON.stringify(data);
     return apiFetch<Note>(`/subjects/${subjectId}/notes`, {
-      method: 'POST',
-      body: JSON.stringify(data),
+      method: 'POST', body, keepalive: new Blob([body]).size < 60_000,
     });
   },
 
@@ -495,9 +534,9 @@ export const api = {
     noteId: string,
     data: { title?: string; content?: string }
   ): Promise<Note> {
+    const body = JSON.stringify(data);
     return apiFetch<Note>(`/subjects/${subjectId}/notes/${noteId}`, {
-      method: 'PUT',
-      body: JSON.stringify(data),
+      method: 'PUT', body, keepalive: new Blob([body]).size < 60_000,
     });
   },
 
@@ -513,19 +552,21 @@ export const api = {
       messageId?: string;
       question?: string;
       selectedSourceIds?: string[];
+      signal?: AbortSignal;
     }
   ): Promise<RetrievalMapResponse> {
     const params = new URLSearchParams();
     if (options?.conversationId) params.append('conversation_id', options.conversationId);
     if (options?.messageId) params.append('message_id', options.messageId);
     if (options?.question) params.append('question', options.question);
-    if (options?.selectedSourceIds && options.selectedSourceIds.length > 0) {
+    if (options?.selectedSourceIds) {
+      if (options.selectedSourceIds.length === 0) params.append('selected_source_ids', '');
       for (const sid of options.selectedSourceIds) {
         params.append('selected_source_ids', sid);
       }
     }
     const queryStr = params.toString() ? `?${params.toString()}` : '';
-    return await apiFetch<RetrievalMapResponse>(`/subjects/${subjectId}/retrieval-map${queryStr}`);
+    return apiFetch<RetrievalMapResponse>(`/subjects/${subjectId}/retrieval-map${queryStr}`, { signal: options?.signal });
   },
 
   async getPassages(file: string, page: number, subjectId?: string, sourceId?: string): Promise<PassageItem[]> {

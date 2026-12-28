@@ -63,17 +63,28 @@
   --font-family-ui: "SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-family-display: "SF Pro Display", "SF Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-family-reading: var(--font-family-display);
+  --font-family-mono: ui-monospace, monospace;
+  --font-family-code-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --font-family-code: var(--font-family-ui);
+  /* Rem scale named for a 16px default browser font. */
+  --type-size-12: 0.75rem;
+  --type-size-13: 0.8125rem;
+  --type-size-14: 0.875rem;
+  --type-size-15: 0.9375rem;
+  --type-size-16: 1rem;
+  --type-size-17: 1.0625rem;
+  --type-size-18: 1.125rem;
+  --type-size-20: 1.25rem;
   --type-display: 2rem;
   --type-display-fluid: clamp(1.625rem, 1.25rem + 1.6vw, 2.125rem);
   --type-title: 1.375rem;
-  --type-heading: 1.0625rem;
-  --type-reading: 1.0625rem;
-  --type-reading-sm: 1rem;
+  --type-heading: var(--type-size-17);
+  --type-reading: var(--type-size-17);
+  --type-reading-sm: var(--type-size-16);
   --type-code: 0.84em;
-  --type-body: 0.9375rem;
-  --type-small: 0.8125rem;
-  --type-caption: 0.75rem;
+  --type-body: var(--type-size-15);
+  --type-small: var(--type-size-13);
+  --type-caption: var(--type-size-12);
   --leading-display: 1.15;
   --leading-title: 1.25;
   --leading-heading: 1.4;
@@ -84,6 +95,7 @@
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
+  --weight-bold: 700;
   --tracking-display: -0.022em;
   --tracking-tight: -0.014em;
   --tracking-ui: -0.006em;
@@ -93,6 +105,7 @@
   /* Spacing: 4px base. */
   --space-0: 0px;
   --space-1: 4px;
+  --space-1-5: 6px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
@@ -233,20 +246,54 @@
   --line-clamp-title: 2;
 
   /* 5. Size scale: fixed lengths used by layout rules, named by their pixel value. */
+  --size-neg-44: -44px;
+  --size-neg-42: -42px;
+  --size-neg-28: -28px;
+  --size-neg-24: -24px;
+  --size-neg-20: -20px;
+  --size-neg-14: -14px;
+  --size-neg-12: -12px;
+  --size-neg-10: -10px;
+  --size-neg-9: -9px;
+  --size-neg-8: -8px;
+  --size-neg-6: -6px;
+  --size-neg-5: -5px;
+  --size-neg-4: -4px;
+  --size-neg-3: -3px;
   --size-neg-2: -2px;
   --size-neg-1: -1px;
+  --size-neg-0-7: -0.7px;
+  --size-neg-0-5: -0.5px;
   --size-1: 1px;
   --size-1-5: 1.5px;
+  --size-1-75: 1.75px;
   --size-2: 2px;
   --size-3: 3px;
+  --size-4: 4px;
+  --size-5: 5px;
   --size-6: 6px;
   --size-7: 7px;
   --size-8: 8px;
+  --size-9: 9px;
+  --size-10: 10px;
+  --size-10-5: 10.5px;
+  --size-11: 11px;
+  --size-11-5: 11.5px;
   --size-12: 12px;
+  --size-12-5: 12.5px;
+  --size-13: 13px;
+  --size-13-5: 13.5px;
   --size-14: 14px;
+  --size-14-5: 14.5px;
   --size-15: 15px;
+  --size-15-5: 15.5px;
   --size-16: 16px;
+  --size-16-5: 16.5px;
+  --size-17: 17px;
   --size-18: 18px;
+  --size-19: 19px;
+  --size-20: 20px;
+  --size-21: 21px;
   --size-22: 22px;
   --size-24: 24px;
   --size-26: 26px;
@@ -255,35 +302,82 @@
   --size-32: 32px;
   --size-34: 34px;
   --size-36: 36px;
+  --size-38: 38px;
   --size-40: 40px;
+  --size-42: 42px;
   --size-44: 44px;
+  --size-45: 45px;
+  --size-46: 46px;
   --size-48: 48px;
+  --size-50: 50px;
   --size-52: 52px;
   --size-54: 54px;
   --size-56: 56px;
+  --size-60: 60px;
+  --size-64: 64px;
+  --size-66: 66px;
+  --size-68: 68px;
+  --size-72: 72px;
+  --size-82: 82px;
+  --size-92: 92px;
+  --size-96: 96px;
   --size-100: 100px;
+  --size-108: 108px;
   --size-110: 110px;
+  --size-120: 120px;
   --size-130: 130px;
+  --size-136: 136px;
   --size-140: 140px;
+  --size-141: 141px;
+  --size-150: 150px;
   --size-160: 160px;
+  --size-175: 175px;
   --size-180: 180px;
+  --size-190: 190px;
   --size-200: 200px;
+  --size-204: 204px;
+  --size-210: 210px;
   --size-220: 220px;
   --size-240: 240px;
+  --size-245: 245px;
+  --size-248: 248px;
+  --size-250: 250px;
   --size-260: 260px;
   --size-275: 275px;
   --size-280: 280px;
+  --size-290: 290px;
+  --size-300: 300px;
   --size-320: 320px;
+  --size-328: 328px;
+  --size-330: 330px;
+  --size-340: 340px;
   --size-350: 350px;
   --size-360: 360px;
   --size-380: 380px;
   --size-400: 400px;
+  --size-420: 420px;
+  --size-440: 440px;
+  --size-460: 460px;
+  --size-470: 470px;
   --size-480: 480px;
+  --size-492: 492px;
+  --size-496: 496px;
   --size-520: 520px;
+  --size-540: 540px;
+  --size-555: 555px;
+  --size-560: 560px;
   --size-600: 600px;
+  --size-660: 660px;
+  --size-680: 680px;
+  --size-700: 700px;
+  --size-720: 720px;
+  --size-728: 728px;
   --size-760: 760px;
   --size-780: 780px;
   --size-800: 800px;
+  --size-816: 816px;
+  --size-960: 960px;
+  --size-9999: 9999px;
 
   /* 6. Aliases for the rule names index.css already uses. */
   --bg-app: var(--color-transparent);
@@ -387,4 +481,266 @@
 :root {
   --color-brand-navy: #1A3454;
   --color-brand-amber: #EB984E;
+}
+
+/* Fixed palette for controls, source badges, graphs and overlays. */
+:root {
+  --amber-100: #FEF3C7;
+  --amber-300: #F0C46A;
+  --amber-400: #FBBF24;
+  --amber-500: #F0B43A;
+  --amber-600: #D99A1C;
+  --amber-800: #92400E;
+  --amber-900: #8A5A00;
+  --black: #000000;
+  --blue-500: #3B82F6;
+  --green-100: #E6F4EC;
+  --green-400: #5FD08F;
+  --green-450: #4ADE80;
+  --green-500: #22C55E;
+  --green-600: #2FA563;
+  --green-700: #1F7A4A;
+  --green-800: #16794C;
+  --indigo-300: #A5B4FC;
+  --indigo-400: #818CF8;
+  --indigo-600: #4F46E5;
+  --navy-300: #A9C1E4;
+  --navy-900: #142842;
+  --neutral-50: #F8FAFC;
+  --neutral-100: #F1F1F3;
+  --neutral-150: #ECEEF2;
+  --neutral-200: #EAECEF;
+  --neutral-300: #D9D9D9;
+  --neutral-500: #8A8D95;
+  --neutral-600: #5B5B64;
+  --neutral-750: #22252C;
+  --neutral-800: #1C1D20;
+  --neutral-820: #1C1C20;
+  --neutral-840: #1B1D21;
+  --neutral-860: #181A20;
+  --neutral-880: #17181B;
+  --neutral-900: #16181D;
+  --neutral-930: #111215;
+  --neutral-950: #111111;
+  --neutral-980: #101113;
+  --orange-400: #FB923C;
+  --pink-400: #F472B6;
+  --red-100: #FDECEA;
+  --red-300: #F8A19B;
+  --red-350: #FF8A80;
+  --red-400: #F87171;
+  --red-450: #F05248;
+  --red-500: #EF4444;
+  --red-600: #DC2626;
+  --red-700: #B42318;
+  --sky-400: #38BDF8;
+  --teal-400: #2DD4BF;
+  --violet-400: #A78BFA;
+  --white: #FFFFFF;
+  --zinc-50: #F9F9FB;
+  --zinc-75: #F7F7F8;
+  --zinc-100: #F4F4F5;
+  --zinc-200: #E4E4E7;
+  --zinc-300: #D4D4D8;
+  --zinc-400: #A1A1AA;
+  --zinc-500: #71717A;
+  --zinc-600: #52525B;
+  --zinc-800: #27272A;
+  --zinc-900: #18181B;
+  --zinc-950: #09090B;
+
+  /* The suffix is opacity in percent. */
+  --amber-400-a20: rgba(251, 191, 36, 0.2);
+  --amber-550-a4: rgba(245, 158, 11, 0.04);
+  --amber-550-a6: rgba(245, 158, 11, 0.06);
+  --amber-550-a14: rgba(245, 158, 11, 0.14);
+  --amber-550-a20: rgba(245, 158, 11, 0.2);
+  --amber-550-a25: rgba(245, 158, 11, 0.25);
+  --amber-550-a30: rgba(245, 158, 11, 0.3);
+  --amber-550-a50: rgba(245, 158, 11, 0.5);
+  --black-a3: rgba(0, 0, 0, 0.03);
+  --black-a4: rgba(0, 0, 0, 0.04);
+  --black-a5: rgba(0, 0, 0, 0.05);
+  --black-a5-5: rgba(0, 0, 0, 0.055);
+  --black-a6: rgba(0, 0, 0, 0.06);
+  --black-a7: rgba(0, 0, 0, 0.07);
+  --black-a8: rgba(0, 0, 0, 0.08);
+  --black-a9: rgba(0, 0, 0, 0.09);
+  --black-a10: rgba(0, 0, 0, 0.1);
+  --black-a11: rgba(0, 0, 0, 0.11);
+  --black-a12: rgba(0, 0, 0, 0.12);
+  --black-a14: rgba(0, 0, 0, 0.14);
+  --black-a15: rgba(0, 0, 0, 0.15);
+  --black-a16: rgba(0, 0, 0, 0.16);
+  --black-a18: rgba(0, 0, 0, 0.18);
+  --black-a20: rgba(0, 0, 0, 0.2);
+  --black-a25: rgba(0, 0, 0, 0.25);
+  --black-a30: rgba(0, 0, 0, 0.3);
+  --black-a35: rgba(0, 0, 0, 0.35);
+  --black-a40: rgba(0, 0, 0, 0.4);
+  --black-a45: rgba(0, 0, 0, 0.45);
+  --black-a50: rgba(0, 0, 0, 0.5);
+  --blue-500-a12: rgba(59, 130, 246, 0.12);
+  --indigo-400-a14: rgba(129, 140, 248, 0.14);
+  --indigo-500-a8: rgba(99, 102, 241, 0.08);
+  --navy-300-a12: rgba(169, 193, 228, 0.12);
+  --navy-300-a14: rgba(169, 193, 228, 0.14);
+  --navy-a4: rgba(26, 52, 84, 0.04);
+  --navy-a7: rgba(26, 52, 84, 0.07);
+  --navy-a8: rgba(26, 52, 84, 0.08);
+  --navy-a16: rgba(26, 52, 84, 0.16);
+  --navy-a20: rgba(26, 52, 84, 0.2);
+  --navy-a22: rgba(26, 52, 84, 0.22);
+  --navy-a30: rgba(26, 52, 84, 0.3);
+  --navy-a40: rgba(26, 52, 84, 0.4);
+  --neutral-880-a0: rgba(23, 24, 27, 0);
+  --red-400-a12: rgba(248, 113, 113, 0.12);
+  --red-400-a30: rgba(248, 113, 113, 0.3);
+  --red-450-a14: rgba(240, 82, 72, 0.14);
+  --red-500-a12: rgba(239, 68, 68, 0.12);
+  --red-600-a8: rgba(220, 38, 38, 0.08);
+  --red-600-a25: rgba(220, 38, 38, 0.25);
+  --white-a0: rgba(255, 255, 255, 0);
+  --white-a3: rgba(255, 255, 255, 0.03);
+  --white-a4: rgba(255, 255, 255, 0.04);
+  --white-a5: rgba(255, 255, 255, 0.05);
+  --white-a6: rgba(255, 255, 255, 0.06);
+  --white-a7: rgba(255, 255, 255, 0.07);
+  --white-a8: rgba(255, 255, 255, 0.08);
+  --white-a10: rgba(255, 255, 255, 0.1);
+  --white-a12: rgba(255, 255, 255, 0.12);
+  --white-a14: rgba(255, 255, 255, 0.14);
+  --white-a16: rgba(255, 255, 255, 0.16);
+  --white-a18: rgba(255, 255, 255, 0.18);
+  --white-a20: rgba(255, 255, 255, 0.2);
+  --white-a22: rgba(255, 255, 255, 0.22);
+  --white-a30: rgba(255, 255, 255, 0.3);
+  --white-a65: rgba(255, 255, 255, 0.65);
+  --white-a75: rgba(255, 255, 255, 0.75);
+  --white-a80: rgba(255, 255, 255, 0.8);
+  --zinc-900-a8: rgba(24, 24, 27, 0.08);
+
+  /* Updated by keyboard and tab measurements in the browser. */
+  --kb-inset: 0px;
+  --ind-w: 0px;
+  --ind-x: 0px;
+}
+
+/* Component scopes, including user preferences and workspace breakpoints. */
+.notebooks-home, .workspace-layout {
+  --font-family-ui: 'Inter Variable', sans-serif;
+  --font-family-display: 'Inter Variable', sans-serif;
+}
+
+:root[data-theme="dark"] .notebooks-home {
+  --color-background: #101113;
+  --color-surface: #191b1e;
+  --color-surface-raised: #23262b;
+  --color-border: #30343a;
+  --color-border-sheet: #30343a;
+  --color-accent: #a7c9f4;
+  --color-text-primary: #f3f4f6;
+  --color-text-secondary: #9ca3ae;
+  --color-text-muted: #9ca3ae;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --bg-elevated: #1C1C20;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --primary-bg: #FFFFFF;
+  --primary-fg: #09090B;
+  --primary-hover: #F4F4F5;
+}
+
+.create-notebook-dialog, .settings-panel {
+  --dialog-bg: #fff;
+  --dialog-text: #171717;
+  --dialog-muted: #555;
+  --dialog-border: #dedede;
+  --dialog-field: #fff;
+  --dialog-hover: #f5f5f5;
+}
+
+:root[data-theme="dark"] :is(.create-notebook-dialog,.settings-panel) {
+  --dialog-bg: #1c1d20;
+  --dialog-text: #f5f5f5;
+  --dialog-muted: #aaa;
+  --dialog-border: #3b3d41;
+  --dialog-field: #232428;
+  --dialog-hover: #2d2f33;
+}
+
+.cross-source {
+  --cross-tone: #b45309;
+}
+
+:root[data-theme="dark"] .cross-source {
+  --cross-tone: #fbbf24;
+}
+
+.notebooks-home {
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --bg-elevated: #FFFFFF;
+  --bg-hover: rgba(0, 0, 0, 0.04);
+  --primary-bg: #18181B;
+  --primary-fg: #FFFFFF;
+  --primary-hover: #27272A;
+}
+
+:root {
+  --bg-elevated: #FFFFFF;
+  --bg-hover: rgba(0, 0, 0, 0.04);
+}
+
+:root[data-theme="dark"] {
+  --bg-elevated: #1C1C20;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+}
+
+.notebooks-home .brand-mark-wrapper {
+  --brand-mark-seam: var(--color-background);
+}
+
+:root[data-reading-font="serif"] {
+  --font-family-reading: "Iowan Old Style", "Charter", "Georgia", "Times New Roman", serif;
+}
+
+:root[data-theme="dark"] .settings-panel {
+  --dialog-border: rgba(255, 255, 255, 0.08);
+}
+
+.workspace-layout {
+  --nav-w: 280px;
+  --ctx-w: 340px;
+  --ctx-inset: var(--space-5);
+  --content-max: 760px;
+  --panel-radius: 28px;
+  --type-body: 14px;
+  --type-small: 12px;
+  --type-caption: 12px;
+  --reader-w: clamp(480px, 40vw, 600px);
+  --center-canvas: #FFFFFF;
+  --sidebar-surface: #F7F7F8;
+  --user-pill: #F4F4F5;
+  --composer-border: rgba(0, 0, 0, 0.08);
+  --composer-bg: #FFFFFF;
+  --sources-panel-width: 260px;
+  --study-panel-width: 340px;
+}
+
+@media (min-width: 769px) {
+  .workspace-layout[data-reader="expanded"] {
+    --ctx-w: var(--reader-w);
+  }
+}
+
+:root[data-theme="dark"] .workspace-layout {
+  --center-canvas: #0C0D0E;
+  --sidebar-surface: #121316;
+  --user-pill: rgba(255, 255, 255, 0.06);
+  --composer-border: rgba(255, 255, 255, 0.08);
+  --composer-bg: #181A20;
+}
+
+.workspace-layout .composer-box-pill .composer-input,
+.workspace-layout .composer-box-pill .composer-input:focus, .workspace-layout .composer-box-pill .composer-input:focus-visible {
+  --composer-max-height: 160px;
 }

@@ -48,6 +48,10 @@ class _HTMLContentExtractor(HTMLParser):
             self.text_chunks.append(data)
 
 
+class SourceInputError(ValueError):
+    """An actionable validation message that is safe to display in the notebook."""
+
+
 def is_ip_private_or_restricted(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     # An IPv4 address written as IPv6 (::ffff:127.0.0.1) is judged as the IPv4 address.
     mapped = getattr(ip_obj, "ipv4_mapped", None)
@@ -67,29 +71,24 @@ def is_ip_private_or_restricted(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Ad
 def validate_url_safe(url: str) -> None:
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https"):
-        raise ValueError("Only HTTP and HTTPS URLs are supported.")
+        raise SourceInputError("Only HTTP and HTTPS URLs are supported.")
 
     hostname = parsed.hostname
     if not hostname:
-        raise ValueError("Invalid URL: hostname missing.")
+        raise SourceInputError("Invalid URL: hostname missing.")
 
     try:
         addr_info = socket.getaddrinfo(hostname, None)
     except socket.gaierror as e:
-        raise ValueError(f"Could not resolve host '{hostname}': {e}")
+        raise SourceInputError("Could not resolve the website hostname. Check the address.") from e
 
-    for family, _, _, _, sockaddr in addr_info:
-        ip_str = sockaddr[0]
+    for _, _, _, _, sockaddr in addr_info:
         try:
-            ip_obj = ipaddress.ip_address(ip_str)
-            if is_ip_private_or_restricted(ip_obj):
-                raise ValueError(
-                    f"Access to private/local network address ({ip_str}) is blocked for security."
-                )
-        except ValueError as ve:
-            if "blocked" in str(ve):
-                raise
-            continue
+            ip_obj = ipaddress.ip_address(sockaddr[0])
+        except ValueError as exc:
+            raise SourceInputError("Could not validate the website address.") from exc
+        if is_ip_private_or_restricted(ip_obj):
+            raise SourceInputError("Access to private or local network addresses is blocked for security.")
 
 
 def parse_pdf_source(
@@ -100,11 +99,14 @@ def parse_pdf_source(
     Parse a PDF file while detecting scanned PDFs lacking text layers.
     Raises ValueError if extraction produces no usable text.
     """
-    pages = parse_pdf(source, file_name=file_name, skip_empty=False)
+    try:
+        pages = parse_pdf(source, file_name=file_name, skip_empty=False)
+    except Exception as exc:
+        raise SourceInputError("Could not read the PDF. Check that it is complete and not password-protected.") from exc
 
     total_chars = sum(len(p[2].strip()) for p in pages)
     if total_chars < 15:
-        raise ValueError(
+        raise SourceInputError(
             "Scanned PDF without text layer detected. OCR is currently unsupported. "
             "Please upload a PDF with embedded text or an OCR-processed document."
         )
@@ -123,11 +125,11 @@ def parse_text_source(
     """
     cleaned = content.replace("\x00", "").strip()
     if not cleaned:
-        raise ValueError("The source text is empty.")
+        raise SourceInputError("The source text is empty.")
 
     words = cleaned.split()
     if not words:
-        raise ValueError("The source text contains no readable words.")
+        raise SourceInputError("The source text contains no readable words.")
 
     pages: list[tuple[str, int, str]] = []
     page_idx = 1
@@ -167,29 +169,29 @@ def fetch_and_parse_url(
                     if resp.is_redirect:
                         next_url = resp.headers.get("location")
                         if not next_url:
-                            raise ValueError("The link redirected without a destination.")
+                            raise SourceInputError("The link redirected without a destination.")
                         current_url = urljoin(current_url, next_url)
                         continue
 
                     if resp.status_code >= 400:
-                        raise ValueError(f"HTTP error {resp.status_code} when fetching URL.")
+                        raise SourceInputError(f"HTTP error {resp.status_code} when fetching URL.")
 
                     # Read at most max_bytes so a huge response can't exhaust memory.
                     body = bytearray()
                     for piece in resp.iter_bytes():
                         body.extend(piece)
                         if len(body) > max_bytes:
-                            raise ValueError("Webpage content exceeds maximum allowed size limit (5 MB).")
+                            raise SourceInputError("Webpage content exceeds maximum allowed size limit (5 MB).")
                     content_bytes = bytes(body)
                     content_type = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
                     html_text = content_bytes.decode(resp.charset_encoding or "utf-8", errors="replace")
                 break
             else:
-                raise ValueError("Too many redirects (exceeded 5 redirect limit).")
+                raise SourceInputError("Too many redirects (exceeded 5 redirect limit).")
     except httpx.TimeoutException:
-        raise ValueError("Request timed out while fetching the webpage (10s limit).")
+        raise SourceInputError("Request timed out while fetching the webpage (10s limit).")
     except httpx.RequestError as e:
-        raise ValueError(f"Network error while fetching URL: {e}")
+        raise SourceInputError("Could not reach the website. Check the URL and try again.") from e
 
     # 3. A link to a PDF is parsed as a PDF. Servers mislabel downloads, so the bytes decide.
     if content_type == "application/pdf" or content_bytes[:1024].lstrip().startswith(b"%PDF-"):
@@ -198,7 +200,7 @@ def fetch_and_parse_url(
         try:
             pages = parse_pdf_source(io.BytesIO(content_bytes), file_name=doc_title)
         except Exception:
-            raise ValueError(
+            raise SourceInputError(
                 "Couldn't fetch this PDF: the file could not be read as text. "
                 "It may be scanned, password-protected, or damaged. Download it and upload the file instead."
             )
@@ -211,7 +213,7 @@ def fetch_and_parse_url(
         or content_type in ("application/xhtml+xml", "application/xml", "application/json")
     )
     if not is_text_type or b"\x00" in content_bytes[:2048]:
-        raise ValueError("This link is not a web page or a PDF, so it cannot be added as a source.")
+        raise SourceInputError("This link is not a web page or a PDF, so it cannot be added as a source.")
 
     # 4. Extract text and title
     extractor = _HTMLContentExtractor()
@@ -224,7 +226,7 @@ def fetch_and_parse_url(
     full_text = "\n\n".join(cleaned_lines)
 
     if len(full_text.split()) < 15:
-        raise ValueError("No readable text content could be extracted from the specified webpage.")
+        raise SourceInputError("No readable text content could be extracted from the specified webpage.")
 
     # 5. Partition into pages
     pages = parse_text_source(full_text, file_name=doc_title, words_per_page=words_per_page)

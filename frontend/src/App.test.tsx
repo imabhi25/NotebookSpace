@@ -1,15 +1,18 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import App from './App';
+import { setToken } from './api';
 import { renderFormattedAnswer } from './components/AssistantMessage';
 
 describe('NotebookSpace UI', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    setToken('demo-guest');
     window.history.pushState({}, '', '/demo');
   });
 
   afterEach(() => {
+    setToken(null);
     vi.restoreAllMocks();
   });
 

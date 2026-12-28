@@ -5,7 +5,7 @@ import { DashboardView } from './components/DashboardView';
 import { SubjectWorkspaceView } from './components/SubjectWorkspaceView';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { Subject, Source, Conversation, MessageItem } from './types';
-import { api } from './api';
+import { api, getToken, setToken } from './api';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -650,6 +650,33 @@ describe('SubjectWorkspaceView component', () => {
 });
 
 describe('Guest Workspace & Access Flow', () => {
+  it('warns before a reload can strand a guest whose browser refused to store the key', () => {
+    localStorage.setItem('notebookspace_privacy_dismissed', 'true');
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Storage full', 'QuotaExceededError');
+    });
+    try {
+      setToken('this-tab-only');
+      expect(getToken()).toBe('this-tab-only');
+      render(
+        <DashboardView
+          subjects={[]} loading={false} onOpenSubject={vi.fn()} onCreateSubject={vi.fn()}
+          onUpdateSubject={vi.fn()} onArchiveSubject={vi.fn()} onRestoreSubject={vi.fn()} onDeleteSubject={vi.fn()}
+        />
+      );
+      const notice = screen.getByTestId('guest-workspace-banner');
+      expect(notice).toHaveTextContent('Reloading or closing this tab will end access');
+      expect(notice).not.toHaveTextContent('persist across reloads');
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss privacy notice' }));
+      expect(screen.queryByTestId('guest-workspace-banner')).toBeNull();
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      write.mockRestore();
+      setToken(null);
+      localStorage.removeItem('notebookspace_privacy_dismissed');
+    }
+  });
+
   it('renders guest workspace notice banner on the dashboard explaining browser privacy', () => {
     render(
       <DashboardView

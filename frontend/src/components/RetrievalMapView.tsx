@@ -12,19 +12,19 @@ interface RetrievalMapViewProps {
   question?: string | null;
   selectedSourceIds?: string[];
   sources?: Source[];
-  onSelectPassage?: (file: string, page: number) => void;
+  onSelectPassage?: (file: string, page: number, sourceId: string) => void;
   onClose?: () => void;
 }
 
 const PALETTE = [
-  '#38bdf8', // sky
-  '#4ade80', // emerald
-  '#f472b6', // pink
-  '#fbbf24', // amber
-  '#a78bfa', // purple
-  '#fb923c', // orange
-  '#2dd4bf', // teal
-  '#818cf8', // indigo
+  'var(--sky-400)', // sky
+  'var(--green-450)', // emerald
+  'var(--pink-400)', // pink
+  'var(--amber-400)', // amber
+  'var(--violet-400)', // purple
+  'var(--orange-400)', // orange
+  'var(--teal-400)', // teal
+  'var(--indigo-400)', // indigo
 ];
 
 /** The part of a score that comes from vector similarity, stacked with the part that comes from keywords. */
@@ -104,6 +104,8 @@ export const RetrievalMapView: React.FC<RetrievalMapViewProps> = ({
   onSelectPassage,
 }) => {
   const [loading, setLoading] = useState(true);
+  const [attempt, setAttempt] = useState(0);
+  const sourceVersions = JSON.stringify(sources.map(({ id, title, status, version }) => [id, title, status, version]));
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<RetrievalMapResponse | null>(null);
   const [selectedChunkId, setSelectedChunkId] = useState<number | null>(null);
@@ -116,6 +118,8 @@ export const RetrievalMapView: React.FC<RetrievalMapViewProps> = ({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setHoveredChunkId(null);
+    setSelectedChunkId(null);
     setError(null);
 
     api
@@ -162,7 +166,7 @@ export const RetrievalMapView: React.FC<RetrievalMapViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [subjectId, conversationId, messageId, question, selectedSourceIds?.join(',')]);
+  }, [subjectId, conversationId, messageId, question, selectedSourceIds?.join(','), sourceVersions, attempt]);
 
   // Color map for source files
   const sourceColorMap = useMemo(() => {
@@ -262,6 +266,7 @@ export const RetrievalMapView: React.FC<RetrievalMapViewProps> = ({
     return (
       <div className="retrieval-map-error" role="alert">
         <p>{error}</p>
+        <button className="btn btn-secondary" type="button" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
       </div>
     );
   }
@@ -277,7 +282,9 @@ export const RetrievalMapView: React.FC<RetrievalMapViewProps> = ({
           </svg>
         </div>
         <h3>No embedding chunks available</h3>
-        <p>Upload or select course materials to view their semantic vector projection.</p>
+        <p>{messageId
+          ? 'The sources used for this answer are no longer available in their original versions.'
+          : 'Upload or select course materials to view their semantic vector projection.'}</p>
       </div>
     );
   }
@@ -376,7 +383,7 @@ export const RetrievalMapView: React.FC<RetrievalMapViewProps> = ({
                     cy={pt.svgY}
                     r={radius + 4}
                     fill="none"
-                    stroke="#fbbf24"
+                    stroke="var(--amber-400)"
                     strokeWidth="2"
                     strokeOpacity="0.75"
                   />
@@ -625,7 +632,7 @@ export const RetrievalMapView: React.FC<RetrievalMapViewProps> = ({
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => onSelectPassage(activeChunk.file_name, activeChunk.page_number)}
+                onClick={() => onSelectPassage(activeChunk.file_name, activeChunk.page_number, activeChunk.source_id)}
               >
                 Show passage and source &rarr;
               </button>

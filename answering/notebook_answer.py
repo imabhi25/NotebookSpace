@@ -11,13 +11,19 @@ import copy
 
 from answering.llm import BaseCachedLLMClient, LLMClient, LLMServiceError, get_llm_client, with_question_budget
 from db.notebook_store import (
+    TurnChangedError,
     search_scoped,
     save_message,
     get_messages_for_conversation,
     get_sources_for_subject,
+    is_meta_query,
 )
 
 logger = logging.getLogger("course_assistant.answering.notebook")
+
+
+class RetryUnavailable(Exception):
+    """A failed retry leaves the previous answer intact."""
 
 
 def format_passages_for_prompt(retrieved: list[dict[str, Any]]) -> str:
@@ -91,11 +97,10 @@ def build_system_prompt(settings: dict[str, Any]) -> str:
         "'Summarize this file', 'What does this document cover?', 'Show me the rest', 'Give an overview'), "
         "do NOT refuse or output NOT_FOUND. Present the key topics, sections, policies, and details from the provided passages "
         "helpfully and clearly, citing the source and page numbers [source_name p.N].\n"
-        "5. Strict NOT_FOUND rule: When sources are selected in a notebook, NEVER abort or refuse with NOT_FOUND based on a "
-        "low similarity score or mathematical cosine cutoff. Output NOT_FOUND (supported: false, answer: 'NOT_FOUND', citations: [], conflicts: []) ONLY when "
-        "the question has ZERO relation to the subject or sources (e.g., completely unrelated topics like sports scores, cooking recipes, "
-        "or celebrity gossip in an academic course). If the question relates to the course subject, asks about the documents, "
-        "or references terms in the materials, you must answer or summarize helpfully, never abstaining with NOT_FOUND.\n"
+        "5. Judge support from the passage text. A low similarity score alone is never a reason to abstain. "
+        "If the question is unrelated or asks for a specific fact missing from the selected passages, return "
+        "supported: false, answer: 'NOT_FOUND', citations: [], conflicts: []. A shared topic alone is insufficient "
+        "evidence for a specific fact. Do not substitute an overview, a guess or details from a previous answer.\n"
         "6. Set supported to true whenever your answer draws on or connects to the passages at all; set it to false only for a purely "
         "general-knowledge answer with no connection to the passages, and still write that answer in the 'answer' field.\n"
         "7. In the citations list, include only passages that are directly relevant to your answer. Do not include low-relevance noise passages.\n\n"
@@ -167,115 +172,76 @@ def answer_notebook_question(
     settings = settings or {}
     support_min_score = float(os.getenv("SUPPORT_MIN_SCORE", "0.20"))
 
-    # A retried answer takes the place of the one it replaces (same position in the thread).
-    replace_created_at: str | None = None
-    def persist(**kwargs):
-        # Injects the retried message's timestamp for assistant turns so the new answer replaces it in place.
-        if replace_created_at and kwargs.get("role") == "assistant":
-            kwargs.setdefault("created_at", replace_created_at)
-        return save_message(**kwargs)
-
-    # If this is a retry of a previous failed or stopped assistant turn, remove the old turn
-    if is_retry:
-        from db.notebook_store import delete_message
-        deleted = False
-        if retry_message_id:
-            for m in get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id, db_url=db_url):
-                if str(m["id"]) == str(retry_message_id):
-                    replace_created_at = m.get("created_at")
-                    break
-            deleted = bool(
-                delete_message(
-                    user_id=user_id,
-                    message_id=retry_message_id,
-                    conversation_id=conversation_id,
-                    role="assistant",
-                    db_url=db_url,
-                )
-            )
-
-        existing_msgs = get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id, db_url=db_url)
-        if not deleted:
-            # Only remove a trailing assistant message if it directly follows the user message
-            # with the same content as the one being retried: [that user message, an assistant message].
-            # Never remove an assistant message that answers an earlier question.
-            if (
-                len(existing_msgs) >= 2
-                and existing_msgs[-2]["role"] == "user"
-                and existing_msgs[-2]["content"] == question
-                and existing_msgs[-1]["role"] == "assistant"
-            ):
-                replace_created_at = existing_msgs[-1].get("created_at")
-                delete_message(
-                    user_id=user_id,
-                    message_id=str(existing_msgs[-1]["id"]),
-                    conversation_id=conversation_id,
-                    role="assistant",
-                    db_url=db_url,
-                )
-                existing_msgs = existing_msgs[:-1]
-
-        # If the retried user message is not stored in the conversation at all, save it (so it is not lost), then generate.
-        user_msg_exists = any(m.get("role") == "user" and m.get("content") == question for m in existing_msgs)
-        if not user_msg_exists:
-            persist(
-                user_id=user_id,
-                conversation_id=conversation_id,
-                role="user",
-                content=question,
-                db_url=db_url,
-            )
-
-    # 1. Check if sources are selected
-    if not selected_source_ids:
-        if not is_retry:
-            persist(
-                user_id=user_id,
-                conversation_id=conversation_id,
-                role="user",
-                content=question,
-                db_url=db_url,
-            )
-        latency = time.perf_counter() - start_time
-        asst_msg = persist(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            role="assistant",
-            content="Please select at least one ready source from the sources panel to ask questions.",
-            abstained=True,
-            abstain_reason="no_sources_selected",
-            selected_source_ids=[],
-            latency=latency,
-            db_url=db_url,
-        )
-        return asst_msg
-
-    # 2. Get past conversation history for follow-up resolution
     history = get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id, db_url=db_url)
+    replaced = None
+    question_row = None
+    if is_retry:
+        # Keep the old answer until its replacement can commit. A retry in the
+        # middle of a thread must not see the answer itself or any later turns.
+        target = next((i for i, m in enumerate(history) if str(m["id"]) == retry_message_id), None)
+        if target is None and not retry_message_id and history and history[-1]["role"] == "assistant":
+            # Stopped requests have a browser-only ID. Match only the trailing pair.
+            if len(history) >= 2 and history[-2]["role"] == "user" and history[-2]["content"] == question:
+                target = len(history) - 1
+        if target is not None:
+            if (target == 0 or history[target]["role"] != "assistant"
+                    or history[target - 1]["role"] != "user" or history[target - 1]["content"] != question):
+                raise TurnChangedError
+            replaced = history[target]
+            question_row = history[target - 1]
+            history = history[:target - 1]
+        elif retry_message_id:
+            raise TurnChangedError
+        elif history and history[-1]["role"] == "user" and history[-1]["content"] == question:
+            question_row = history[-1]
+            history = history[:-1]
 
-    # Contextual query reformulation for follow-ups
-    if is_retry and history and history[-1].get("role") == "user" and history[-1].get("content") == question:
-        history = history[:-1]
-    search_query = question
-    if (is_followup_query(question) or len(question.split()) <= 4) and history:
-        # Find last user question
-        last_user_questions = [m["content"] for m in history if m["role"] == "user"]
-        # A retry's question is already saved as the latest user message; the follow-up
-        # refers to the one before it.
-        if is_retry and last_user_questions and last_user_questions[-1] == question:
-            last_user_questions.pop()
-        if last_user_questions:
-            search_query = f"{question} {last_user_questions[-1]}"
-
-    # Save current user message to conversation history (if not retrying an existing question)
-    if not is_retry:
-        persist(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            role="user",
-            content=question,
-            db_url=db_url,
+    if question_row is None:
+        question_row = save_message(
+            user_id=user_id, conversation_id=conversation_id, role="user", content=question, db_url=db_url,
         )
+
+    def persist(**kwargs):
+        if replaced:
+            if not replaced.get("abstained") and not replaced.get("abstain_reason"):
+                if kwargs.get("abstain_reason") == "bad_output":
+                    raise RetryUnavailable("The AI service returned an unreadable reply. Please try again.")
+                if kwargs.get("abstain_reason") in {"generation_failed", "no_sources_selected"}:
+                    raise RetryUnavailable(kwargs["content"])
+            kwargs["created_at"] = replaced["created_at"]
+            kwargs["replace_message_id"] = str(replaced["id"])
+        return save_message(reply_to_id=question_row.get("id"), **kwargs)
+
+    # Resolve the current selection against this notebook before using prior
+    # passages. Deleted, failed and superseded versions are never evidence.
+    all_sources = get_sources_for_subject(
+        user_id=user_id, subject_id=subject_id, db_url=db_url,
+    ) if selected_source_ids else []
+    versions = {str(s["id"]): s["version"] for s in all_sources if s.get("status") == "ready"}
+    selected_source_ids = list(dict.fromkeys(str(sid) for sid in selected_source_ids if str(sid) in versions))
+    source_versions = {sid: versions[sid] for sid in selected_source_ids}
+    if not selected_source_ids:
+        return persist(
+            user_id=user_id, conversation_id=conversation_id, role="assistant",
+            content="Please select at least one ready source from the sources panel to ask questions.",
+            abstained=True, abstain_reason="no_sources_selected", selected_source_ids=[],
+            latency=time.perf_counter() - start_time, db_url=db_url,
+        )
+
+    def in_scope(message):
+        if message.get("role") == "user":
+            return True
+        if message.get("abstain_reason") == "generation_failed":
+            return False
+        used = message.get("source_versions") or {}
+        return all(source_versions.get(sid) == version for sid, version in used.items())
+
+    history = [m for m in history if in_scope(m)]
+    search_query = question
+    if is_followup_query(question) or len(question.split()) <= 4:
+        previous = next((m["content"] for m in reversed(history) if m["role"] == "user"), None)
+        if previous:
+            search_query = f"{question} {previous}"
 
     # 3. Scoped retrieval strictly constrained to user, subject, and selected sources
     retrieved = search_scoped(
@@ -291,22 +257,18 @@ def answer_notebook_question(
     # previous answer was grounded in with the new retrieval when the question is short or scores low.
     new_top = max((r.get("similarity_score", r.get("score", 0.0)) for r in retrieved), default=0.0)
     if history and (is_followup_query(question) or len(question.split()) <= 4 or new_top < support_min_score):
-        selected_str = {str(s) for s in selected_source_ids}
         seen = {r.get("id") for r in retrieved}
         prior = next(
             (m for m in reversed(history) if m.get("role") == "assistant" and not m.get("abstained") and m.get("retrieved")),
             None,
         )
         for chunk in (prior or {}).get("retrieved", []):
-            if str(chunk.get("source_id")) in selected_str and chunk.get("id") not in seen:
+            sid = str(chunk.get("source_id"))
+            if sid in source_versions and source_versions[sid] == chunk.get("source_version") and chunk.get("id") not in seen:
                 retrieved.append({**chunk, "carried_forward": True})
                 seen.add(chunk.get("id"))
         retrieved = retrieved[: k + 3]
 
-    # Record source versions for all selected sources and retrieved sources
-    all_sources = get_sources_for_subject(user_id=user_id, subject_id=subject_id, db_url=db_url)
-    sources_map = {s["id"]: s["version"] for s in all_sources}
-    source_versions = {str(sid): sources_map.get(str(sid), 1) for sid in selected_source_ids}
     for r in retrieved:
         if "source_id" in r and "source_version" in r:
             source_versions[str(r["source_id"])] = r["source_version"]
@@ -340,18 +302,12 @@ def answer_notebook_question(
         "present the key topics, sections, policies, or details from the provided passages helpfully, citing [source_name p.N].\n"
         "- Connect conceptual or reasoning questions to relevant terms and functions in the material and explain the reasoning helpfully.\n"
         "- When sources are selected in a notebook, NEVER abort or refuse with NOT_FOUND based on a low similarity score.\n"
-        "- Only output NOT_FOUND if the question is completely outside the universe of the documents (e.g. sports scores, cooking recipes, or celebrity gossip)."
+        "- Output NOT_FOUND for unrelated questions or specific facts the selected passages do not establish."
     )
     user_prompt = "\n\n".join(user_prompt_parts)
 
     # 5. Call LLM Client
-    client = with_question_budget(llm_client or get_llm_client())
-    if is_retry and isinstance(client, BaseCachedLLMClient):
-        # A retry repeats the previous prompt, so a cached answer would only replay the
-        # answer the user is retrying.
-        client = copy.copy(client)
-        client.read_cache = False
-    model_name = getattr(client, "model", "gemini")
+    model_name = os.getenv("LLM_MODEL", "gemini")
 
     def save_generation_failure(error: Exception):
         logger.error("Failed to generate answer from LLM: %s", type(error).__name__)
@@ -369,6 +325,18 @@ def answer_notebook_question(
             source_versions=source_versions, latency=time.perf_counter() - start_time,
             db_url=db_url,
         )
+
+    try:
+        client = with_question_budget(llm_client or get_llm_client())
+        model_name = getattr(client, "model", model_name)
+        if is_retry and isinstance(client, BaseCachedLLMClient):
+            # A retry must not replay the cached answer.
+            client = copy.copy(client)
+            client.read_cache = False
+    except ValueError:
+        return save_generation_failure(LLMServiceError("configuration", "Invalid model settings"))
+    except (OSError, LLMServiceError) as exc:
+        return save_generation_failure(exc)
 
     try:
         resp = client.generate(system=system_prompt, user=user_prompt)
@@ -389,7 +357,9 @@ def answer_notebook_question(
             content = "\n".join(lines).strip()
         try:
             val = json.loads(content)
-            return val if isinstance(val, dict) else None
+            if not isinstance(val, dict) or not isinstance(val.get("answer"), str) or not val["answer"].strip():
+                return None
+            return val
         except Exception:
             return None
 
@@ -416,7 +386,7 @@ def answer_notebook_question(
     }
     latency = pre_llm_seconds + llm_latency
 
-    if parsed is None and resp.text.strip():
+    if parsed is None and resp.text.strip() and not resp.text.lstrip().startswith(("{", "[", "```json")):
         # The model answered in prose instead of JSON: keep its answer rather than discarding it.
         parsed = {"supported": bool(retrieved), "answer": resp.text.strip(), "citations": [], "conflicts": []}
 
@@ -437,7 +407,7 @@ def answer_notebook_question(
             db_url=db_url,
         )
 
-    supported = bool(parsed.get("supported", False))
+    supported = parsed.get("supported") is True
     raw_answer = str(parsed.get("answer", "")).strip()
     raw_citations = parsed.get("citations", [])
 
@@ -449,7 +419,6 @@ def answer_notebook_question(
         q_lower = q.lower()
         if any(w in q_lower for w in ["syllabus", "announcement", "questions", "tables", "pdf", "file", "document", "notes", "slides", "handout", "lecture"]):
             return True
-        from db.notebook_store import is_meta_query
         if is_meta_query(q):
             return True
         if any(float(r.get("similarity_score", r.get("score", 0.0))) >= 0.20 for r in retr):
@@ -463,32 +432,35 @@ def answer_notebook_question(
                     return True
         return False
 
-    has_relation = check_question_has_relation(question, retrieved)
-    if has_relation and (not raw_answer or raw_answer == "NOT_FOUND" or "couldn't find this in your materials" in raw_answer.lower()):
+    def missing_answer(answer: str) -> bool:
+        normalized = answer.strip().casefold().rstrip(".!")
+        return normalized in {"", "not_found", "i couldn't find this in your materials"}
+
+    if missing_answer(raw_answer) and check_question_has_relation(question, retrieved):
         retry_prompt = (
             f"{user_prompt}\n\n"
-            "Clarification: The user is asking about the provided course materials, terms, or asking to see more content / summary / explanation of the documents (e.g. syllabus, notes). "
-            "Do NOT output NOT_FOUND or abstain. Present the key sections, topics, policies, or details from the provided passages helpfully, "
-            "citing [file p.N]."
+            "Recheck the passages for relevant terms, abbreviations and follow-ups. Explain a related concept "
+            "or summarize the material when asked to do so, citing [file p.N]. If the requested fact is "
+            "still missing, keep NOT_FOUND."
         )
         try:
             retry_resp = client.generate(system=system_prompt, user=retry_prompt)
+            llm_latency += retry_resp.latency_seconds
+            total_in_tok += retry_resp.input_tokens
+            total_out_tok += retry_resp.output_tokens
+            token_stats = {"input": total_in_tok, "output": total_out_tok, "total": total_in_tok + total_out_tok}
+            latency = pre_llm_seconds + llm_latency
             parsed_retry = try_parse_json(retry_resp.text)
-            if parsed_retry and parsed_retry.get("answer") and parsed_retry.get("answer") != "NOT_FOUND":
+            if parsed_retry and not missing_answer(parsed_retry["answer"].strip()):
                 parsed = parsed_retry
                 raw_answer = str(parsed.get("answer", "")).strip()
                 raw_citations = parsed.get("citations", [])
-                supported = bool(parsed.get("supported", False))
-                llm_latency += retry_resp.latency_seconds
-                total_in_tok += retry_resp.input_tokens
-                total_out_tok += retry_resp.output_tokens
-                token_stats = {"input": total_in_tok, "output": total_out_tok, "total": total_in_tok + total_out_tok}
-                latency = pre_llm_seconds + llm_latency
+                supported = parsed.get("supported") is True
         except Exception:
             pass
 
-    # If the user asked a question related to materials or a meta-query, never abstain with NOT_FOUND
-    if has_relation and (not raw_answer or raw_answer == "NOT_FOUND" or "couldn't find this in your materials" in raw_answer.lower()) and retrieved:
+    # An extractive overview is useful only when the user actually requested one.
+    if missing_answer(raw_answer) and retrieved and is_meta_query(question):
         top_chunks = retrieved[:4]
         summary_lines = []
         citations_fallback = []
@@ -508,7 +480,7 @@ def answer_notebook_question(
             raw_citations = citations_fallback
             supported = True
 
-    if not raw_answer or raw_answer == "NOT_FOUND":
+    if missing_answer(raw_answer):
         return persist(
             user_id=user_id,
             conversation_id=conversation_id,
@@ -558,17 +530,11 @@ def answer_notebook_question(
 
     # Also extract bracketed citations from answer text [file p.N] if raw_citations missed them
     import re
-    if isinstance(raw_citations, list):
-        existing_pairs = {
-            (Path(str(c.get("file", ""))).name.lower(), int(c.get("page", 0)))
-            for c in raw_citations
-            if isinstance(c, dict) and "page" in c
-        }
-        for m in re.finditer(r'\[([^\]]+?)\s+p(?:age|\.)?\s*(\d+)\]', raw_answer, re.IGNORECASE):
-            f_name, p_num = m.group(1).strip(), int(m.group(2))
-            if (Path(f_name).name.lower(), p_num) not in existing_pairs:
-                raw_citations.append({"file": f_name, "page": p_num})
-                existing_pairs.add((Path(f_name).name.lower(), p_num))
+    # Provider JSON occasionally includes nulls or non-numeric pages. Collect
+    # inline references as well, then validate and deduplicate once by source ID.
+    raw_citations = list(raw_citations) if isinstance(raw_citations, list) else []
+    for m in re.finditer(r'\[([^\]\n]{1,512}?)\s+p(?:age|\.)?\s*(\d{1,9})\]', raw_answer, re.IGNORECASE):
+        raw_citations.append({"file": m.group(1).strip(), "page": int(m.group(2))})
 
     top_chunk_score = max(
         (float(r.get("similarity_score", r.get("score", 0.0))) for r in retrieved),
@@ -595,12 +561,12 @@ def answer_notebook_question(
 
     if isinstance(raw_citations, list):
         for cit in raw_citations:
-            if not isinstance(cit, dict) or "file" not in cit or "page" not in cit:
+            if not isinstance(cit, dict) or not isinstance(cit.get("file"), str) or not cit["file"].strip():
                 continue
-            try:
-                cit_page = int(cit["page"])
-            except (ValueError, TypeError):
+            page_text = str(cit.get("page", "")).strip()
+            if not re.fullmatch(r"[0-9]{1,9}", page_text):
                 continue
+            cit_page = int(page_text)
 
             match_r = match_retrieved_passage(str(cit["file"]), cit_page)
             if match_r is not None:
@@ -660,11 +626,11 @@ def answer_notebook_question(
             for claim in claims:
                 if not isinstance(claim, dict) or "file" not in claim or "page" not in claim or "value" not in claim:
                     continue
-                try:
-                    c_page = int(claim["page"])
-                    c_val = str(claim["value"]).strip()
-                except (ValueError, TypeError):
+                page_text = str(claim["page"]).strip()
+                if not re.fullmatch(r"[0-9]{1,9}", page_text) or not isinstance(claim["file"], str):
                     continue
+                c_page = int(page_text)
+                c_val = str(claim["value"]).strip() if claim["value"] is not None else ""
 
                 if not c_val:
                     continue

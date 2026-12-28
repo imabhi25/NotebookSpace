@@ -90,6 +90,33 @@ def test_wrong_notebook_cannot_edit_or_delete_a_note(nb):
     assert note["title"] == "SYNTHETIC note"
 
 
+def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
+    url = f"/subjects/{nb['sid']}/notes"
+    data = {"request_id": str(uuid.uuid4()), "title": "Same title", "content": "First"}
+    first = client.post(url, headers=nb["h"], json=data).json()
+    note_id = first["id"]
+    result = client.put(f"{url}/{note_id}", headers=nb["h"], json={"content": "Revised"})
+    assert result.status_code == 200
+    replay = client.post(url, headers=nb["h"], json=data).json()
+    assert replay["id"] == note_id and replay["content"] == "Revised"
+    assert len([n for n in client.get(url, headers=nb["h"]).json() if n["title"] == data["title"]]) == 1
+    other = client.post(f"/subjects/{nb['other_sid']}/notes", headers=nb["h"], json=data).json()
+    assert other["id"] != note_id and other["content"] == "First"
+    data["request_id"] = str(uuid.uuid4())
+    assert client.post(url, headers=nb["h"], json=data).json()["id"] != note_id
+
+
+def test_autosave_allows_title_only_notes_and_clearing_the_body(nb):
+    base = f"/subjects/{nb['sid']}/notes"
+    created = client.post(base, json={"title": "Lecture notes", "content": ""}, headers=nb["h"])
+    assert created.status_code == 200
+    assert created.json()["content"] == ""
+    url = f"{base}/{nb['note']}"
+    assert client.put(url, json={"content": ""}, headers=nb["h"]).status_code == 200
+    assert client.get(url, headers=nb["h"]).json()["content"] == ""
+    assert client.put(url, json={"title": "  "}, headers=nb["h"]).status_code == 422
+
+
 # --- Retry only replaces an assistant turn of the same conversation -------------------------
 
 def test_retry_never_deletes_a_user_message(nb):
@@ -178,3 +205,74 @@ def test_oversized_page_stops_downloading_at_the_limit(monkeypatch):
     with pytest.raises(ValueError, match="5 MB"):
         parsers.fetch_and_parse_url("https://example.org/huge")
     assert pulled["n"] <= 6
+
+
+def test_clear_is_scoped_atomic_and_independent_of_question_limits(nb):
+    from db.notebook_store import save_message
+
+    uid = client.get("/auth/me", headers=nb["h"]).json()["id"]
+    url = f"/subjects/{nb['sid']}/conversations/{nb['conv']}/messages"
+    for i in range(20):
+        save_message(user_id=uid, conversation_id=nb["conv"], role="user" if i % 2 == 0 else "assistant", content=str(i))
+    ids = [m["id"] for m in client.get(url, headers=nb["h"]).json()]
+    # No partial removal when a stale selection names a missing message.
+    assert client.delete(url, headers=nb["h"], params={"message_ids": [ids[0], str(uuid.uuid4())]}).status_code == 409
+    assert client.delete(url.replace(nb["sid"], nb["other_sid"]), headers=nb["h"]).status_code == 404
+    assert [m["id"] for m in client.get(url, headers=nb["h"]).json()] == ids
+    assert client.delete(url, headers=nb["h"], params={"message_ids": ids[2:4]}).json() == {"deleted": 2}
+    assert [m["id"] for m in client.get(url, headers=nb["h"]).json()] == ids[:2] + ids[4:]
+    assert client.delete(url, headers=nb["h"]).json() == {"deleted": 18}
+    assert client.get(url, headers=nb["h"]).json() == []
+    assert client.post(url, json={"question": "Still available?"}, headers=nb["h"]).status_code == 200
+
+
+def test_failed_or_late_replacement_cannot_destroy_a_turn(nb):
+    from db.notebook_store import TurnChangedError, save_message
+
+    uid = client.get("/auth/me", headers=nb["h"]).json()["id"]
+    url = f"/subjects/{nb['sid']}/conversations/{nb['conv']}/messages"
+    base = {"user_id": uid, "conversation_id": nb["conv"]}
+    q = save_message(**base, role="user", content="What are heaps?")
+    old = save_message(**base, role="assistant", content="Original answer", reply_to_id=q["id"])
+    retry = {**base, "role": "assistant", "reply_to_id": q["id"], "replace_message_id": old["id"]}
+    # JSON serialization fails after the old answer has been deleted in the transaction.
+    with pytest.raises(TypeError):
+        save_message(**retry, content="Bad metadata", citations=[{"file": object()}])
+    assert client.get(url, headers=nb["h"]).json() == [q, old]
+    new = save_message(**retry, content="Updated answer")
+    assert new["created_at"] == old["created_at"]
+    with pytest.raises(TurnChangedError):
+        save_message(**retry, content="Stale retry")
+    assert client.get(url, headers=nb["h"]).json() == [q, new]
+    assert client.delete(url, headers=nb["h"]).status_code == 200
+    with pytest.raises(TurnChangedError):
+        save_message(**base, role="assistant", content="Late response", reply_to_id=q["id"])
+    stale = client.post(url, headers=nb["h"], json={
+        "question": q["content"], "selected_source_ids": [nb["src"]],
+        "is_retry": True, "retry_message_id": new["id"],
+    })
+    assert stale.status_code == 409
+    assert client.get(url, headers=nb["h"]).json() == []
+
+
+def test_old_answer_survives_unavailable_provider_and_mismatched_retries(nb, monkeypatch):
+    import answering.notebook_answer as notebook
+    from answering.llm import LLMServiceError
+    from db.notebook_store import save_message
+
+    class Offline:
+        def generate(self, system, user):
+            raise LLMServiceError("quota", "provider diagnostic")
+
+    monkeypatch.setattr(notebook, "get_llm_client", lambda: Offline())
+    uid = client.get("/auth/me", headers=nb["h"]).json()["id"]
+    url = f"/subjects/{nb['sid']}/conversations/{nb['conv']}/messages"
+    base = {"user_id": uid, "conversation_id": nb["conv"]}
+    q = save_message(**base, role="user", content="What are heaps?")
+    old = save_message(**base, role="assistant", content="Original answer")
+    retry = {"question": q["content"], "selected_source_ids": [nb["src"]], "is_retry": True, "retry_message_id": old["id"]}
+    for payload in [retry, {**retry, "question": "Other question"}, {**retry, "selected_source_ids": []}]:
+        response = client.post(url, headers=nb["h"], json=payload)
+        assert response.status_code == 409
+        assert "provider diagnostic" not in response.text
+        assert client.get(url, headers=nb["h"]).json() == [q, old]

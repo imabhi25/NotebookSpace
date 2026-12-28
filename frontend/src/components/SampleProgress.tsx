@@ -27,7 +27,8 @@ interface SampleProgressProps {
 /** What the sample notebook is really doing, step by step, instead of a generic spinner. */
 export const SampleProgress: React.FC<SampleProgressProps> = ({ state, onDismiss, onRetry }) => {
   const [now, setNow] = useState(() => Date.now());
-  const ref = useModalFocus<HTMLDivElement>(true, state.error ? onDismiss : undefined);
+  const canDismiss = state.error || state.step === 1;
+  const ref = useModalFocus<HTMLDivElement>(true, canDismiss ? onDismiss : undefined);
   useEffect(() => {
     if (state.error) return;
     const id = setInterval(() => setNow(Date.now()), 250);
@@ -51,7 +52,7 @@ export const SampleProgress: React.FC<SampleProgressProps> = ({ state, onDismiss
     <div className="modal-backdrop sample-progress-backdrop">
       <div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="sample-progress-title" className="sample-progress" data-testid="sample-progress">
         <h2 id="sample-progress-title" className="sample-progress-title">Setting up the sample notebook</h2>
-        <p className="sample-progress-sub">A free-tier backend sleeps when idle, so the first request can take about 30 seconds.</p>
+        <p className="sample-progress-sub">The server sleeps when idle. Starting it can take about a minute.</p>
         <ol className="sample-progress-steps">
           {SAMPLE_STEPS.map((label, i) => {
             const s = status(i);
@@ -67,6 +68,9 @@ export const SampleProgress: React.FC<SampleProgressProps> = ({ state, onDismiss
         <div className="sr-only" role="status" aria-live="polite">
           {state.error ? `Failed: ${state.error}` : state.step > 0 && state.step <= SAMPLE_STEPS.length ? `Step ${state.step} of ${SAMPLE_STEPS.length}: ${SAMPLE_STEPS[state.step - 1]}` : ''}
         </div>
+        {state.step === 1 && !state.error && (
+          <button type="button" className="btn btn-secondary" onClick={onDismiss}>Cancel</button>
+        )}
         {state.error && (
           <div className="sample-progress-error" role="alert">
             <p>{state.error}</p>

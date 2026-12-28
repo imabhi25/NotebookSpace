@@ -1,4 +1,5 @@
 import { cancelPrefetch, schedulePrefetch } from '../prefetch';
+import { hasTemporarySession } from '../api';
 import { BackendStatus } from './BackendStatus';
 import { useModalFocus } from '../useModalFocus';
 import { ReferenceIcon } from './ReferenceIcon';
@@ -13,6 +14,8 @@ import { BrandLogo } from './BrandLogo';
 export interface DashboardViewProps {
   subjects: Subject[];
   loading: boolean;
+  loadError?: string | null;
+  onRetryLoad?: () => void;
   activeSubjectId?: string;
   currentUser?: User | null;
   onOpenSubject: (subjectId: string) => void;
@@ -21,7 +24,7 @@ export interface DashboardViewProps {
   onArchiveSubject: (subjectId: string) => Promise<void>;
   onRestoreSubject: (subjectId: string) => Promise<void>;
   onDeleteSubject: (subjectId: string) => Promise<void>;
-  onCreateSampleSubject?: () => Promise<void>;
+  onCreateSampleSubject?: (replaceId?: string) => Promise<void>;
   onResetWorkspace?: () => Promise<void>;
   isMobileSidebarOpen?: boolean;
   onSetMobileSidebarOpen?: (open: boolean) => void;
@@ -32,6 +35,8 @@ export interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   subjects,
   loading,
+  loadError,
+  onRetryLoad,
   activeSubjectId,
   currentUser,
   onOpenSubject,
@@ -95,7 +100,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return false;
   });
 
+  const temporary = hasTemporarySession();
+  const [temporaryDismissed, setTemporaryDismissed] = useState(false);
   const handleDismissBanner = () => {
+    if (temporary) {
+      setTemporaryDismissed(true);
+      return;
+    }
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem('notebookspace_privacy_dismissed', 'true');
@@ -237,14 +248,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   // The sample notebook is recreated from scratch (stale 1-source copies become the 2-source conflict demo).
-  const isSampleNotebook = (s: Subject) => /\(Sample\)\s*$/.test(s.name);
+  const isSampleNotebook = (s: Subject) => s.name === 'CS 401: Systems Programming (Sample)' && s.course_code === 'CS 401';
   const [resettingSampleId, setResettingSampleId] = useState<string | null>(null);
   const handleResetSample = async (s: Subject) => {
     if (!onCreateSampleSubject || resettingSampleId) return;
+    if (!window.confirm('Reset the sample notebook? This replaces all its sources, chats and notes with a fresh copy.')) return;
     setResettingSampleId(s.id);
     try {
-      await onDeleteSubject(s.id);
-      await onCreateSampleSubject();
+      await onCreateSampleSubject(s.id);
     } catch (err: any) {
       alert(err?.message || 'Failed to reset the sample notebook.');
     } finally {
@@ -376,7 +387,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setMenuOpenSubjectId(null);
-                                if (window.confirm('Reset the sample notebook? Its sources, chats and notes are replaced with a fresh copy.')) void handleResetSample(s);
+                                void handleResetSample(s);
                               }}
                             >
                               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -418,19 +429,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  const privacyBanner = !isPrivacyBannerDismissed && (
+  const privacyBanner = !(temporary ? temporaryDismissed : isPrivacyBannerDismissed) && (
           <div
             className="guest-workspace-notice guest-workspace-notice-slim"
             data-testid="guest-workspace-banner"
+            role={temporary ? 'status' : undefined}
           >
             <div className="guest-workspace-notice-content">
               <svg className="privacy-lock-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
                 <path d="M7 11V7a5 5 0 0 1 10 0v4" />
               </svg>
-              <span className="guest-workspace-notice-title">Private Browser Workspace:</span>
+              <span className="guest-workspace-notice-title">
+                {temporary ? 'Temporary workspace' : 'Private Browser Workspace'}
+              </span>
               <span className="guest-workspace-notice-text">
-                Your course notebooks, uploaded materials, and saved notes are private to this browser session and persist across reloads. No sign-in required.
+                {temporary
+                  ? 'Browser storage is unavailable. Reloading or closing this tab will end access to this workspace. Copy any notes you need first.'
+                  : 'Your notebooks are private to this browser session. Keep site data enabled to reopen them. No sign-in required.'}
               </span>
             </div>
             <button
@@ -811,7 +827,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 />
               </div>
 
-              {loading ? (
+              {loadError ? (
+                <div className="dashboard-empty-state" role="alert">
+                  <p>{loadError}</p>
+                  <button type="button" className="btn btn-primary" onClick={onRetryLoad}>Try again</button>
+                </div>
+              ) : loading ? (
                 <div className="notebook-grid" role="status" aria-busy="true">
                   <span className="sr-only">Loading notebooks...</span>
                   {[0, 1, 2].map((i) => (

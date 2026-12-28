@@ -9,7 +9,6 @@ import pytest
 pytest.importorskip("psycopg")
 
 import answering.notebook_answer as na  # noqa: E402
-import db.notebook_store as store  # noqa: E402
 from answering.llm import FakeLLMClient  # noqa: E402
 
 CHUNK = {
@@ -35,8 +34,7 @@ def env(monkeypatch):
     monkeypatch.setattr(na, "save_message", fake_save)
     monkeypatch.setattr(na, "search_scoped", fake_search)
     monkeypatch.setattr(na, "get_messages_for_conversation", lambda **kw: list(state["messages"]))
-    monkeypatch.setattr(na, "get_sources_for_subject", lambda **kw: [])
-    monkeypatch.setattr(store, "delete_message", lambda **kw: True)
+    monkeypatch.setattr(na, "get_sources_for_subject", lambda **kw: [{"id": "src-1", "version": 1, "status": "ready"}])
     return state
 
 
@@ -60,6 +58,33 @@ def test_untagged_grounded_answer_gets_top_passage_as_citation(env):
     res = ask("explain the second one", reply)
     assert res["abstained"] is False
     assert res["citations"][0]["source_id"] == "src-1" and res["citations"][0]["page"] == 2
+
+
+def test_bad_page_values_do_not_hide_a_valid_inline_citation(env):
+    reply = json.dumps({
+        "supported": False, "answer": "See the second law [notes.pdf p.2].",
+        "citations": [None, {"page": None}, {"file": "notes.pdf", "page": "unknown"},
+                      {"file": "notes.pdf", "page": 2.8}],
+    })
+    result = ask("why", reply)
+    assert [(c["source_id"], c["page"]) for c in result["citations"]] == [("src-1", 2)]
+
+
+def test_wrong_answer_type_is_repaired_or_rejected_instead_of_printing_json(env):
+    malformed = '{"answer":null,"citations":null}'
+    repaired = ask("why", [malformed, '{"answer":"A valid answer.","supported":false}'])
+    assert repaired["content"] == "A valid answer."
+    rejected = ask("a different question", [malformed, malformed])
+    assert rejected["abstain_reason"] == "bad_output"
+    assert "null" not in rejected["content"]
+
+
+def test_missing_provider_settings_leave_a_retryable_turn(env, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "not-a-provider")
+    result = na.answer_notebook_question("why", "c1", "u1", "s1", ["src-1"])
+    assert result["abstain_reason"] == "generation_failed"
+    assert "configuration" in result["content"]
+    assert "not-a-provider" not in result["content"]
 
 
 def test_general_explanation_is_kept_without_citations(env):
@@ -98,6 +123,9 @@ def test_retry_replaces_the_turn_in_place(env):
     ask("Q1", reply, is_retry=True, retry_message_id="a0")
     assistant = [m for m in env["saved"] if m["role"] == "assistant"][-1]
     assert assistant["created_at"] == "2026-01-01T00:00:01+00:00"
+    assert assistant["replace_message_id"] == "a0"
+    assert assistant["reply_to_id"] == "u0"
+    assert env["retrieval_queries"] == ["Q1"]
 
 
 def test_conceptual_question_with_c_sources_does_not_abstain(monkeypatch, env):
@@ -211,7 +239,31 @@ def test_meta_query_show_more_pdf_content_does_not_abstain(monkeypatch, env):
     assert res["citations"][0]["file"] == "syllabus.pdf"
 
 
-def test_meta_query_fallback_when_llm_returns_not_found(monkeypatch, env):
+@pytest.mark.parametrize("question", [
+    "What percentage is the midterm exam worth?",
+    "What does the announcement say about the midterm grade?",
+    "What else counts toward my midterm grade?",
+])
+def test_related_passage_is_not_an_answer_to_a_missing_fact(monkeypatch, env, question):
+    # Only the relocation notice is selected. It has a high retrieval score but no grade.
+    announcement = dict(
+        CHUNK, text="The midterm exam has moved to Lecture Hall G.",
+        matched_terms=["midterm", "exam"], similarity_score=0.92,
+    )
+    monkeypatch.setattr(na, "search_scoped", lambda **kw: [announcement])
+    missing = json.dumps({"supported": False, "answer": "NOT_FOUND", "citations": []})
+    result = ask(question, [missing, missing])
+    assert result["abstained"] and result["abstain_reason"] == "not_found"
+    assert not result.get("citations")
+    assert "Lecture Hall" not in result["content"]
+
+
+@pytest.mark.parametrize("question", [
+    "Summarize this file",
+    "Summarise this file",
+    "What does this document cover?",
+])
+def test_meta_query_fallback_when_llm_returns_not_found(monkeypatch, env, question):
     syllabus_chunk = {
         "id": 21, "source_id": "src-syl", "file": "syllabus.pdf", "file_name": "syllabus.pdf",
         "title": "syllabus.pdf", "page": 2, "page_number": 2,
@@ -225,10 +277,40 @@ def test_meta_query_fallback_when_llm_returns_not_found(monkeypatch, env):
         json.dumps({"supported": False, "answer": "NOT_FOUND", "citations": []}),
         json.dumps({"supported": False, "answer": "NOT_FOUND", "citations": []}),
     ]
-    res = ask("Summarize this file", replies)
+    res = ask(question, replies)
     assert res["abstained"] is False
     assert "Grading Breakdown" in res["content"]
     assert len(res["citations"]) >= 1
     assert res["citations"][0]["file"] == "syllabus.pdf"
 
 
+
+
+def test_followup_cannot_use_an_older_source_version_or_its_answer(env, monkeypatch):
+    old = dict(CHUNK, id=42, text="Obsolete policy", source_version=1)
+    env["messages"] = [
+        {"id": "u0", "role": "user", "content": "What is the policy?"},
+        {"id": "a0", "role": "assistant", "content": "Obsolete answer", "retrieved": [old],
+         "source_versions": {"src-1": 1}},
+    ]
+    monkeypatch.setattr(na, "get_sources_for_subject", lambda **kw: [{"id": "src-1", "version": 2, "status": "ready"}])
+    monkeypatch.setattr(na, "search_scoped", lambda **kw: [dict(CHUNK, source_version=2)])
+    prompts = []
+
+    class Capture:
+        def generate(self, system, user):
+            from answering.llm import LLMResponse
+            prompts.append(user)
+            return LLMResponse('{"supported":true,"answer":"Current text","citations":[]}', 1, 1, 0.1)
+
+    answer = na.answer_notebook_question("Why?", "c1", "u1", "s1", ["src-1"], llm_client=Capture())
+    assert prompts and "Obsolete" not in prompts[0]
+    assert answer["source_versions"] == {"src-1": 2}
+    assert [chunk["id"] for chunk in answer["retrieved"]] == [1]
+
+
+def test_non_ready_and_missing_sources_never_reach_the_model(env, monkeypatch):
+    monkeypatch.setattr(na, "get_sources_for_subject", lambda **kw: [{"id": "src-1", "version": 2, "status": "failed"}])
+    result = na.answer_notebook_question("Explain", "c1", "u1", "s1", ["src-1", "missing"])
+    assert result["abstain_reason"] == "no_sources_selected"
+    assert not env["retrieval_queries"]

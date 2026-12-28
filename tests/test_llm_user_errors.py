@@ -7,6 +7,38 @@ from answering.llm import GeminiLLMClient, LLMResponse, LLMServiceError
 from answering.notebook_answer import answer_notebook_question
 
 
+@pytest.mark.parametrize("payload", [None, {}, {"candidates": []}, {"candidates": [{"content": None}]}])
+def test_empty_provider_response_is_a_retryable_failure(tmp_path, payload):
+    client = GeminiLLMClient(api_key="test", cache_dir=tmp_path)
+    with patch("httpx.Client.post", return_value=httpx.Response(200, json=payload)):
+        with pytest.raises(LLMServiceError) as exc:
+            client.generate("system", "question")
+    assert exc.value.category == "unavailable"
+
+
+def test_provider_returns_only_public_answer_text_even_with_missing_usage(tmp_path):
+    client = GeminiLLMClient(api_key="test", cache_dir=tmp_path)
+    parts = [{"text": "internal", "thought": True}, None, {"text": "The answer"}]
+    response = httpx.Response(200, json={"candidates": [{"content": {"parts": parts}}], "usageMetadata": None})
+    with patch("httpx.Client.post", return_value=response):
+        reply = client.generate("system", "question")
+    assert reply.text == "The answer"
+    assert reply.input_tokens == reply.output_tokens == 0
+
+
+def test_public_demo_returns_a_safe_retryable_error_on_provider_failure(monkeypatch):
+    from fastapi.testclient import TestClient
+    import api.main as main
+
+    def offline(**kwargs):
+        raise LLMServiceError("quota", "private detail")
+
+    monkeypatch.setattr(main, "answer_question", offline)
+    response = TestClient(main.app).post("/ask", json={"question": "When is the exam?"})
+    assert response.status_code == 503
+    assert "usage limit" in response.json()["detail"] and "private detail" not in response.text
+
+
 @pytest.mark.parametrize('status, body, category', [
     (402, {'error': {'status': 'RESOURCE_EXHAUSTED', 'message': 'credits depleted'}}, 'quota'),
     (400, {'error': {'status': 'INVALID_ARGUMENT', 'message': 'bad key'}}, 'configuration'),
@@ -28,7 +60,7 @@ def test_generation_failure_is_safe_and_retryable(monkeypatch, on_retry):
     import answering.notebook_answer as notebook
 
     monkeypatch.setattr(notebook, 'get_messages_for_conversation', lambda **kwargs: [])
-    monkeypatch.setattr(notebook, 'get_sources_for_subject', lambda **kwargs: [{'id': 'source', 'version': 1}])
+    monkeypatch.setattr(notebook, 'get_sources_for_subject', lambda **kwargs: [{'id': 'source', 'version': 1, 'status': 'ready'}])
     monkeypatch.setattr(notebook, 'search_scoped', lambda **kwargs: [{'score': 0.9, 'text': 'Relevant text', 'file': 'test.pdf', 'page': 1}])
     monkeypatch.setattr(notebook, 'save_message', lambda **kwargs: kwargs)
 
@@ -71,7 +103,7 @@ def test_transient_error_never_uses_more_than_two_requests(tmp_path):
 def test_question_budget_includes_json_repair(monkeypatch, tmp_path):
     import answering.notebook_answer as notebook
     monkeypatch.setattr(notebook, 'get_messages_for_conversation', lambda **kwargs: [])
-    monkeypatch.setattr(notebook, 'get_sources_for_subject', lambda **kwargs: [{'id': 'source', 'version': 1}])
+    monkeypatch.setattr(notebook, 'get_sources_for_subject', lambda **kwargs: [{'id': 'source', 'version': 1, 'status': 'ready'}])
     monkeypatch.setattr(notebook, 'search_scoped', lambda **kwargs: [{'score': 0.9, 'text': 'Relevant text', 'file': 'test.pdf', 'page': 1}])
     monkeypatch.setattr(notebook, 'save_message', lambda **kwargs: kwargs)
     llm = GeminiLLMClient(api_key='test', cache_dir=tmp_path)
@@ -83,11 +115,13 @@ def test_question_budget_includes_json_repair(monkeypatch, tmp_path):
     assert result['abstained'] is False
 
 
-def test_retry_deletion_failure_is_not_silently_ignored(monkeypatch):
+def test_retry_storage_failure_is_not_silently_ignored(monkeypatch):
     import answering.notebook_answer as notebook
-    import db.notebook_store as store
-    # The retry first reads the thread to find the message it replaces; this test is about the delete that follows.
-    monkeypatch.setattr(notebook, 'get_messages_for_conversation', lambda **kwargs: [])
-    monkeypatch.setattr(store, 'delete_message', lambda **kwargs: (_ for _ in ()).throw(RuntimeError('database unavailable')))
+    history = [
+        {"id": "u", "role": "user", "content": "A question?"},
+        {"id": "message", "role": "assistant", "created_at": "2026-01-02T10:00:00Z", "abstained": True},
+    ]
+    monkeypatch.setattr(notebook, 'get_messages_for_conversation', lambda **kwargs: history)
+    monkeypatch.setattr(notebook, 'save_message', lambda **kwargs: (_ for _ in ()).throw(RuntimeError('database unavailable')))
     with pytest.raises(RuntimeError, match='database unavailable'):
-        answer_notebook_question('A question?', 'conversation', 'user', 'subject', ['source'], is_retry=True, retry_message_id='message')
+        answer_notebook_question('A question?', 'conversation', 'user', 'subject', [], is_retry=True, retry_message_id='message')

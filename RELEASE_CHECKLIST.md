@@ -5,7 +5,7 @@
 - **Target Architecture**:
   - Database: Neon Serverless PostgreSQL (with `pgvector` extension)
   - Backend: Render Web Service (FastAPI running on Python 3.12)
-  - Frontend: Netlify Static Site (React 18 + TypeScript + Vite)
+  - React 18, TypeScript and Vite on Vercel or Netlify
 
 - **Render Backend Configuration (`render.yaml`)**:
   - Build command installs dependencies and pre-caches the FastEmbed ONNX embedding model:
@@ -14,14 +14,17 @@
     `uvicorn api.main:app --host 0.0.0.0 --port $PORT`
   - Declared environment variables: `FASTEMBED_CACHE_PATH`, `DATABASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `ALLOWED_ORIGINS`, `DEMO_MODE`, `DEMO_ASK_PER_MINUTE`.
 
-- **Netlify Frontend Configuration (`netlify.toml` and `frontend/public/_redirects`)**:
-  - `netlify.toml` specifies build parameters (`base = "frontend"`, `publish = "dist"`, `command = "npm run build"`), build environment (`NODE_VERSION = "20"`), and SPA rewrites (`/* -> /index.html 200`).
-  - `frontend/public/_redirects` contains `/* /index.html 200` and is copied by Vite into `dist/_redirects` during build.
-  - `.netlify/` local CLI and cache directory is explicitly ignored in `.gitignore`.
+- **Frontend build and routing**
+  - Build from `frontend/` with Node.js 24, `npm ci` and `npm run build`. Publish `dist/`.
+  - On Vercel, `frontend/vercel.json` sets security headers and routes `/api/*` to Render before the single-page app fallback.
+  - Netlify uses `netlify.toml` for the build. Vite copies `frontend/public/_redirects` to `dist/_redirects` with the API rule first.
+  - Deploy the API first so that sample replacement, note retries and bulk conversation deletion are available to the new client.
 
 ---
 
 ## 2. Public-Demo Guardrails Verification
+
+The shared demo uses `/ask` and `/upload`. A guest notebook has its own materials and subject-scoped endpoints. Check the two flows separately.
 
 - **Backend Enforcement (`DEMO_MODE=true`)**:
   - `POST /upload`: Returns HTTP 403 Forbidden with message "Upload is disabled in demo mode."
@@ -31,9 +34,9 @@
   - Upload PDF controls in the sidebar are disabled and labelled "Upload disabled in the public demo".
   - Informational note displayed: "Public demo: sample documents, questions are rate-limited".
   - Header displays a "Public demo" indicator badge.
-- **CORS and Origin Configuration**:
-  - Backend restricts CORS to `allowed_origins` (defaults to local development, extended via `ALLOWED_ORIGINS` environment variable). In production, this must match the public Netlify frontend URL (e.g. `https://<site-name>.netlify.app`).
-  - Frontend routes all API requests through `VITE_API_BASE_URL`, which must point to the public Render backend URL (e.g. `https://<service-name>.onrender.com`).
+- **Origins**
+  - Leave `VITE_API_BASE_URL` unset in production to use the same-origin `/api` proxy. If you run your own API, change the proxy destination before deploying.
+  - For direct browser requests to a different origin, add the frontend origin to `ALLOWED_ORIGINS` on the API and allow the API in the frontend's `connect-src` policy.
 - **Secret Isolation**:
   - `LLM_API_KEY` is loaded and accessed exclusively on the backend in `answering/llm.py`. Zero API keys or sensitive variables are referenced in frontend source code or prefixed with `VITE_`.
 
@@ -86,16 +89,16 @@
 
 ---
 
-## 5. Concrete Release Blockers
+## 5. Historical Release Notes
+
+These findings describe the original release review. Recheck the evaluation report and repository history before acting on them.
 
 1. **Baseline Evaluation Incomplete**: 14 of 60 questions evaluated. The run is paused awaiting the upstream Gemini free-tier quota reset at `2026-10-11T00:00:00Z`. The final evaluation report cannot be completed until all 60 questions have final recorded outcomes.
 2. **University Email Metadata in Git History**: 17 commits contain `<OLD_UNIVERSITY_EMAIL>` in author/committer metadata and require rewrite across all public branches/tags via `git-filter-repo`.
-3. **Cloud Infrastructure Provisioning**: Neon PostgreSQL database, Render backend web service, and Netlify static site project must be created and linked.
-4. **CORS and Base URL Binding**: `ALLOWED_ORIGINS` on Render and `VITE_API_BASE_URL` on Netlify must be populated with production deployment domain names.
 
 ---
 
-## 6. Required Environment Variables (Names Only)
+## 6. Environment Variables
 
 ### Backend (Render Web Service)
 - `DATABASE_URL`
@@ -106,9 +109,9 @@
 - `DEMO_ASK_PER_MINUTE`
 - `FASTEMBED_CACHE_PATH`
 
-### Frontend (Netlify Site)
-- `VITE_API_BASE_URL`
-- `VITE_DEMO_MODE`
+### Frontend (Vercel or Netlify)
+- `VITE_API_BASE_URL` is an optional override for direct API access.
+- `VITE_DEMO_MODE` enables demo presentation.
 
 ---
 
@@ -135,23 +138,20 @@
   - `DATABASE_URL`: Connection string from Neon.
   - `LLM_API_KEY`: Google Gemini API key.
   - `LLM_MODEL`: `gemini-3.5-flash` (or configured client model).
-  - `ALLOWED_ORIGINS`: Production Netlify site URL (e.g. `https://<site-name>.netlify.app`).
+  - Set `ALLOWED_ORIGINS` to the frontend origins that need direct cross-origin access.
   - `DEMO_MODE`: `true`
   - `DEMO_ASK_PER_MINUTE`: `10`
   - `FASTEMBED_CACHE_PATH`: `.cache/fastembed`
 
-### 3. Frontend (Netlify)
-- **Base Directory**: `frontend`
-- **Build Command**: `npm run build`
-- **Publish Directory**: `dist` (relative to base directory `frontend`, resolves to `frontend/dist`)
-- **Environment Variables**:
-  - `NODE_VERSION`: `20`
-  - `VITE_API_BASE_URL`: URL of the deployed Render backend service (e.g. `https://<service-name>.onrender.com`).
-  - `VITE_DEMO_MODE`: `true`
-- **Redirects**: Handled by `netlify.toml` and `frontend/public/_redirects` (`/* -> /index.html 200`).
+### 3. Frontend (Vercel or Netlify)
+- Select Node.js 24 and the build settings in section 1. Keep API keys and database credentials on the server.
+- For the public demo, set `VITE_DEMO_MODE=true`. Keep the default `/api` routing unless you have configured direct browser access.
 
 ### 4. End-to-End Verification
-- **Health Check**: `GET https://<service-name>.onrender.com/health` returns `{"status": "ok"}`.
+- Check `GET /api/health` from the frontend origin. Expect JSON with `status` equal to `ok`. Check that `database` and `embedding` reach `ready` after startup.
+- On an isolated test database, run the [Chromium guest journey](README.md#tests) with the test provider and verify the sample, source selection, note recovery, citations and guest isolation.
+
+### 5. Shared Demo Verification
 - **Demo Upload Guardrail**: `POST https://<service-name>.onrender.com/upload` returns HTTP 403 Forbidden.
 - **Demo Rate Limiting**: Exceeding 10 questions/minute from an IP returns HTTP 429 Too Many Requests.
 - **Frontend Verification**:

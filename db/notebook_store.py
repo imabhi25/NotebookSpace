@@ -1,9 +1,10 @@
+from contextlib import contextmanager
 import json
 import logging
 import re
-from typing import Any, Sequence
-from uuid import UUID
-from db.connection import get_connection
+from typing import Any, Iterator, Sequence
+from uuid import UUID, uuid4, uuid5
+from db.connection import get_connection, transaction
 from db.fuzzy import fuzzy_term_in_text
 from ingestion.chunker import Chunk
 
@@ -116,6 +117,15 @@ def delete_session(token: str, db_url: str | None = None) -> None:
 # ============================================================================
 # SUBJECT (NOTEBOOK) OPERATIONS
 # ============================================================================
+
+@contextmanager
+def subject_creation(user_id: str | UUID) -> Iterator[int]:
+    """Serialize the capacity check and creation for this workspace only."""
+    with transaction() as conn:
+        conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (str(user_id),))
+        row = conn.execute("SELECT count(*) FROM subjects WHERE user_id = %s", (str(user_id),)).fetchone()
+        yield row[0]
+
 
 def create_subject(
     user_id: str | UUID,
@@ -366,6 +376,22 @@ def delete_subject(
 # SOURCE MANAGEMENT OPERATIONS
 # ============================================================================
 
+@contextmanager
+def source_allocation(user_id: str, subject_id: str) -> Iterator[int | None]:
+    """Count active slots under the notebook lock. Release it before parsing or fetching."""
+    with transaction() as conn:
+        subject = conn.execute(
+            "SELECT id FROM subjects WHERE user_id = %s AND id = %s FOR UPDATE", (user_id, subject_id)
+        ).fetchone()
+        if not subject:
+            yield None
+            return
+        count = conn.execute(
+            "SELECT count(*) FROM sources WHERE subject_id = %s AND status != 'failed'", (subject_id,)
+        ).fetchone()
+        yield count[0]
+
+
 def create_source(
     user_id: str | UUID,
     subject_id: str | UUID,
@@ -447,6 +473,7 @@ def check_duplicate_source(
             query = """
                 SELECT id, title, file_name, status FROM sources
                 WHERE subject_id = %s AND user_id = %s
+                  AND status != 'failed'
                   AND (LOWER(file_name) = LOWER(%s) OR (file_hash IS NOT NULL AND file_hash = %s))
             """
             params: list[Any] = [str(subject_id), str(user_id), file_name.strip(), file_hash]
@@ -631,6 +658,8 @@ def update_source_status(
                 if source_type is not None:
                     updates.append("source_type = %s")
                     params.append(source_type)
+                    if source_type != "url":
+                        updates.append("source_url = NULL")
 
                 params.append(str(source_id))
                 query = f"UPDATE sources SET {', '.join(updates)} WHERE id = %s;"
@@ -753,6 +782,7 @@ def get_source_passages(
                 FROM chunks c
                 JOIN sources s ON c.source_id = s.id
                 WHERE c.source_id = %s AND c.user_id = %s
+                  AND s.status = 'ready' AND c.source_version = s.version
             """
             params: list[Any] = [str(source_id), str(user_id)]
             if page_number is not None:
@@ -806,16 +836,18 @@ def extract_key_terms(query: str) -> list[str]:
 
 def is_meta_query(query: str) -> bool:
     """Detect queries asking for document summaries, overview, or more content."""
-    q_lower = query.lower().strip()
+    q_lower = query.lower().strip().rstrip("?.!").strip()
+    material = r"(?:document|pdf|file|source|syllabus|announcement|material|paper|notes)"
     patterns = [
         r'\bshow\s+(?:me\s+)?(?:more|all|rest|content)\b',
         r'\bmore\s+(?:pdf\s+)?content\b',
-        r'\bsummariz[e|ing]\b',
+        r'\bsummari[zs](?:e|ing)\b',
         r'\bsummary\b',
         r'\boverview\b',
-        r'\bwhat\s+(?:else\s+)?(?:does|is|are)\s+(?:this|the)?\s*(?:document|pdf|file|source|syllabus|announcement|material|paper|notes)?\s*(?:cover|contain|say|about|discuss)\b',
-        r'\bwhat\s+is\s+in\b',
-        r'\bwhat\s+else\b',
+        # "What does it say about my grade?" asks for a fact, not a general summary.
+        rf'\bwhat\s+(?:else\s+)?(?:does|is|are)\s+(?:(?:this|the|my|it)\s+)?(?:{material}\s+)?(?:cover|contain|say|about|discuss)$',
+        rf'\bwhat\s+is\s+in\s+(?:this|the|my)(?:\s+{material})?$',
+        r'\bwhat\s+else$',
         r'\bshow\s+(?:me\s+)?the\s+rest\b',
         r'\bexplain\s+(?:this|the)\s+(?:file|document|pdf|syllabus|paper)\b',
         r'\btable\s+of\s+contents\b',
@@ -1233,6 +1265,30 @@ def delete_conversation(
                 return cur.rowcount > 0
 
 
+class TurnChangedError(Exception):
+    """The question or answer changed while a reply was being generated."""
+
+
+def clear_conversation_messages(
+    user_id: str | UUID, subject_id: str | UUID, conversation_id: str | UUID,
+    message_ids: list[str] | None = None, db_url: str | None = None,
+) -> int:
+    """Remove a turn or clear a single owned chat, leaving the conversation itself intact."""
+    with get_connection(db_url) as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            DELETE FROM messages m USING conversations c
+            WHERE c.id = m.conversation_id AND c.user_id = m.user_id
+              AND c.id = %s AND c.user_id = %s AND c.subject_id = %s
+              AND (%s OR m.id = ANY(%s::uuid[]));
+            """,
+            (str(conversation_id), str(user_id), str(subject_id), message_ids is None, message_ids or []),
+        )
+        if message_ids is not None and cur.rowcount != len(set(message_ids)):
+            raise TurnChangedError
+        return cur.rowcount
+
+
 def delete_message(
     user_id: str | UUID,
     message_id: str | UUID,
@@ -1277,11 +1333,47 @@ def save_message(
     latency: float = 0.0,
     db_url: str | None = None,
     created_at: str | None = None,
+    replace_message_id: str | None = None,
+    reply_to_id: str | None = None,
 ) -> dict[str, Any]:
-    """Insert a message. `created_at` (ISO timestamp) lets a retried answer take its predecessor's place."""
+    """Store an answer and retire the old one together, only while its question still exists."""
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
+                if role == "assistant" and reply_to_id:
+                    cur.execute(
+                        """SELECT created_at FROM messages
+                           WHERE user_id = %s AND conversation_id = %s AND id = %s AND role = 'user'
+                           FOR UPDATE""",
+                        (str(user_id), str(conversation_id), reply_to_id),
+                    )
+                    question = cur.fetchone()
+                    if not question:
+                        raise TurnChangedError
+                    cur.execute(
+                        """SELECT id, role, created_at FROM messages
+                           WHERE user_id = %s AND conversation_id = %s AND created_at > %s
+                           ORDER BY created_at LIMIT 1""",
+                        (str(user_id), str(conversation_id), question[0]),
+                    )
+                    following = cur.fetchone()
+                    if replace_message_id:
+                        if not following or str(following[0]) != replace_message_id or following[1] != "assistant":
+                            raise TurnChangedError
+                        cur.execute(
+                            """DELETE FROM messages
+                               WHERE id = %s AND conversation_id = %s AND user_id = %s AND role = 'assistant'""",
+                            (replace_message_id, str(conversation_id), str(user_id)),
+                        )
+                        if not cur.rowcount:
+                            raise TurnChangedError
+                        created_at = following[2]
+                    elif following:
+                        # A second tab or a stopped request can finish out of order.
+                        # Keep the answer beside its own question and never add two.
+                        if following[1] == "assistant":
+                            raise TurnChangedError
+                        created_at = question[0] + (following[2] - question[0]) / 2
                 cur.execute(
                     """
                     INSERT INTO messages (
@@ -1292,7 +1384,7 @@ def save_message(
                     VALUES (
                         %s, %s, %s, %s, %s,
                         %s::jsonb, %s::jsonb, %s, %s, %s,
-                        %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, COALESCE(%s::timestamptz, CURRENT_TIMESTAMP)
+                        %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, COALESCE(%s::timestamptz, clock_timestamp())
                     )
                     RETURNING id, conversation_id, user_id, role, content, model,
                               citations, conflicts, conflict_detected, abstained, abstain_reason,
@@ -1393,6 +1485,10 @@ def get_messages_for_conversation(
 # NOTE OPERATIONS
 # ============================================================================
 
+class NoteRemovedError(Exception):
+    """A replayed note creation raced a delete."""
+
+
 def create_note(
     user_id: str | UUID,
     subject_id: str | UUID,
@@ -1401,19 +1497,25 @@ def create_note(
     is_saved_answer: bool = False,
     citations: list[dict[str, Any]] | None = None,
     db_url: str | None = None,
+    request_id: UUID | None = None,
 ) -> dict[str, Any]:
+    # Replaying a POST after a lost response must not duplicate the draft or
+    # overwrite subsequent edits. Scope the idempotency key to this notebook.
+    note_id = uuid5(UUID(str(subject_id)), f"note:{request_id}") if request_id else uuid4()
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO notes (
-                        subject_id, user_id, title, content, is_saved_answer, citations
+                        id, subject_id, user_id, title, content, is_saved_answer, citations
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                    ON CONFLICT (id) DO NOTHING
                     RETURNING id, subject_id, user_id, title, content, is_saved_answer, citations, created_at, updated_at;
                     """,
                     (
+                        note_id,
                         str(subject_id),
                         str(user_id),
                         title.strip(),
@@ -1423,6 +1525,15 @@ def create_note(
                     ),
                 )
                 row = cur.fetchone()
+                if not row:
+                    cur.execute(
+                        """SELECT id, subject_id, user_id, title, content, is_saved_answer, citations, created_at, updated_at
+                           FROM notes WHERE id = %s AND subject_id = %s AND user_id = %s""",
+                        (note_id, str(subject_id), str(user_id)),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        raise NoteRemovedError
                 return {
                     "id": str(row[0]),
                     "subject_id": str(row[1]),

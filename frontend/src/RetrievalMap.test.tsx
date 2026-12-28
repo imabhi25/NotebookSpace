@@ -55,6 +55,22 @@ describe('RetrievalMapView', () => {
     ],
   };
 
+  it('retries failed lookups, opens passages by ID and refreshes when a source is replaced', async () => {
+    const open = vi.fn();
+    const source = { id: 'src-1', file_name: 'lecture1.pdf', title: 'Lecture 1', version: 1 } as any;
+    vi.mocked(api.getRetrievalMap)
+      .mockRejectedValueOnce(new Error('Try later'))
+      .mockResolvedValueOnce(mockResponse)
+      .mockResolvedValueOnce({ ...mockResponse, chunks: [], retrieved_chunk_ids: [] });
+    const { rerender } = render(<RetrievalMapView subjectId="sub-1" messageId="msg" sources={[source]} onSelectPassage={open} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Try later');
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Show passage and source/ }));
+    expect(open).toHaveBeenCalledWith('lecture1.pdf', 3, 'src-1');
+    rerender(<RetrievalMapView subjectId="sub-1" messageId="msg" sources={[{ ...source, version: 2 }]} onSelectPassage={open} />);
+    expect(await screen.findByTestId('retrieval-map-empty')).toHaveTextContent(/original versions/);
+  });
+
   it('renders loading state then loads and displays scatter plot, note, and scores', async () => {
     vi.mocked(api.getRetrievalMap).mockResolvedValueOnce(mockResponse);
 

@@ -47,6 +47,30 @@ beforeEach(() => {
 afterEach(() => { window.innerWidth = originalWidth; vi.restoreAllMocks(); });
 
 describe('Workspace navigation and progressive disclosure', () => {
+  it('keeps the old answer visible and offers retry again after a failed retry', async () => {
+    const retry = vi.fn().mockRejectedValue(new Error('Please try later.'));
+    render(React.cloneElement(workspace(), {
+      messages: [{ ...message, id: 'q1', role: 'user', content: 'Why does this work?' }, message],
+      onSendMessage: retry,
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry question' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Please try later.');
+    expect(screen.getByText(/Initialization establishes/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Retry question' })).toBeEnabled();
+    expect(screen.queryByTestId('retry-loading-answer')).toBeNull();
+  });
+
+  it('shows a retryable error instead of an empty library during an outage', async () => {
+    window.history.replaceState({}, '', '/');
+    vi.spyOn(api, 'ensureSession').mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ id: 'guest', email: 'Guest Workspace' });
+    vi.spyOn(api, 'getSubjects').mockResolvedValue([subject]);
+    render(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load your notebooks');
+    expect(screen.queryByTestId('create-sample-notebook-btn')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByTestId('subject-card-' + subject.id)).toBeVisible();
+  });
+
   it('opens the link and text source entry points without enabling empty chat', async () => {
     render(React.cloneElement(workspace(), { sources: [], messages: [], starterQuestions: ['A suggested question'] }));
     expect(screen.getByRole('button', { name: 'Ask Question' })).toBeDisabled();
@@ -78,15 +102,51 @@ describe('Workspace navigation and progressive disclosure', () => {
     expect(back).toHaveBeenCalledOnce();
   });
 
-  it('returns to the dashboard without reopening the first notebook', async () => {
+  const mockNotebook = () => {
     window.history.replaceState({}, '', '/subject/' + subject.id);
     vi.spyOn(api, 'ensureSession').mockResolvedValue({ id: 'guest', email: 'Guest Workspace' });
     vi.spyOn(api, 'getSubjects').mockResolvedValue([subject]);
     vi.spyOn(api, 'getSubject').mockResolvedValue(subject);
     vi.spyOn(api, 'getSources').mockResolvedValue([source]);
     vi.spyOn(api, 'getConversations').mockResolvedValue([]);
+    vi.spyOn(api, 'createConversation').mockResolvedValue({
+      id: 'chat', subject_id: subject.id, user_id: 'guest', title: 'New Conversation',
+      created_at: '2026-10-12', updated_at: '2026-10-12',
+    });
     vi.spyOn(api, 'getNotes').mockResolvedValue([]);
     vi.spyOn(api, 'getStarterQuestions').mockResolvedValue([]);
+  };
+
+  it('picks up finished imports after reopening a notebook mid-upload', async () => {
+    mockNotebook();
+    vi.mocked(api.getSources).mockResolvedValueOnce([{ ...source, status: 'processing' }]);
+    render(<App />);
+    expect(await screen.findByText('Processing...')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Ask a question about your course materials' })).toBeDisabled();
+    await waitFor(() => expect(screen.getByLabelText('Select Lecture')).toBeChecked(), { timeout: 4000 });
+    expect(screen.getByRole('textbox', { name: 'Ask a question about your course materials' })).toBeEnabled();
+    expect(api.getSources).toHaveBeenCalledTimes(2);
+  });
+
+  it('remembers a cleared selection when reopening and selects only new sources', async () => {
+    mockNotebook();
+    const { unmount } = render(<App />);
+    const selectAll = await screen.findByTestId('select-all-sources');
+    expect(selectAll).toBeChecked();
+    fireEvent.click(selectAll);
+    expect(selectAll).not.toBeChecked();
+    expect(screen.getByRole('textbox', { name: 'Ask a question about your course materials' })).toBeDisabled();
+    expect(screen.queryByRole('group', { name: 'Starter questions' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Select all ready sources' })).toBeVisible();
+    unmount();
+    vi.mocked(api.getSources).mockResolvedValue([source, { ...source, id: 'second', title: 'New file' }]);
+    render(<App />);
+    expect(await screen.findByLabelText('Select Lecture')).not.toBeChecked();
+    expect(screen.getByLabelText('Select New file')).toBeChecked();
+  });
+
+  it('returns to the dashboard without reopening the first notebook', async () => {
+    mockNotebook();
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: "Back to notebooks" }));
     await waitFor(() => expect(screen.getByRole('heading', { name: 'My notebooks' })).toBeVisible());

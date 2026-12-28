@@ -63,6 +63,8 @@ export class HealthMonitor {
   /** Begin checking. Safe to call repeatedly; it does nothing while a check is already running. */
   start(): void {
     if (this.running) return;
+    if (this.retry) clearTimeout(this.retry);
+    this.abort?.abort();
     this.running = true;
     this.startedAt = this.now();
     this.set({ phase: 'checking', elapsedMs: 0, latencyMs: null, database: undefined, embedding: undefined });
@@ -90,7 +92,8 @@ export class HealthMonitor {
     } finally {
       clearTimeout(timeout);
     }
-    if (!this.running) return;
+    if (!this.running || this.abort !== controller) return;
+    this.abort = null;
     if (ok) {
       const finished = this.now();
       this.running = false;
@@ -113,11 +116,16 @@ export class HealthMonitor {
     this.retry = setTimeout(async () => {
       if (this.running || this.state.phase !== 'online') return;
       let detail: HealthDetail | null = null;
+      const controller = new AbortController();
+      this.abort = controller;
+      const timeout = setTimeout(() => controller.abort(), ATTEMPT_TIMEOUT_MS);
       try {
-        const result = await this.ping(new AbortController().signal);
+        const result = await this.ping(controller.signal);
         if (result && typeof result === 'object') detail = result;
-      } catch { /* keep the last known state */ }
-      if (this.running || this.state.phase !== 'online') return;
+        if (result === true) detail = {};
+      } catch { /* keep the last known state */ } finally { clearTimeout(timeout); }
+      if (this.abort !== controller || this.running || this.state.phase !== 'online') return;
+      this.abort = null;
       if (detail) this.set({ database: detail.database, embedding: detail.embedding });
       if (!isFullyReady(detail ?? this.state)) this.pollReadiness();
     }, WARMUP_POLL_MS);
@@ -130,6 +138,32 @@ export class HealthMonitor {
     return new Promise((resolve) => { this.waiters.push(resolve); });
   }
 
+  /** A responding host may still be loading the model or reconnecting to Postgres. */
+  whenReady(signal?: AbortSignal, timeoutMs = 90_000): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    this.recheckIfStale();
+    if (this.state.phase !== 'online') this.start();
+    return new Promise((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timer);
+        unsubscribe();
+        signal?.removeEventListener('abort', cancel);
+        if (error) reject(error);
+        else resolve();
+      };
+      const cancel = () => finish(new Error('Cancelled'));
+      const check = () => {
+        // With background warm-up disabled the first ingestion must load the model.
+        const { phase, database, embedding } = this.state;
+        if (phase === 'online' && (isFullyReady(this.state) || (database === 'ready' && embedding === 'cold'))) finish();
+      };
+      const unsubscribe = this.subscribe(check);
+      const timer = setTimeout(() => finish(new Error('The server is still starting. Please try again.')), timeoutMs);
+      signal?.addEventListener('abort', cancel, { once: true });
+      check();
+    });
+  }
+
   /** Check again if the last good answer is old: the host may have put the backend back to sleep. */
   recheckIfStale(): void {
     if (this.state.phase === 'online' && this.now() - this.lastOkAt > RECHECK_AFTER_MS) this.start();
@@ -140,6 +174,7 @@ export class HealthMonitor {
     if (this.ticker) clearInterval(this.ticker);
     if (this.retry) clearTimeout(this.retry);
     this.abort?.abort();
+    this.abort = null;
     this.ticker = null;
     this.retry = null;
   }

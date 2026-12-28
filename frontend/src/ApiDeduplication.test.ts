@@ -168,3 +168,102 @@ describe('In-flight request deduplication', () => {
     expect(fetchCount).toBe(3);
   });
 });
+
+describe('Guest workspace continuity', () => {
+  const session = { token: 'one-key', user: { id: 'guest', email: 'Guest Workspace' } };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    setToken(null);
+  });
+
+  it('shares initialization between startup, a parallel mount and the first data request', async () => {
+    const calls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      calls.push(String(input));
+      if (String(input).endsWith('/auth/guest-session')) return jsonResponse(200, session);
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer one-key');
+      return jsonResponse(200, []);
+    });
+    const [a, b, notebooks] = await Promise.all([api.ensureSession(), api.ensureSession(), api.getSubjects()]);
+    expect(a).toEqual(session.user);
+    expect(b).toEqual(a);
+    expect(notebooks).toEqual([]);
+    expect(calls.filter((url) => url.endsWith('/auth/guest-session'))).toHaveLength(1);
+  });
+
+  it.each([429, 503, 'offline'])('retains the existing guest key when /auth/me returns %s', async (status) => {
+    setToken('original');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      if (typeof status === 'string') throw new TypeError('Failed to fetch');
+      return jsonResponse(status, { detail: 'Please try later.' });
+    });
+    await expect(api.ensureSession()).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('notebook_auth_token')).toBe('original');
+    fetch.mockResolvedValue(jsonResponse(200, session.user));
+    expect(await api.ensureSession()).toEqual(session.user);
+  });
+
+  it('also shares a single replacement after a confirmed expiry', async () => {
+    setToken('expired');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) =>
+      String(input).endsWith('/auth/me') ? jsonResponse(401, {}) : jsonResponse(200, session)
+    );
+    await Promise.all([api.ensureSession(), api.ensureSession()]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem('notebook_auth_token')).toBe('one-key');
+  });
+
+  it('does not overwrite a newer identity with a late guest response', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(200, session));
+    const pending = api.ensureSession();
+    setToken('signed-in');
+    await expect(pending).rejects.toThrow(/workspace changed/);
+    expect(localStorage.getItem('notebook_auth_token')).toBe('signed-in');
+  });
+
+  it('retains the current workspace on reset failure and lets the next attempt recover', async () => {
+    setToken('original');
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(429, { detail: 'Please wait' }))
+      .mockResolvedValueOnce(jsonResponse(200, session))
+      .mockResolvedValueOnce(jsonResponse(200, {}));
+    await expect(api.resetGuestSession()).rejects.toThrow('Please wait');
+    expect(localStorage.getItem('notebook_auth_token')).toBe('original');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await api.resetGuestSession();
+    expect(localStorage.getItem('notebook_auth_token')).toBe('one-key');
+    expect(fetch).toHaveBeenLastCalledWith(expect.stringContaining('/auth/logout'),
+      expect.objectContaining({ headers: { Authorization: 'Bearer original' } }));
+  });
+
+  it('shares the session check after concurrent notebook resources return 404', async () => {
+    setToken('guest');
+    const probes = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/auth/me')) {
+        probes();
+        return jsonResponse(200, session.user);
+      }
+      return jsonResponse(404, { detail: 'Missing notebook' });
+    });
+    const outcomes = await Promise.allSettled([api.getSubject('missing'), api.getNotes('missing'), api.getSources('missing')]);
+    expect(outcomes.every((r) => r.status === 'rejected')).toBe(true);
+    expect(probes).toHaveBeenCalledOnce();
+    expect(localStorage.getItem('notebook_auth_token')).toBe('guest');
+  });
+
+  it('does not replay a write in a different workspace', async () => {
+    setToken('original');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(401, {}));
+    await expect(api.createSubject({ name: 'Biology' })).rejects.toThrow(/session changed/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not silently post unauthenticated data if session creation fails', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(429, { detail: 'Please wait' }));
+    await expect(api.createSubject({ name: 'Math' })).rejects.toThrow('Please wait');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});

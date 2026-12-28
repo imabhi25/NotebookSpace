@@ -196,6 +196,19 @@ describe('Source reader: overlay (700px)', () => {
 });
 
 describe('Source reader: replaced and removed sources', () => {
+  it('opens the cited ID and highlights only its text when filenames collide', async () => {
+    const duplicate = mkSource({ id: 'other', title: 'Different article' });
+    const foreign = { source_id: duplicate.id, file_name: 'a.pdf', page_number: 2, text: 'Closing paragraph.', score: 0.85 };
+    render(view([duplicate, mkSource()], [{ ...message, retrieved: [foreign, ...message.retrieved] }]));
+    fireEvent.click(screen.getByRole('button', { name: 'Sources' }));
+    const item = screen.getByRole('menuitem', { name: 'a.pdf, page 2' });
+    expect(item).toHaveTextContent('Article');
+    fireEvent.click(item);
+    await waitFor(() => expect(reader().querySelector('mark.reader-mark')).toHaveTextContent(chunk));
+    expect(reader().querySelectorAll('mark.reader-mark')).toHaveLength(1);
+    expect(detail).toHaveBeenCalledWith('rd', 'a', { includePassages: false });
+  });
+
   it('offers only the current version for a replaced source and shows no mark', async () => {
     detail.mockImplementation(async (_s, id) => ({ ...mkSource({ id, version: 2 }), raw_content: raw }));
     render(view([mkSource({ version: 2 })]));

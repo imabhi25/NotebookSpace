@@ -582,6 +582,48 @@ def test_source_count_preserved_on_update_archive_restore(auth_headers):
     assert restored["source_count"] == 1
 
 
+def test_sample_reset_rolls_back_and_preserves_the_previous_notebook(auth_headers, monkeypatch):
+    import api.main as main
+
+    sample = client.post("/subjects/sample", headers=auth_headers).json()
+    sid = sample["id"]
+    previous = f"/subjects/{sid}"
+    note = client.post(f"{previous}/notes", headers=auth_headers, json={"title": "Keep", "content": "My work"}).json()
+    params = {"replace_subject_id": sid}
+
+    def fail_after_ingestion(**kwargs):
+        raise RuntimeError("simulated retrieval failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(main, "search_scoped", fail_after_ingestion)
+        response = client.post("/subjects/sample", params=params, headers=auth_headers)
+    assert response.status_code == 503
+    assert "simulated" not in response.text
+    assert [s["id"] for s in client.get("/subjects", headers=auth_headers).json()] == [sid]
+    assert client.get(f"{previous}/notes", headers=auth_headers).json()[0]["id"] == note["id"]
+    assert client.get(f"{previous}/sources", headers=auth_headers).json()[0]["status"] == "ready"
+
+    for i in range(9):
+        normal = client.post("/subjects", headers=auth_headers, json={"name": f"Class {i}"}).json()
+    assert client.post("/subjects/sample", headers=auth_headers).status_code == 400
+    assert client.post("/subjects/sample", params={"replace_subject_id": normal["id"]}, headers=auth_headers).status_code == 404
+    result = client.post("/subjects/sample", params=params, headers=auth_headers)
+    assert result.status_code == 200
+    assert result.json()["source_count"] == 2
+    assert result.json()["id"] != sid
+    assert client.get(previous, headers=auth_headers).status_code == 404
+    assert client.post("/subjects/sample", params=params, headers=auth_headers).status_code == 404
+    assert len(client.get("/subjects", headers=auth_headers).json()) == 10
+
+
+def test_cannot_reset_another_users_sample(auth_headers, other_user_headers):
+    sample = client.post("/subjects/sample", headers=auth_headers).json()
+    response = client.post("/subjects/sample", params={"replace_subject_id": sample["id"]}, headers=other_user_headers)
+    assert response.status_code == 404
+    assert client.get(f"/subjects/{sample['id']}", headers=auth_headers).status_code == 200
+    assert client.get("/subjects", headers=other_user_headers).json() == []
+
+
 def test_one_click_sample_notebook_in_guest_mode():
     """Verify one-click sample notebook works cleanly in guest mode with real scored retrieval."""
     from fastapi.testclient import TestClient

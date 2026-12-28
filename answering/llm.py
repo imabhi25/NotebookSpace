@@ -158,7 +158,7 @@ class GeminiLLMClient(BaseCachedLLMClient):
         api_key: str | None = None,
         cache_dir: Path | str | None = None,
     ):
-        model_name = model or os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
+        model_name = model or os.getenv("LLM_MODEL", "gemini-3.5-flash")
         super().__init__(model=model_name, cache_dir=cache_dir)
         self.fallback_models = fallback_models
         self.request_budget: list[int] | None = None
@@ -166,7 +166,7 @@ class GeminiLLMClient(BaseCachedLLMClient):
 
     def _raw_generate(self, system: str, user: str) -> tuple[str, int, int]:
         if not self.api_key:
-            raise ValueError("LLM_API_KEY or GEMINI_API_KEY environment variable is not set for Gemini provider.")
+            raise LLMServiceError("configuration", "Gemini is not configured.")
 
         models_to_try = [self.model]
         if self.fallback_models is not None:
@@ -196,9 +196,15 @@ class GeminiLLMClient(BaseCachedLLMClient):
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{current_model}:generateContent"
                 while budget[0] > 0:
                     budget[0] -= 1
-                    resp = client.post(url, json=payload, headers=headers)
+                    try:
+                        resp = client.post(url, json=payload, headers=headers)
+                    except httpx.RequestError as exc:
+                        raise LLMServiceError("unavailable", "AI service connection failed.") from exc
                     if resp.status_code == 200:
-                        data = resp.json()
+                        try:
+                            data = resp.json()
+                        except ValueError as exc:
+                            raise LLMServiceError("unavailable", "Unexpected AI response.") from exc
                         break
 
                     delay_sec, err_status = parse_retry_delay(resp)
@@ -233,16 +239,25 @@ class GeminiLLMClient(BaseCachedLLMClient):
         if data is None:
             raise LLMServiceError("unavailable", "LLM request budget exhausted")
 
-        candidates = data.get("candidates", [])
-        if not candidates:
-            return "", 0, 0
-
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(part.get("text", "") for part in parts)
-
-        usage = data.get("usageMetadata", {})
-        in_tok = usage.get("promptTokenCount", 0)
-        out_tok = usage.get("candidatesTokenCount", 0)
+        candidates = data.get("candidates") if isinstance(data, dict) else None
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            raise LLMServiceError("unavailable", "The AI service returned no answer.")
+        content = candidates[0].get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        text = "".join(
+            part["text"] for part in (parts if isinstance(parts, list) else [])
+            if isinstance(part, dict) and isinstance(part.get("text"), str) and not part.get("thought")
+        )
+        if not text.strip():
+            raise LLMServiceError("unavailable", "The AI service returned no text.")
+        usage = data.get("usageMetadata")
+        usage = usage if isinstance(usage, dict) else {}
+        in_tok = usage.get("promptTokenCount") or 0
+        out_tok = usage.get("candidatesTokenCount") or 0
+        if not isinstance(in_tok, int) or in_tok < 0:
+            in_tok = 0
+        if not isinstance(out_tok, int) or out_tok < 0:
+            out_tok = 0
         return text, in_tok, out_tok
 
 
