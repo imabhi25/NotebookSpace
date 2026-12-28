@@ -60,12 +60,12 @@ A smaller 35-question synthetic suite (Hit@5 100%, MRR 0.751, 8 / 8 abstentions)
 
 ## Run locally
 
-Needs Python 3.12, Node.js, and a PostgreSQL database with the `pgvector` extension.
+Use Python 3.12, Node.js 24 and a local PostgreSQL database with the `pgvector` extension. Set `DATABASE_URL` in `.env`. For generated answers, set `LLM_API_KEY` on the server. To try the app without a key, set `LLM_PROVIDER=fake` to return a fixed test answer. The first run downloads the embedding model.
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env          # set DATABASE_URL and LLM_API_KEY
+cp .env.example .env          # edit the database and model settings before continuing
 python db/migrate.py
 python tools/seed_demo.py     # optional: sample course documents
 uvicorn api.main:app --reload --port 8000
@@ -75,7 +75,7 @@ In a second terminal:
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -89,19 +89,30 @@ docker run -p 8000:8000 -e DATABASE_URL="postgresql://..." -e LLM_API_KEY="..." 
 ## Tests
 
 ```bash
-pytest                        # backend
-cd frontend && npm test       # frontend
-cd frontend && npm run build  # type check and production build
+CI=true pytest -q -rs          # use a migrated test database and fail on skipped tests
+(cd frontend && npm test)
+(cd frontend && npm run build) # type check and production build
 ```
 
-End-to-end journeys: `PYTHONPATH=. python tests/verify_e2e_journey.py` and `PYTHONPATH=. python tests/verify_guest_journey.py`.
+The Chromium guest journey covers sample creation, citations, a dropped save response, session recovery, mobile controls, source selection, chat history and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
+
+```bash
+LLM_PROVIDER=fake uvicorn api.main:app --host 127.0.0.1 --port 8000
+(cd frontend && VITE_API_BASE_URL=http://127.0.0.1:8000 npm run dev -- --host 127.0.0.1 --port 5173 --strictPort)
+
+python -m pip install playwright
+python -m playwright install chromium
+python tests/verify_guest_journey.py
+```
+
+Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to use an existing browser, or `NOTEBOOKSPACE_SCREENSHOTS_DIR` to save screenshots. The separate API journey checks generated answers and requires a live key. Run it with `LLM_PROVIDER=gemini PYTHONPATH=. python tests/verify_e2e_journey.py`.
 
 ### Verified quality
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest, GitHub Actions CI) | 297 passing |
-| Backend tests (Pytest, GitHub Actions CI) | 288 passing |
+| Frontend tests (Vitest) | 323 passing |
+| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 314 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
 | MDN HTTP Observatory | A+ |
@@ -112,4 +123,6 @@ End-to-end journeys: `PYTHONPATH=. python tests/verify_e2e_journey.py` and `PYTH
 
 - **Database:** Neon PostgreSQL with `pgvector`; apply migrations with `python db/migrate.py`.
 - **Backend:** Render web service from `render.yaml` or the Dockerfile. Set `DATABASE_URL`, `LLM_API_KEY`, `LLM_MODEL` and `ALLOWED_ORIGINS`.
-- **Frontend:** Vercel, from `frontend/`. Set `VITE_API_BASE_URL` to the backend URL; routing and security headers are in `frontend/vercel.json`.
+- **Frontend** — Deploy `frontend/` on Vercel or use the root Netlify configuration. Leave `VITE_API_BASE_URL` unset for the same-origin `/api` proxy. Set a different proxy destination in `frontend/vercel.json` or `frontend/public/_redirects` if you host your own API.
+
+Roll out the API before the frontend so the server understands note request IDs, sample replacement and bulk chat deletion.
