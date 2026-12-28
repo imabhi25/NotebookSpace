@@ -290,6 +290,34 @@ def test_conversation_title_follows_the_first_remaining_question(nb, removal):
     assert title() == "My study notes"
 
 
+def test_simultaneous_questions_keep_the_first_title_and_each_answer_with_its_question(nb):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from db.notebook_store import (
+        create_conversation, get_conversation_by_id, get_messages_for_conversation, save_message,
+    )
+
+    uid = client.get("/auth/me", headers=nb["h"]).json()["id"]
+    chat = create_conversation(uid, nb["sid"])
+    cid = chat["id"]
+    gate = Barrier(2, timeout=10)
+
+    def ask(text):
+        gate.wait()
+        question = save_message(uid, cid, "user", text)
+        # Both tabs have submitted their question before either answer arrives.
+        gate.wait()
+        save_message(uid, cid, "assistant", f"Answer to {text}", reply_to_id=question["id"])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(ask, ("Question A", "Question B")))
+    rows = get_messages_for_conversation(uid, cid)
+    assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
+    assert get_conversation_by_id(uid, cid)["title"] == rows[0]["content"]
+    for i in (0, 2):
+        assert rows[i + 1]["content"] == f"Answer to {rows[i]['content']}"
+
+
 def test_lost_chat_response_and_repeat_questions_are_different_turns(nb):
     base = f"/subjects/{nb['sid']}/conversations/{nb['conv']}"
     url, h = base + "/messages", nb["h"]
