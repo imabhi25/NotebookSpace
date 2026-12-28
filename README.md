@@ -92,6 +92,7 @@ docker run -p 8000:8000 -e DATABASE_URL="postgresql://..." -e LLM_API_KEY="..." 
 CI=true pytest -q -rs          # use a migrated test database and fail on skipped tests
 (cd frontend && npm test)
 (cd frontend && npm run build) # type check and production build
+node scripts/check-visual-tokens.cjs
 ```
 
 The Chromium guest journey covers sample creation, citations, a dropped save response, session recovery, mobile controls, source selection, chat history and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.

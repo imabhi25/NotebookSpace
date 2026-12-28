@@ -17,14 +17,14 @@ interface RetrievalMapViewProps {
 }
 
 const PALETTE = [
-  '#38bdf8', // sky
-  '#4ade80', // emerald
-  '#f472b6', // pink
-  '#fbbf24', // amber
-  '#a78bfa', // purple
-  '#fb923c', // orange
-  '#2dd4bf', // teal
-  '#818cf8', // indigo
+  'var(--sky-400)', // sky
+  'var(--green-450)', // emerald
+  'var(--pink-400)', // pink
+  'var(--amber-400)', // amber
+  'var(--violet-400)', // purple
+  'var(--orange-400)', // orange
+  'var(--teal-400)', // teal
+  'var(--indigo-400)', // indigo
 ];
 
 /** The part of a score that comes from vector similarity, stacked with the part that comes from keywords. */
@@ -383,7 +383,7 @@ export const RetrievalMapView: React.FC<RetrievalMapViewProps> = ({
                     cy={pt.svgY}
                     r={radius + 4}
                     fill="none"
-                    stroke="#fbbf24"
+                    stroke="var(--amber-400)"
                     strokeWidth="2"
                     strokeOpacity="0.75"
                   />

@@ -25,21 +25,25 @@ export const TYPE_INFO: Record<string, { badge: string; label: string }> = {
   txt: { badge: 'TXT', label: 'Text' },
 };
 
-export const BADGE_COLORS: Record<string, string> = { pdf: '#EF4444', markdown: '#3B82F6', txt: '#3B82F6', pasted: '#3B82F6' };
+export const BADGE_COLORS: Record<string, string> = {
+  pdf: 'var(--red-500)',
+  markdown: 'var(--blue-500)',
+  txt: 'var(--blue-500)',
+  pasted: 'var(--blue-500)',
+  url: 'var(--blue-500)',
+};
 
 // Document glyph: custom Red icon for PDFs, Blue for Markdown/Text
 export const SourceTypeIcon: React.FC<{ type: string; badge: string }> = ({ type, badge }) => {
-  const isPdf = type === 'pdf';
-  const strokeColor = isPdf ? '#EF4444' : '#3B82F6';
-  const fillColor = isPdf ? 'rgba(239, 68, 68, 0.12)' : 'rgba(59, 130, 246, 0.12)';
-  const badgeFill = isPdf ? '#EF4444' : '#3B82F6';
+  const strokeColor = BADGE_COLORS[type] ?? BADGE_COLORS.txt;
+  const fillColor = type === 'pdf' ? 'var(--red-500-a12)' : 'var(--blue-500-a12)';
 
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <path d="M6 2.5h8l5 5v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-17a1 1 0 0 1 1-1Z" stroke={strokeColor} strokeWidth="1.5" strokeLinejoin="round" fill={fillColor} />
       <path d="M14 2.5V7a1 1 0 0 0 1 1h4" stroke={strokeColor} strokeWidth="1.5" strokeLinejoin="round" />
-      <rect x="2" y="13" width="20" height="7.5" rx="2" fill={badgeFill} />
-      <text x="12" y="18.8" textAnchor="middle" fontSize="6.2" fontWeight="700" fill="#fff" fontFamily="Inter, system-ui, sans-serif" letterSpacing="0.2">{badge}</text>
+      <rect x="2" y="13" width="20" height="7.5" rx="2" fill={strokeColor} />
+      <text x="12" y="18.8" textAnchor="middle" fontSize="6.2" fontWeight="700" fill="var(--white)" fontFamily="Inter, system-ui, sans-serif" letterSpacing="0.2">{badge}</text>
     </svg>
   );
 };
