@@ -1,235 +1,187 @@
+"""Exercise NotebookSpace in clean browser contexts against a local test API.
+
+Run with LLM_PROVIDER=fake on the server. The sample has real, seeded citations.
+The question checks use the normal HTTP, embedding, storage and UI code paths.
 """
-End-to-End Real Browser Verification for Guest Workspace Access & Isolation.
-Runs against live FastAPI backend (http://127.0.0.1:8000) and Vite frontend (http://127.0.0.1:5173).
-"""
-import time
-import json
-import sys
+from collections import Counter
+import os
 from pathlib import Path
-from playwright.sync_api import sync_playwright, expect
+import re
+from urllib.parse import urlsplit
 
-FRONTEND_URL = "http://127.0.0.1:5173"
-BACKEND_URL = "http://127.0.0.1:8000"
-SCREENSHOTS_DIR = Path("tests/screenshots")
-SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-
-test_results = {}
+from playwright.sync_api import Page, expect, sync_playwright
 
 
-def log_step(name: str, passed: bool, detail: str = ""):
-    test_results[name] = {"passed": passed, "detail": detail}
-    sym = "✓" if passed else "✗"
-    print(f"[{sym}] {name}: {detail}")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://127.0.0.1:5173").rstrip("/")
+SCREENSHOTS_DIR = os.getenv("NOTEBOOKSPACE_SCREENSHOTS_DIR")
 
 
-def run_test():
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+def snapshot(page: Page, name: str) -> None:
+    if SCREENSHOTS_DIR:
+        directory = Path(SCREENSHOTS_DIR)
+        directory.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=directory / f"{name}.png", animations="disabled")
 
-        print("\n=== STEP 1: INITIAL DIRECT LANDING (VISITOR A) ===")
-        context_a = browser.new_context(viewport={"width": 1280, "height": 850})
-        page_a = context_a.new_page()
 
-        # Handle dialogs automatically
-        page_a.on("dialog", lambda d: d.accept())
+def button(page: Page, name: str):
+    return page.get_by_role("button", name=name, exact=True)
 
-        page_a.on("console", lambda msg: print(f"[CONSOLE {msg.type}] {msg.text}"))
-        page_a.on("pageerror", lambda err: print(f"[PAGE ERROR] {err}"))
 
-        # Visit root URL directly
-        page_a.goto(FRONTEND_URL, wait_until="networkidle")
-        time.sleep(1.0)
+def expect_write(page: Page, path: str, method: str = "POST"):
+    return page.expect_response(
+        lambda r: r.request.method == method and urlsplit(r.url).path.endswith(path),
+        timeout=90_000,
+    )
 
-        # 1.1 Verify no sign-in or register buttons or modal
-        has_signin_modal = page_a.locator(".modal-backdrop").count() > 0
-        has_signin_btn = page_a.locator(".btn-sign-in").count() > 0
-        log_step("No Sign-In Modal on Load", not has_signin_modal, f"Modal count: {page_a.locator('.modal-backdrop').count()}")
-        log_step("No Account/Sign-In Buttons", not has_signin_btn, f"Sign-in button count: {page_a.locator('.btn-sign-in').count()}")
 
-        # 1.2 Verify direct landing on Subject Dashboard
-        heading_text = page_a.locator(".dashboard-main-title").inner_text()
-        log_step("Direct Landing on Dashboard", "Study Notebooks" in heading_text, f"Heading: '{heading_text}'")
+def check_sample(page: Page) -> None:
+    expect(page.get_by_role("heading", name="My notebooks")).to_be_visible(timeout=90_000)
+    expect(page.get_by_role("button", name=re.compile("sign in|register", re.I))).to_have_count(0)
+    expect(page.get_by_test_id("guest-workspace-banner")).to_be_visible()
+    snapshot(page, "guest_01_dashboard")
+    page.get_by_test_id("create-sample-notebook-btn").click()
+    expect(page.get_by_test_id("answer-view")).to_be_visible(timeout=120_000)
+    expect(page.get_by_test_id("conflict-view")).to_contain_text("5 percent per day")
+    expect(page.get_by_test_id("select-all-sources")).to_be_checked()
+    button(page, "Sources").click()
+    page.get_by_role("menuitem", name="syllabus.pdf, page 2").click()
+    expect(page.get_by_test_id("source-reader")).to_contain_text("10 percent per day")
+    button(page, "Back to answer").click()
+    button(page, "More actions").click()
+    page.get_by_role("menuitem", name="Retrieval details").click()
+    expect(page.get_by_test_id("retrieval-map-view")).to_be_visible()
+    button(page, "Back to notes").click()
+    with expect_write(page, "/notes") as saved:
+        button(page, "Save to note").click()
+    assert saved.value.ok and saved.value.json()["citations"]
+    expect(page.get_by_role("complementary", name="Study panel")).to_contain_text("late penalty")
+    print("Sample creation, citation reader, retrieval details and saved answer passed.")
 
-        # 1.3 Verify Guest Workspace Notice Banner
-        banner = page_a.locator('[data-testid="guest-workspace-banner"]')
-        expect(banner).to_be_visible()
-        banner_text = banner.inner_text()
-        log_step("Private Browser Notice Banner", "Private Browser Workspace" in banner_text, f"Banner text: '{banner_text[:60]}...'")
 
-        # 1.4 Verify Guest Workspace Badge in Top Nav
-        badge = page_a.locator('[data-testid="guest-workspace-badge"]')
-        expect(badge).to_be_visible()
-        log_step("Guest Workspace Badge in Header", badge.is_visible(), f"Badge text: '{badge.inner_text()}'")
-
-        page_a.screenshot(path=str(SCREENSHOTS_DIR / "guest_01_dashboard_landing.png"))
-
-        print("\n=== STEP 2: CREATE SUBJECT (VISITOR A) ===")
-        # Click Create Subject button
-        page_a.locator('[data-testid="create-subject-btn"]').click()
-        page_a.wait_for_selector(".modal-backdrop")
-        page_a.locator("#create-subj-name").fill("EECS 3101 — Algorithms")
-        page_a.locator("#create-subj-code").fill("EECS 3101")
-        page_a.locator("#create-subj-desc").fill("Design and Analysis of Algorithms")
-        page_a.locator('button[type="submit"]:has-text("Create Notebook")').click()
-        time.sleep(1.0)
-        err = page_a.locator(".form-error-banner")
-        if err.count() > 0 and err.is_visible():
-            print(f"[FORM ERROR BANNER]: {err.inner_text()}")
-
-        # Creation navigates directly to the new subject workspace in the SPA
-        page_a.wait_for_selector(".workspace-subject-name", timeout=10000)
-        time.sleep(1.0)
-        url_a = page_a.url
-        subject_a_id = url_a.split("/subject/")[1].split("?")[0]
-        log_step("Create Subject Succeeded & Opened Workspace", f"/subject/{subject_a_id}" in url_a, f"URL: {url_a}")
-
-        page_a.screenshot(path=str(SCREENSHOTS_DIR / "guest_02_subject_created.png"))
-
-        print("\n=== STEP 3: WORKSPACE & SOURCE INGESTION (VISITOR A) ===")
-
-        # Add Source via Paste
-        page_a.locator('button:has-text("Add sources")').click()
-        page_a.wait_for_selector(".modal-backdrop")
-        page_a.locator('.modal-tab-btn:has-text("Paste Text")').click()
-        page_a.locator("#paste-source-title").fill("Algorithms Lecture 1: MergeSort")
-        lecture_content = (
-            "Divide and conquer algorithms solve a problem by dividing it into subproblems. "
-            "MergeSort divides the input array of size n into two halves of size n/2 recursively, "
-            "solves each half, and merges the two sorted halves in O(n) time. "
-            "By the Master Theorem, T(n) = 2T(n/2) + O(n), which solves to total time complexity T(n) = O(n log n). "
-            "MergeSort requires O(n) auxiliary memory space for merging."
+def check_edits(page: Page) -> None:
+    source = page.get_by_role("checkbox", name="Select syllabus.pdf")
+    source.uncheck()
+    page.get_by_test_id("new-note-btn").click()
+    page.get_by_role("textbox", name="Note title").fill("Office hours")
+    page.get_by_role("textbox", name="Note body").fill("Bring the revised proof on Monday.")
+    # Leave before the autosave debounce. There must be exactly one complete note.
+    button(page, "Back to notebooks").click()
+    expect(page.get_by_role("heading", name="My notebooks")).to_be_visible()
+    page.go_back()
+    expect(source).not_to_be_checked()
+    expect(page.get_by_text("Bring the revised proof on Monday.", exact=True)).to_be_visible()
+    page.get_by_test_id("new-note-btn").click()
+    page.get_by_role("textbox", name="Note title").fill("Outline for the week")
+    button(page, "Notes").click()
+    page.reload()
+    expect(page.get_by_text("Outline for the week", exact=True)).to_be_visible()
+    expect(page.get_by_text("Office hours", exact=True)).to_have_count(1)
+    expect(source).not_to_be_checked()
+    expect(page.get_by_test_id("answer-view")).to_be_visible()
+    snapshot(page, "guest_02_notes")
+    composer = page.get_by_role("textbox", name="Ask a question about your course materials")
+    for width in (320, 390):
+        page.set_viewport_size({"width": width, "height": 844})
+        expect(composer).to_be_visible()
+        # Wait for the desktop side panels to finish collapsing after a resize.
+        page.wait_for_function(
+            "() => document.querySelector('#question-input')?.getBoundingClientRect().width > innerWidth * 0.7",
+            timeout=5000,
         )
-        page_a.locator("#paste-source-text").fill(lecture_content)
-        page_a.locator('[data-testid="submit-add-source-btn"]').click()
+        assert page.locator("body").evaluate("(body) => body.scrollWidth <= window.innerWidth")
+    expect(button(page, "Toggle sources panel")).to_have_attribute("aria-expanded", "false")
+    snapshot(page, "guest_03_mobile")
+    page.get_by_test_id("scope-chip").click()
+    scope = page.get_by_role("dialog", name="Materials for the next question")
+    scope.get_by_role("button", name="Clear", exact=True).click()
+    expect(composer).to_be_disabled()
+    scope.get_by_role("button", name="Select all ready", exact=True).click()
+    page.keyboard.press("Escape")
+    expect(composer).to_be_enabled()
+    button(page, "Toggle sources panel").click()
+    expect(source).to_be_visible()
+    expect(source).to_be_checked()
+    page.keyboard.press("Escape")
+    expect(button(page, "Toggle sources panel")).to_have_attribute("aria-expanded", "false")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    button(page, "Back to notebooks").click()
+    print("Immediate navigation, reload, title-only note, source selection and mobile controls passed.")
 
-        # Wait for source to appear and become ready
-        time.sleep(2.0)
-        src_item = page_a.locator('.workspace-source-item:has-text("Algorithms Lecture 1: MergeSort")')
-        expect(src_item).to_be_visible()
-        expect(src_item).to_contain_text("Ready")
-        log_step("Source Ingestion & Ready State", True, "Status: Ready")
 
-        # Verify source checkbox is selected
-        selected_count_el = page_a.locator(".selection-badge")
-        expect(selected_count_el).to_contain_text("1 of 1 selected")
-        log_step("Source Auto-Selected", True, "1 of 1 selected")
+def check_chat(page: Page) -> str:
+    button(page, "Create new notebook").click()
+    page.get_by_label(re.compile("Notebook name")).fill("Algorithms lab")
+    button(page, "Create Notebook").click()
+    page.get_by_role("button", name=re.compile("Paste lecture text")).click()
+    page.get_by_label(re.compile("Source Title")).fill("Lab schedule")
+    page.get_by_label(re.compile("Text Content")).fill("The algorithms lab meets every Monday at 10 AM in room 207.")
+    with expect_write(page, "/sources/paste") as added:
+        page.get_by_test_id("submit-add-source-btn").click()
+    source = added.value.json()
+    assert source["status"] == "ready"
+    expect(page.get_by_test_id("select-all-sources")).to_be_checked()
+    question = "When does the algorithms lab meet?"
+    page.get_by_role("textbox", name="Ask a question about your course materials").fill(question)
+    with expect_write(page, "/messages") as first:
+        button(page, "Ask Question").click()
+    answer = first.value.json()
+    assert first.value.ok and answer["selected_source_ids"] == [source["id"]]
+    assert {row["source_id"] for row in answer["retrieved"]} == {source["id"]}
+    expect(page.get_by_test_id("answer-view")).to_be_visible()
+    with expect_write(page, "/messages") as retry:
+        button(page, "Retry question").click()
+    assert retry.value.ok and retry.value.json()["id"] != answer["id"]
+    page.reload()
+    expect(page.get_by_test_id("answer-view")).to_have_count(1)
+    expect(page.get_by_role("heading", name=question)).to_have_count(1)
+    button(page, "Notebook actions").click()
+    page.get_by_role("menuitem", name=re.compile("Delete chat history")).click()
+    with expect_write(page, "/messages", "DELETE") as clear:
+        button(page, "Delete history").click()
+    assert clear.value.ok and clear.value.json()["deleted"] == 2
+    page.reload()
+    expect(page.get_by_test_id("select-all-sources")).to_be_checked()
+    expect(page.get_by_test_id("chat-history-loading")).to_have_count(0)
+    expect(page.get_by_test_id("answer-view")).to_have_count(0)
+    expect(page.get_by_role("heading", name=question)).to_have_count(0)
+    print("Manual notebook, text ingestion, scoped retrieval, retry and history clearing passed.")
+    return page.url
 
-        print("\n=== STEP 4: CHAT WITH CITATIONS & NOTES (VISITOR A) ===")
-        # Ask question using the composer
-        composer_input = page_a.locator("#question-input")
-        composer_input.fill("What is the time complexity of MergeSort and why?")
-        page_a.locator("button.composer-send-btn").click()
 
-        # Wait for assistant response
-        page_a.wait_for_selector('.thread-turn.turn-assistant .answer-text', timeout=30000)
-        time.sleep(1.5)
+def run_test() -> None:
+    expect.set_options(timeout=15_000)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.getenv("CHROMIUM_EXECUTABLE_PATH"))
+        errors = []
+        requests = Counter()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda req: requests.update([(req.method, urlsplit(req.url).path)]))
+        page.goto(FRONTEND_URL)
+        check_sample(page)
+        assert sum(n for (m, path), n in requests.items() if m == "POST" and path.endswith("/auth/guest-session")) == 1
+        check_edits(page)
+        private_url = check_chat(page)
 
-        asst_msg = page_a.locator('.thread-turn.turn-assistant').last
-        expect(asst_msg).to_be_visible()
-        asst_text = asst_msg.locator('.answer-text').inner_text()
-        log_step("Real Assistant Answer Generated", len(asst_text) > 20, f"Answer preview: '{asst_text[:60]}...'")
+        other = browser.new_page()
+        other.on("pageerror", lambda error: errors.append(str(error)))
+        other.goto(FRONTEND_URL)
+        expect(other.get_by_test_id("create-sample-notebook-btn")).to_be_visible()
+        other.goto(private_url)
+        expect(other.get_by_role("alert")).to_contain_text("unavailable in this workspace")
+        expect(other.get_by_text("Lab schedule")).to_have_count(0)
+        snapshot(other, "guest_04_visitor_b_isolated")
 
-        # Verify citation chip
-        citation_chip = asst_msg.locator('.chip, .inline-citation-chip').first
-        expect(citation_chip).to_be_visible()
-        cit_text = citation_chip.inner_text()
-        log_step("Inline Citation Chip Rendered", citation_chip.is_visible(), f"Chip text: '{cit_text}'")
-
-        # Click citation chip to inspect passage
-        citation_chip.click()
-        time.sleep(1.0)
-        passage_content = page_a.locator('.passage-content')
-        expect(passage_content).to_be_visible()
-        log_step("Citation Inspector Displayed", passage_content.is_visible(), f"Passage snippet: '{passage_content.inner_text()[:60]}...'")
-
-        # Save to Note
-        save_note_btn = asst_msg.locator('button:has-text("Save to note")')
-        expect(save_note_btn).to_be_visible()
-        save_note_btn.click()
-        time.sleep(1.0)
-
-        # Switch to Notes tab to verify saved note
-        page_a.locator('.nav-tab-btn:has-text("Notes")').click()
-        time.sleep(0.5)
-        saved_note_card = page_a.locator('.workspace-note-item').first
-        expect(saved_note_card).to_be_visible()
-        note_title_text = saved_note_card.locator('.note-title-text').inner_text()
-        log_step("Answer Saved to Note", saved_note_card.is_visible(), f"Note title: '{note_title_text}'")
-
-        page_a.screenshot(path=str(SCREENSHOTS_DIR / "guest_03_workspace_chat_notes.png"))
-
-        print("\n=== STEP 5: RELOAD PERSISTENCE (VISITOR A) ===")
-        # Reload the page
-        page_a.reload(wait_until="networkidle")
-        time.sleep(2.0)
-
-        # Verify active subject still loaded
-        subj_title = page_a.locator(".workspace-subject-name").inner_text()
-        log_step("Reload: Subject Restored", "EECS 3101" in subj_title, f"Workspace title: '{subj_title}'")
-
-        # Verify source still listed
-        src_reloaded = page_a.locator('.workspace-source-item:has-text("Algorithms Lecture 1: MergeSort")')
-        log_step("Reload: Source Preserved", src_reloaded.is_visible(), "Source still in sidebar")
-
-        # Return to Dashboard
-        page_a.locator('button.back-btn').click()
-        page_a.wait_for_selector(".dashboard-root")
-        time.sleep(1.0)
-        card_reloaded = page_a.locator(".subject-card:has-text('EECS 3101 — Algorithms')")
-        log_step("Reload: Dashboard Card Preserved", card_reloaded.is_visible(), "Card visible on dashboard")
-
-        print("\n=== STEP 6: VISITOR ISOLATION (VISITOR B) ===")
-        # Open completely separate context (Visitor B)
-        context_b = browser.new_context(viewport={"width": 1280, "height": 850})
-        page_b = context_b.new_page()
-        page_b.on("dialog", lambda d: d.accept())
-
-        # Visitor B visits root
-        page_b.goto(FRONTEND_URL, wait_until="networkidle")
-        time.sleep(1.5)
-
-        # Visitor B must NOT see Visitor A's subject
-        card_on_b = page_b.locator(".subject-card:has-text('EECS 3101 — Algorithms')").count()
-        log_step("Visitor Isolation: Separate Guest Workspace", card_on_b == 0, f"Visitor A subject card count on Visitor B: {card_on_b}")
-
-        # Visitor B sees empty dashboard prompt
-        empty_state = page_b.locator(".dashboard-empty-state")
-        log_step("Visitor B Sees Fresh Empty State", empty_state.is_visible(), f"Empty state rendered")
-
-        # Visitor B attempts to navigate directly to Visitor A's subject URL
-        page_b.goto(f"{FRONTEND_URL}/subject/{subject_a_id}", wait_until="networkidle")
-        time.sleep(1.5)
-
-        # Visitor B must be redirected back to dashboard because Visitor A's subject is 404 for Visitor B
-        current_b_url = page_b.url
-        log_step("Visitor Isolation: Unauthorized Direct URL Rejected", f"/subject/{subject_a_id}" not in current_b_url or page_b.locator(".dashboard-root").is_visible(), f"Visitor B URL settled at: {current_b_url}")
-
-        page_b.screenshot(path=str(SCREENSHOTS_DIR / "guest_04_visitor_b_isolated.png"))
-
-        print("\n=== STEP 7: RESET WORKSPACE (VISITOR A) ===")
-        # In Context A, click Reset Workspace
-        page_a.locator('.btn-new-workspace').click()
-        time.sleep(2.0)
-
-        # After reset, dashboard should have 0 subjects
-        cards_after_reset = page_a.locator(".subject-card:has-text('EECS 3101 — Algorithms')").count()
-        log_step("Reset Workspace Clears Session", cards_after_reset == 0, f"Subject card count after reset: {cards_after_reset}")
-
-        page_a.screenshot(path=str(SCREENSHOTS_DIR / "guest_05_workspace_reset.png"))
-
+        button(page, "Settings").click()
+        page.get_by_role("menuitem", name="Reset workspace").click()
+        button(page, "Reset Workspace").click()
+        expect(page.get_by_test_id("create-sample-notebook-btn")).to_be_visible()
+        expect(page.get_by_text("Algorithms lab")).to_have_count(0)
+        snapshot(page, "guest_05_workspace_reset")
         browser.close()
-
-    print("\n=== TEST SUMMARY ===")
-    all_passed = all(r["passed"] for r in test_results.values())
-    for k, v in test_results.items():
-        status = "PASSED" if v["passed"] else "FAILED"
-        print(f"{k}: {status} - {v['detail']}")
-
-    print(f"\nFinal Result: {'ALL TESTS PASSED' if all_passed else 'SOME TESTS FAILED'}")
-    return all_passed
+        assert not errors, errors
+        print("Independent guests, private links, reset and browser error checks passed.")
 
 
 if __name__ == "__main__":
-    success = run_test()
-    if not success:
-        sys.exit(1)
+    run_test()

@@ -4233,6 +4233,36 @@ body .source-row-menu.notebook-overflow-menu .menu-item-danger:hover { backgroun
 .workspace-layout .answer-action-toolbar > .answer-sources-anchor:last-child .answer-sources-menu { left: auto; right: 0; }
 .workspace-layout .composer-box-pill .composer-depth-wrap { height: 30px; } .workspace-layout .composer-box-pill .composer-depth { min-height: 30px !important; height: 30px !important; }
 
+/* Leave the entire first row for the question when the controls would
+   squeeze it to a few characters, including on a resized center panel. */
+@container workspace-center (max-width: 540px) {
+  .workspace-layout .composer-box.composer-box-pill {
+    display: grid !important;
+    grid-template-columns: auto minmax(0, 1fr) auto auto !important;
+    grid-template-rows: auto auto !important;
+    align-items: center !important;
+    row-gap: 2px !important;
+    border-radius: 20px !important;
+  }
+  .workspace-layout .composer-box-pill .composer-input:is(textarea, :focus, :focus-visible) {
+    grid-column: 1 / -1 !important;
+    grid-row: 1 !important;
+    width: 100% !important;
+    font-size: 16px;
+  }
+  .workspace-layout .composer-box-pill .composer-add-btn { grid-area: 2 / 1 !important; }
+  .workspace-layout .composer-box-pill .scope-wrap { grid-area: 2 / 2; margin: 0; }
+  .workspace-layout .composer-box-pill .scope-chip { padding: 0 4px; min-height: 38px; }
+  .workspace-layout .composer-box-pill .composer-depth-wrap { grid-area: 2 / 3; margin: 0; height: 38px; }
+  .workspace-layout .composer-box-pill .composer-depth { height: 38px !important; }
+  .workspace-layout .composer-box-pill :is(.composer-send-btn, .composer-stop-btn) { grid-area: 2 / 4 !important; }
+  .workspace-layout .composer-box-pill :is(.composer-add-btn, .composer-send-btn, .composer-stop-btn) {
+    min-height: 38px !important;
+    height: 38px !important;
+    width: 38px !important;
+  }
+}
+
 /* Answer action row (spec): 4px under the text, Copy glyph flush with the text edge, 28px buttons, 18px icons. */
 .answer-toolbar,
 .workspace-layout .answer-view-container .answer-action-toolbar.answer-action-toolbar {

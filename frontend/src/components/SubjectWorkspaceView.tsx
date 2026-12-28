@@ -1759,7 +1759,13 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 <h1 className="study-intro-heading" data-testid="empty-state-heading">What do you want to study?</h1>
                 <p className="study-intro-sub">Ask a question across your selected sources—answers cite exact pages and flag conflicting updates.</p>
 
-                {readySources.length > 0 && (
+                {readySources.length > 0 && !someReadySelected && (
+                  <div className="workspace-no-sources-alert" role="status">
+                    <p>Choose a source for your question.</p>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={handleSelectAllSources}>Select all ready sources</button>
+                  </div>
+                )}
+                {someReadySelected && (
                   <div className="study-card-grid" role="group" aria-label="Starter questions">
                     {STARTER_PROMPTS.map((q) => (
                       <button key={q} type="button" className="study-card" onClick={() => { void Promise.resolve(onSendMessage(q)).catch(() => undefined); }}>
@@ -1845,7 +1851,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                       <button
                                         type="button"
                                         className="answer-action-btn"
-                                        onClick={() => void retryAnswer(msg)} disabled={chatLoading || historyLoading}
+                                        onClick={() => void retryAnswer(msg)} disabled={chatLoading || historyLoading || !someReadySelected}
                                         title="Retry question with current sources"
                                         aria-label="Retry question"
                                         data-tooltip="Retry"
@@ -1989,7 +1995,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                     </span>
                                   )}
                                   <button type="button" className="answer-action-btn"
-                                    onClick={() => void retryAnswer(msg)} disabled={chatLoading || historyLoading}
+                                    onClick={() => void retryAnswer(msg)} disabled={chatLoading || historyLoading || !someReadySelected}
                                     aria-label="Retry question" data-tooltip="Retry" data-testid={`retry-btn-${msg.id}`}>
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true"><polyline points="1 4 1 10 7 10" /><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" /></svg>
                                   </button>
@@ -2053,7 +2059,10 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 loading={chatLoading}
                 onStop={handleSafeStopGeneration}
                 scope={composerScope}
-                blockedReason={historyLoading ? 'Loading your conversation' : sources.length === 0 ? 'Add a source to start chatting' : readySources.length === 0 ? 'Waiting for a ready source' : undefined}
+                blockedReason={historyLoading ? 'Loading your conversation'
+                  : sources.length === 0 ? 'Add a source to start chatting'
+                  : readySources.length === 0 ? 'Waiting for a ready source'
+                  : !someReadySelected ? 'Select a source to ask a question' : undefined}
                 placeholder={phoneCopy ? 'Ask anything...' : 'Ask about your sources...'}
                 onAddSources={() => openAddSources()}
                 scrollDown={{ visible: showScrollDown, onClick: scrollThreadToBottom }}

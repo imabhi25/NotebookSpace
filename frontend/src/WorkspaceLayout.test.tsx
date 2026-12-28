@@ -124,6 +124,9 @@ describe('Workspace navigation and progressive disclosure', () => {
     expect(selectAll).toBeChecked();
     fireEvent.click(selectAll);
     expect(selectAll).not.toBeChecked();
+    expect(screen.getByRole('textbox', { name: 'Ask a question about your course materials' })).toBeDisabled();
+    expect(screen.queryByRole('group', { name: 'Starter questions' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Select all ready sources' })).toBeVisible();
     unmount();
     vi.mocked(api.getSources).mockResolvedValue([source, { ...source, id: 'second', title: 'New file' }]);
     render(<App />);
