@@ -1380,6 +1380,23 @@ def _check_source_limit(count: int | None) -> None:
         raise HTTPException(status_code=400, detail="Portfolio deployment limit reached: maximum 15 materials per subject.")
 
 
+def _check_unique_source(
+    user_id: str, subject_id: str, file_name: str, file_hash: str | None,
+    *, source_url: str | None = None, exclude_source_id: str | None = None,
+) -> None:
+    # Called inside source_allocation so a conflicting writer cannot claim
+    # the same file between this check and the new processing status.
+    duplicate = check_duplicate_source(
+        user_id, subject_id, file_name, file_hash, exclude_source_id=exclude_source_id, source_url=source_url,
+    )
+    if duplicate:
+        kind = "link" if source_url else "name or content"
+        raise HTTPException(
+            status_code=409,
+            detail=f"A source with this {kind} ('{duplicate['title']}') already exists in this subject.",
+        )
+
+
 def _reserve_source(
     user_id: str, subject_id: str, title: str, file_name: str, source_type: str,
     *, file_hash: str | None = None, raw_content: str | None = None, source_url: str | None = None,
@@ -1387,13 +1404,8 @@ def _reserve_source(
 ) -> dict[str, Any]:
     with source_allocation(user_id, subject_id) as count:
         _check_source_limit(count)
-        if file_hash and not error_message:
-            dup = check_duplicate_source(user_id, subject_id, file_name, file_hash)
-            if dup:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"A source with this name or content ('{dup['title']}') already exists in this subject.",
-                )
+        if not error_message:
+            _check_unique_source(user_id, subject_id, file_name, file_hash, source_url=source_url)
         return create_source(
             user_id=user_id, subject_id=subject_id, title=title, file_name=file_name,
             source_type=source_type, source_url=source_url, file_hash=file_hash, raw_content=raw_content,
@@ -1486,10 +1498,10 @@ def url_source_endpoint(
 ):
     user_id = current_user["id"]
     raw_url = payload.url.strip()
-    placeholder = (payload.title or raw_url).strip()
+    placeholder = (payload.title or "").strip() or raw_url
     src = _reserve_source(user_id, subject_id, placeholder, placeholder, "url", source_url=raw_url)
     try:
-        resolved_title, pages = fetch_and_parse_url(url=raw_url, title=payload.title)
+        resolved_title, pages = fetch_and_parse_url(url=raw_url, title=(payload.title or "").strip() or None)
         update_source_title(user_id=user_id, source_id=src["id"], title=resolved_title)
         _process_and_store_source(user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages)
     except Exception as exc:
@@ -1586,6 +1598,10 @@ def retry_source_endpoint(
                 status_code=400,
                 detail="This source has no saved text to retry from. For uploaded files, use Replace.",
             )
+        _check_unique_source(
+            user_id, subject_id, src["file_name"], src["file_hash"],
+            source_url=src["source_url"], exclude_source_id=source_id,
+        )
         update_source_status(source_id=source_id, status="processing")
 
     try:
@@ -1623,6 +1639,8 @@ async def replace_source_endpoint(
         file_hash = hashlib.sha256(content).hexdigest()
         with source_allocation(user_id, subject_id) as count:
             src = _source_for_change(user_id, subject_id, source_id, count)
+            if supported:
+                _check_unique_source(user_id, subject_id, filename, file_hash, exclude_source_id=source_id)
             # A replacement, even an unreadable one, must never retry a previous
             # URL or expose text and passages belonging to the old file.
             update_source_status(

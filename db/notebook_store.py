@@ -467,6 +467,8 @@ def check_duplicate_source(
     file_hash: str | None = None,
     exclude_source_id: str | UUID | None = None,
     db_url: str | None = None,
+    *,
+    source_url: str | None = None,
 ) -> dict[str, Any] | None:
     with get_connection(db_url) as conn:
         with conn.cursor() as cur:
@@ -474,9 +476,16 @@ def check_duplicate_source(
                 SELECT id, title, file_name, status FROM sources
                 WHERE subject_id = %s AND user_id = %s
                   AND status != 'failed'
-                  AND (LOWER(file_name) = LOWER(%s) OR (file_hash IS NOT NULL AND file_hash = %s))
             """
-            params: list[Any] = [str(subject_id), str(user_id), file_name.strip(), file_hash]
+            params: list[Any] = [str(subject_id), str(user_id)]
+            if source_url:
+                # Display titles can differ for the very same page. URL paths
+                # and queries may be case-sensitive, unlike uploaded filenames.
+                query += " AND source_url = %s"
+                params.append(source_url)
+            else:
+                query += " AND (LOWER(file_name) = LOWER(%s) OR file_hash = %s)"
+                params.extend([file_name.strip(), file_hash])
             if exclude_source_id:
                 query += " AND id != %s"
                 params.append(str(exclude_source_id))
