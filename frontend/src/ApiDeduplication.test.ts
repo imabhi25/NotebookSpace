@@ -238,6 +238,22 @@ describe('Guest workspace continuity', () => {
       expect.objectContaining({ headers: { Authorization: 'Bearer original' } }));
   });
 
+  it('shares the session check after concurrent notebook resources return 404', async () => {
+    setToken('guest');
+    const probes = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/auth/me')) {
+        probes();
+        return jsonResponse(200, session.user);
+      }
+      return jsonResponse(404, { detail: 'Missing notebook' });
+    });
+    const outcomes = await Promise.allSettled([api.getSubject('missing'), api.getNotes('missing'), api.getSources('missing')]);
+    expect(outcomes.every((r) => r.status === 'rejected')).toBe(true);
+    expect(probes).toHaveBeenCalledOnce();
+    expect(localStorage.getItem('notebook_auth_token')).toBe('guest');
+  });
+
   it('does not replay a write in a different workspace', async () => {
     setToken('original');
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(401, {}));

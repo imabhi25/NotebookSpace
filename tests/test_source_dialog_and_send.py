@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 import io
+from threading import Barrier
 import uuid
 import pytest
 from fastapi.testclient import TestClient
@@ -94,6 +96,67 @@ def test_upload_empty_file_creates_failed_source_row(auth_headers, test_subject)
     data = resp.json()
     assert data["status"] == "failed"
     assert "empty" in data["error_message"].lower()
+
+
+def test_corrected_file_with_the_same_name_can_be_uploaded(auth_headers, test_subject):
+    path = f"/subjects/{test_subject['id']}/sources/upload"
+    first = client.post(path, headers=auth_headers, files={"file": ("notes.txt", b"", "text/plain")})
+    assert first.json()["status"] == "failed"
+    corrected = {"file": ("notes.txt", b"Lecture notes about rotation matrices.", "text/plain")}
+    assert client.post(path, headers=auth_headers, files=corrected).json()["status"] == "ready"
+    assert client.post(path, headers=auth_headers, files=corrected).status_code == 409
+
+
+def test_source_errors_are_safe_and_retry_uses_the_saved_text(auth_headers, test_subject, monkeypatch):
+    import api.main as main
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("private database diagnostic")
+
+    path = f"/subjects/{test_subject['id']}/sources"
+    with monkeypatch.context() as m:
+        m.setattr(main, "embed_batch", unavailable)
+        response = client.post(
+            f"{path}/paste", headers=auth_headers, json={"title": "Lecture", "text": "Using rotation matrices."},
+        )
+    assert response.json()["status"] == "failed"
+    assert "private database diagnostic" not in response.text
+    url = f"{path}/{response.json()['id']}"
+    assert client.post(f"{url}/retry", headers=auth_headers).json()["status"] == "ready"
+    assert "rotation matrices" in client.get(url, headers=auth_headers).json()["raw_content"]
+    failed = client.post(f"{url}/replace", headers=auth_headers, files={"file": ("other.csv", b"123", "text/csv")})
+    assert failed.json()["status"] == "failed"
+    detail = client.get(url, headers=auth_headers).json()
+    assert not detail["passages"] and not detail["raw_content"] and detail["word_count"] == 0
+    assert client.post(f"{url}/retry", headers=auth_headers).status_code == 400
+
+
+def test_simultaneous_imports_respect_duplicate_and_capacity_checks(auth_headers, test_subject):
+    from db.notebook_store import create_source
+
+    user, sid = auth_headers["X-User-Id"], test_subject["id"]
+    base = f"/subjects/{sid}/sources"
+
+    def submit_pair(titles):
+        start = Barrier(2)
+
+        def submit(title):
+            start.wait(timeout=5)
+            return client.post(f"{base}/paste", headers=auth_headers, json={
+                "title": title, "text": f"Read the notes about {title} for the upcoming test.",
+            }).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return sorted(pool.map(submit, titles))
+
+    assert submit_pair(["Geology", "Geology"]) == [200, 409]
+    for i in range(13):
+        create_source(user, sid, f"Notes {i}", f"notes{i}.txt", "txt", status="ready")
+    failed = create_source(user, sid, "Old", "old.txt", "pasted", status="failed", raw_content="Old notes.")
+    assert submit_pair(["Zoology", "Biology"]) == [200, 400]
+    assert client.post(f"{base}/{failed['id']}/retry", headers=auth_headers).status_code == 400
+    rows = client.get(base, headers=auth_headers).json()
+    assert sum(s["status"] == "ready" for s in rows) == 15
 
 
 def test_replace_source_name_update_rules(auth_headers, test_subject):

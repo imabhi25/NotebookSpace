@@ -64,6 +64,7 @@ from db.notebook_store import (
     get_user_by_email,
     save_message,
     search_scoped,
+    source_allocation,
     store_source_chunks,
     subject_creation,
     update_conversation_title,
@@ -77,6 +78,7 @@ from db.store import get_all_documents, get_passages_for_page
 from ingestion.chunker import chunk_pages
 from ingestion.embedder import embed_batch
 from ingestion.parsers import (
+    SourceInputError,
     fetch_and_parse_url,
     parse_pdf_source,
     parse_text_source,
@@ -1367,90 +1369,92 @@ def get_sources_endpoint(
     return get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id, search=search)
 
 
+_FILE_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown"}
+_UNSUPPORTED_FILE = "Unsupported format. Only PDF, TXT, and Markdown (.md) files are supported."
+
+
+def _check_source_limit(count: int | None) -> None:
+    if count is None:
+        raise HTTPException(status_code=404, detail="Subject not found.")
+    if count >= 15:
+        raise HTTPException(status_code=400, detail="Portfolio deployment limit reached: maximum 15 materials per subject.")
+
+
+def _reserve_source(
+    user_id: str, subject_id: str, title: str, file_name: str, source_type: str,
+    *, file_hash: str | None = None, raw_content: str | None = None, source_url: str | None = None,
+    error_message: str | None = None,
+) -> dict[str, Any]:
+    with source_allocation(user_id, subject_id) as count:
+        _check_source_limit(count)
+        if file_hash and not error_message:
+            dup = check_duplicate_source(user_id, subject_id, file_name, file_hash)
+            if dup:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"A source with this name or content ('{dup['title']}') already exists in this subject.",
+                )
+        return create_source(
+            user_id=user_id, subject_id=subject_id, title=title, file_name=file_name,
+            source_type=source_type, source_url=source_url, file_hash=file_hash, raw_content=raw_content,
+            status="failed" if error_message else "processing", error_message=error_message,
+        )
+
+
+def _source_failure(exc: Exception) -> str:
+    # Database and model exceptions can include internal paths or the submitted text.
+    if isinstance(exc, SourceInputError):
+        return str(exc)
+    logger.error("Source processing failed (%s)", type(exc).__name__)
+    return "Could not process this source. Please try again or replace the file."
+
+
+def _finish_source(user_id: str, source_id: str, failure: Exception | None = None) -> dict[str, Any]:
+    if failure:
+        update_source_status(source_id=source_id, status="failed", error_message=_source_failure(failure))
+    result = get_source_by_id(user_id=user_id, source_id=source_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="Source not found.")
+    return result
+
+
+async def _read_source_upload(file: UploadFile, ext: str) -> bytes:
+    max_size = MAX_UPLOAD_SIZE_BYTES if ext == ".pdf" else MAX_TEXT_SIZE_BYTES
+    content = await _read_upload_capped(file, max_size)
+    if content is None:
+        limit_mb = max_size // (1024 * 1024)
+        raise HTTPException(status_code=413, detail=f"File exceeds maximum allowed size ({limit_mb} MB).")
+    return content
+
+
 @app.post("/subjects/{subject_id}/sources/upload")
 async def upload_source_endpoint(
     subject_id: str,
     file: UploadFile = File(...),
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
-    if not subj:
-        raise HTTPException(status_code=404, detail="Subject not found.")
-
-    existing_sources = [s for s in get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id) if s.get("status") != "failed"]
-    if len(existing_sources) >= 15:
-        raise HTTPException(
-            status_code=400,
-            detail="Portfolio deployment limit reached: maximum 15 materials per subject.",
-        )
-
+    user_id = current_user["id"]
     filename = file.filename or "uploaded_file"
     ext = Path(filename).suffix.lower()
-
-    if ext not in (".pdf", ".txt", ".md", ".markdown"):
-        src = create_source(
-            user_id=current_user["id"],
-            subject_id=subject_id,
-            title=filename,
-            file_name=filename,
-            source_type="doc",
-            file_hash=hashlib.sha256(b"").hexdigest(),
-            status="failed",
-            error_message="Unsupported format. Only PDF, TXT, and Markdown (.md) files are supported.",
+    if ext not in _FILE_EXTENSIONS:
+        return await run_in_threadpool(
+            _reserve_source, user_id, subject_id, filename, filename, "doc", error_message=_UNSUPPORTED_FILE,
         )
-        return src
+    content = await _read_source_upload(file, ext)
 
-    max_size = MAX_UPLOAD_SIZE_BYTES if ext == ".pdf" else MAX_TEXT_SIZE_BYTES
-    content = await _read_upload_capped(file, max_size)
-    if content is None:
-        limit_mb = max_size // (1024 * 1024)
-        raise HTTPException(status_code=413, detail=f"File exceeds maximum allowed size ({limit_mb} MB).")
-
-    file_hash = hashlib.sha256(content).hexdigest()
-
-    # Detect duplicates within subject
-    dup = check_duplicate_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        file_name=filename,
-        file_hash=file_hash,
-    )
-    if dup:
-        raise HTTPException(
-            status_code=409,
-            detail=f"A source with this name or content ('{dup['title']}') already exists in this subject.",
+    def ingest() -> dict[str, Any]:
+        src = _reserve_source(
+            user_id, subject_id, filename, filename, _upload_source_type(ext),
+            file_hash=hashlib.sha256(content).hexdigest(),
         )
+        try:
+            _parse_and_store_upload(user_id, subject_id, src["id"], 1, content, ext, filename)
+        except Exception as exc:
+            return _finish_source(user_id, src["id"], exc)
+        return _finish_source(user_id, src["id"])
 
-    source_type = _upload_source_type(ext)
-
-    # Create source in 'processing' state
-    src = create_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        title=filename,
-        file_name=filename,
-        source_type=source_type,
-        file_hash=file_hash,
-        status="processing",
-    )
-
-    try:
-        async with _INGEST_SLOT:
-            await run_in_threadpool(
-                _parse_and_store_upload,
-                user_id=current_user["id"],
-                subject_id=subject_id,
-                source_id=src["id"],
-                version=1,
-                content=content,
-                ext=ext,
-                file_name=filename,
-            )
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
-    except Exception as e:
-        logger.error(f"Failed to ingest source {filename}: {e}", exc_info=True)
-        update_source_status(source_id=src["id"], status="failed", error_message=str(e))
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
+    async with _INGEST_SLOT:
+        return await run_in_threadpool(ingest)
 
 
 @app.post("/subjects/{subject_id}/sources/paste")
@@ -1459,59 +1463,19 @@ def paste_source_endpoint(
     payload: SourcePasteRequest,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
-    if not subj:
-        raise HTTPException(status_code=404, detail="Subject not found.")
-
-    existing_sources = [s for s in get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id) if s.get("status") != "failed"]
-    if len(existing_sources) >= 15:
-        raise HTTPException(
-            status_code=400,
-            detail="Portfolio deployment limit reached: maximum 15 materials per subject.",
-        )
-
+    user_id = current_user["id"]
     title = payload.title.strip()
     text = payload.text.strip()
-    file_name = f"{title}.txt"
-    file_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-    dup = check_duplicate_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        file_name=file_name,
-        file_hash=file_hash,
+    src = _reserve_source(
+        user_id, subject_id, title, f"{title}.txt", "pasted",
+        file_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(), raw_content=text,
     )
-    if dup:
-        raise HTTPException(
-            status_code=409,
-            detail=f"A source with this name or content ('{dup['title']}') already exists in this subject.",
-        )
-
-    src = create_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        title=title,
-        file_name=file_name,
-        source_type="pasted",
-        file_hash=file_hash,
-        raw_content=text,
-        status="processing",
-    )
-
     try:
         pages = parse_text_source(content=text, file_name=title)
-        _process_and_store_source(
-            user_id=current_user["id"],
-            subject_id=subject_id,
-            source_id=src["id"],
-            version=1,
-            pages=pages,
-        )
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
-    except Exception as e:
-        logger.error(f"Failed to ingest pasted source {title}: {e}", exc_info=True)
-        update_source_status(source_id=src["id"], status="failed", error_message=str(e))
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
+        _process_and_store_source(user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages)
+    except Exception as exc:
+        return _finish_source(user_id, src["id"], exc)
+    return _finish_source(user_id, src["id"])
 
 
 @app.post("/subjects/{subject_id}/sources/url")
@@ -1520,48 +1484,19 @@ def url_source_endpoint(
     payload: SourceUrlRequest,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
-    if not subj:
-        raise HTTPException(status_code=404, detail="Subject not found.")
-
-    existing_sources = [s for s in get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id) if s.get("status") != "failed"]
-    if len(existing_sources) >= 15:
-        raise HTTPException(
-            status_code=400,
-            detail="Portfolio deployment limit reached: maximum 15 materials per subject.",
-        )
-
+    user_id = current_user["id"]
     raw_url = payload.url.strip()
-    placeholder_title = (payload.title or raw_url).strip()
-
-    src = create_source(
-        user_id=current_user["id"],
-        subject_id=subject_id,
-        title=placeholder_title,
-        file_name=placeholder_title,
-        source_type="url",
-        source_url=raw_url,
-        status="processing",
-    )
-
+    placeholder = (payload.title or raw_url).strip()
+    src = _reserve_source(user_id, subject_id, placeholder, placeholder, "url", source_url=raw_url)
     try:
         resolved_title, pages = fetch_and_parse_url(url=raw_url, title=payload.title)
-        update_source_title(user_id=current_user["id"], source_id=src["id"], title=resolved_title)
-        _process_and_store_source(
-            user_id=current_user["id"],
-            subject_id=subject_id,
-            source_id=src["id"],
-            version=1,
-            pages=pages,
-        )
-        return get_source_by_id(user_id=current_user["id"], source_id=src["id"])
-    except Exception as e:
-        logger.error(f"Failed to fetch webpage source {raw_url}: {e}", exc_info=True)
-        failure = str(e) or "Failed to fetch webpage."
-
-    # A link that could not be added leaves nothing behind: no dead row, no slot used.
-    delete_source(user_id=current_user["id"], source_id=src["id"])
-    raise HTTPException(status_code=400, detail=failure)
+        update_source_title(user_id=user_id, source_id=src["id"], title=resolved_title)
+        _process_and_store_source(user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages)
+    except Exception as exc:
+        # A refused link must not leave a dead row or consume a source slot.
+        delete_source(user_id=user_id, source_id=src["id"])
+        raise HTTPException(status_code=400 if isinstance(exc, SourceInputError) else 503, detail=_source_failure(exc)) from exc
+    return _finish_source(user_id, src["id"])
 
 
 @app.get("/subjects/{subject_id}/sources/{source_id}")
@@ -1622,56 +1557,50 @@ def delete_source_endpoint(
     return {"message": "Source successfully deleted."}
 
 
+def _source_for_change(
+    user_id: str, subject_id: str, source_id: str, count: int | None, *, include_text: bool = False,
+) -> dict[str, Any]:
+    src = get_source_by_id(user_id=user_id, source_id=source_id, include_raw_content=include_text)
+    if count is None or not src or src["subject_id"] != subject_id:
+        raise HTTPException(status_code=404, detail="Source not found.")
+    if src["status"] in {"processing", "uploading"}:
+        raise HTTPException(status_code=409, detail="This source is still processing. Please try again shortly.")
+    if src["status"] == "failed":
+        _check_source_limit(count)
+    return src
+
+
 @app.post("/subjects/{subject_id}/sources/{source_id}/retry")
 def retry_source_endpoint(
     subject_id: str,
     source_id: str,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    fail_stale_processing_sources(
-        user_id=current_user["id"], subject_id=subject_id, max_age_minutes=_stale_processing_minutes()
-    )
-    src = get_source_by_id(user_id=current_user["id"], source_id=source_id, include_raw_content=True)
-    if not src or src["subject_id"] != subject_id:
-        raise HTTPException(status_code=404, detail="Source not found.")
-
-    # A source whose text was already saved can be processed again without the original file.
-    if src["source_type"] != "url" and src["status"] == "failed" and (src.get("raw_content") or "").strip():
-        try:
-            update_source_status(source_id=source_id, status="processing", error_message=None)
-            page_name = src["title"] if src["source_type"] == "pasted" else src["file_name"]
-            pages = _pages_from_saved_content(src["raw_content"], page_name)
-            _process_and_store_source(
-                user_id=current_user["id"],
-                subject_id=subject_id,
-                source_id=source_id,
-                version=src["version"],
-                pages=pages,
+    user_id = current_user["id"]
+    fail_stale_processing_sources(user_id=user_id, subject_id=subject_id, max_age_minutes=_stale_processing_minutes())
+    with source_allocation(user_id, subject_id) as count:
+        src = _source_for_change(user_id, subject_id, source_id, count, include_text=True)
+        is_url = src["source_type"] == "url" and bool(src.get("source_url"))
+        if not is_url and (src["status"] != "failed" or not (src.get("raw_content") or "").strip()):
+            raise HTTPException(
+                status_code=400,
+                detail="This source has no saved text to retry from. For uploaded files, use Replace.",
             )
-        except Exception as e:
-            update_source_status(source_id=source_id, status="failed", error_message=str(e))
-        return get_source_by_id(user_id=current_user["id"], source_id=source_id)
+        update_source_status(source_id=source_id, status="processing")
 
-    if src["source_type"] == "url" and src.get("source_url"):
-        try:
-            update_source_status(source_id=source_id, status="processing", error_message=None)
-            resolved_title, pages = fetch_and_parse_url(url=src["source_url"], title=src["title"])
-            _process_and_store_source(
-                user_id=current_user["id"],
-                subject_id=subject_id,
-                source_id=source_id,
-                version=src["version"] + 1,
-                pages=pages,
-            )
-            return get_source_by_id(user_id=current_user["id"], source_id=source_id)
-        except Exception as e:
-            update_source_status(source_id=source_id, status="failed", error_message=str(e))
-            return get_source_by_id(user_id=current_user["id"], source_id=source_id)
-
-    raise HTTPException(
-        status_code=400,
-        detail="This source has no saved text to retry from. For uploaded files, use Replace.",
-    )
+    try:
+        if is_url:
+            _, pages = fetch_and_parse_url(url=src["source_url"], title=src["title"])
+        else:
+            name = src["title"] if src["source_type"] == "pasted" else src["file_name"]
+            pages = _pages_from_saved_content(src["raw_content"], name)
+        _process_and_store_source(
+            user_id=user_id, subject_id=subject_id, source_id=source_id,
+            version=src["version"] + int(is_url), pages=pages,
+        )
+    except Exception as exc:
+        return _finish_source(user_id, source_id, exc)
+    return _finish_source(user_id, source_id)
 
 
 @app.post("/subjects/{subject_id}/sources/{source_id}/replace")
@@ -1681,83 +1610,38 @@ async def replace_source_endpoint(
     file: UploadFile = File(...),
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    src = get_source_by_id(user_id=current_user["id"], source_id=source_id)
-    if not src or src["subject_id"] != subject_id:
+    user_id = current_user["id"]
+    original = await run_in_threadpool(get_source_by_id, user_id=user_id, source_id=source_id)
+    if not original or original["subject_id"] != subject_id:
         raise HTTPException(status_code=404, detail="Source not found.")
-
-    filename = file.filename or src["file_name"]
+    filename = file.filename or original["file_name"]
     ext = Path(filename).suffix.lower()
-    user_renamed = src.get("title") != src.get("file_name")
-    new_title = None if user_renamed else filename
+    supported = ext in _FILE_EXTENSIONS
+    content = await _read_source_upload(file, ext) if supported else b""
 
-    if ext not in (".pdf", ".txt", ".md", ".markdown"):
-        update_source_status(
-            source_id=source_id,
-            status="failed",
-            error_message="Unsupported format. Only PDF, TXT, and Markdown (.md) files are supported.",
-            file_name=filename,
-            title=new_title,
-        )
-        return get_source_by_id(user_id=current_user["id"], source_id=source_id)
-
-    max_size = MAX_UPLOAD_SIZE_BYTES if ext == ".pdf" else MAX_TEXT_SIZE_BYTES
-    content = await _read_upload_capped(file, max_size)
-    if content is None:
-        limit_mb = max_size // (1024 * 1024)
-        raise HTTPException(status_code=413, detail=f"File exceeds maximum allowed size ({limit_mb} MB).")
-
-    file_hash = hashlib.sha256(content).hexdigest()
-
-    # The source is now this uploaded file. Dropping the old type and saved text means a
-    # retry after a failed replace can't fetch the old link or reprocess the old text.
-    update_source_status(
-        source_id=source_id,
-        status="processing",
-        error_message=None,
-        raw_content="",
-        source_type=_upload_source_type(ext),
-        file_name=filename,
-        title=new_title,
-    )
-
-    def replace_locked() -> None:
-        # Read the version under the lock so overlapping replacements of the same
-        # source can't store one upload's chunks under the other's metadata.
-        with _INGEST_LOCK:
-            current = get_source_by_id(user_id=current_user["id"], source_id=source_id)
-            new_version = current["version"] + 1
-            _parse_and_store_upload(
-                user_id=current_user["id"],
-                subject_id=subject_id,
-                source_id=source_id,
-                version=new_version,
-                content=content,
-                ext=ext,
-                file_name=filename,
-            )
+    def replace() -> dict[str, Any]:
+        file_hash = hashlib.sha256(content).hexdigest()
+        with source_allocation(user_id, subject_id) as count:
+            src = _source_for_change(user_id, subject_id, source_id, count)
+            # A replacement, even an unreadable one, must never retry a previous
+            # URL or expose text and passages belonging to the old file.
             update_source_status(
-                source_id=source_id,
-                status="ready",
-                file_hash=file_hash,
-                version=new_version,
-                file_name=filename,
-                title=new_title,
+                source_id=source_id, status="processing" if supported else "failed",
+                error_message=None if supported else _UNSUPPORTED_FILE,
+                source_type=_upload_source_type(ext) if supported else "doc",
+                raw_content="", file_name=filename, file_hash=file_hash, word_count=0, page_count=0,
+                title=filename if src["title"] == src["file_name"] else None,
             )
+        invalidate_retrieval_map_cache(subject_id)
+        if supported:
+            try:
+                _parse_and_store_upload(user_id, subject_id, source_id, src["version"] + 1, content, ext, filename)
+            except Exception as exc:
+                return _finish_source(user_id, source_id, exc)
+        return _finish_source(user_id, source_id)
 
-    try:
-        async with _INGEST_SLOT:
-            await run_in_threadpool(replace_locked)
-        return get_source_by_id(user_id=current_user["id"], source_id=source_id)
-    except Exception as e:
-        logger.error(f"Failed to replace source {source_id}: {e}", exc_info=True)
-        update_source_status(
-            source_id=source_id,
-            status="failed",
-            error_message=str(e),
-            file_name=filename,
-            title=new_title,
-        )
-        return get_source_by_id(user_id=current_user["id"], source_id=source_id)
+    async with _INGEST_SLOT:
+        return await run_in_threadpool(replace)
 
 
 # ============================================================================

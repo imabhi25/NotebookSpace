@@ -92,6 +92,23 @@ describe('Add sources dialog: link form (round-2 audit M3)', () => {
     expect(onPasteText).toHaveBeenCalledWith('Lecture 1 Notes', 'Binary search complexity is O(log n).');
   });
 
+  it('uses the smaller text limit without rejecting a PDF of the same size', async () => {
+    const upload = vi.fn(noop);
+    render(<SourceModal isOpen onUploadFiles={upload} onPasteText={noop} onAddUrl={noop} onClose={vi.fn()} />);
+    const files = ['notes.MD', 'notes.pdf'].map((name) => {
+      const file = new File(['contents'], name);
+      Object.defineProperty(file, 'size', { value: 11 * 1024 * 1024 });
+      return file;
+    });
+    fireEvent.drop(screen.getByRole('button', { name: /Drop files here/i }), {
+      dataTransfer: { files, types: ['Files'] },
+    });
+    fireEvent.click(screen.getByTestId('submit-add-source-btn'));
+    expect(await screen.findByText(/exceeds 10 MB/)).toBeInTheDocument();
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(upload).toHaveBeenCalledWith([files[1]]);
+  });
+
   it('upload a file, switch to Paste, leave fields empty, click Done -> closes with no error', async () => {
     const onPasteText = vi.fn(noop);
     const onClose = vi.fn();

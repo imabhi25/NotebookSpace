@@ -57,6 +57,8 @@ function initialSelection(subjectId: string, sources: Source[]): string[] {
   return sources.filter((s) => s.status === 'ready' && !excluded.has(s.id)).map((s) => s.id);
 }
 
+const processing = (source: Source) => source.status === 'processing' || source.status === 'uploading';
+
 // The workspace (chat, sources, inspector, math rendering) is the largest view; load it on demand.
 const SubjectWorkspaceView = lazyView(
   () => import('./components/SubjectWorkspaceView').then((m) => m.SubjectWorkspaceView),
@@ -352,6 +354,53 @@ export function App({
     const suggestions = await api.getStarterQuestions(subjectId).catch(() => []);
     if (stillHere() && request === starterRequest.current) setStarterQuestions(suggestions);
   };
+
+  // Opening a notebook during an import can capture a processing row with no
+  // upload promise in this tab. Refresh just those rows until they settle.
+  const pendingSources = sources.filter(processing).map((s) => s.id).join(',');
+  useEffect(() => {
+    const id = activeSubject?.id;
+    if (!pendingSources || !id || route.subjectId !== id) return;
+    const pending = new Set(pendingSources.split(','));
+    let cancelled = false;
+    let checking = false;
+    let delay = 1500;
+    let timer: number;
+    const check = async () => {
+      if (document.hidden || checking || cancelled) return;
+      checking = true;
+      try {
+        const rows = await api.getSources(id);
+        if (cancelled) return;
+        const fresh = new Map(rows.map((s) => [s.id, s]));
+        const settled = [...pending].filter((key) => !fresh.has(key) || !processing(fresh.get(key)!));
+        if (settled.length) {
+          const ready = initialSelection(id, rows.filter((s) => settled.includes(s.id)));
+          setSources((prev) => prev.flatMap((s) => processing(s) && pending.has(s.id) ? fresh.get(s.id) ?? [] : s));
+          setSelectedSourceIds((prev) => [...new Set([...prev, ...ready])]);
+          void refreshStarters(id);
+          return;
+        }
+      } catch (error) {
+        if (error instanceof ApiError && [401, 404].includes(error.status)) return;
+      } finally {
+        checking = false;
+      }
+      delay = Math.min(delay * 2, 15_000);
+      if (!cancelled) timer = window.setTimeout(check, delay);
+    };
+    const resume = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) void check();
+    };
+    timer = window.setTimeout(check, delay);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [route, activeSubject?.id, pendingSources]);
 
   // A 200 response can carry a failed source. Keep the row for Retry, leave it
   // out of the selection and surface the error without discarding pasted text.

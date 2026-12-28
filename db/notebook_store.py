@@ -376,6 +376,22 @@ def delete_subject(
 # SOURCE MANAGEMENT OPERATIONS
 # ============================================================================
 
+@contextmanager
+def source_allocation(user_id: str, subject_id: str) -> Iterator[int | None]:
+    """Count active slots under the notebook lock. Release it before parsing or fetching."""
+    with transaction() as conn:
+        subject = conn.execute(
+            "SELECT id FROM subjects WHERE user_id = %s AND id = %s FOR UPDATE", (user_id, subject_id)
+        ).fetchone()
+        if not subject:
+            yield None
+            return
+        count = conn.execute(
+            "SELECT count(*) FROM sources WHERE subject_id = %s AND status != 'failed'", (subject_id,)
+        ).fetchone()
+        yield count[0]
+
+
 def create_source(
     user_id: str | UUID,
     subject_id: str | UUID,
@@ -457,6 +473,7 @@ def check_duplicate_source(
             query = """
                 SELECT id, title, file_name, status FROM sources
                 WHERE subject_id = %s AND user_id = %s
+                  AND status != 'failed'
                   AND (LOWER(file_name) = LOWER(%s) OR (file_hash IS NOT NULL AND file_hash = %s))
             """
             params: list[Any] = [str(subject_id), str(user_id), file_name.strip(), file_hash]
@@ -641,6 +658,8 @@ def update_source_status(
                 if source_type is not None:
                     updates.append("source_type = %s")
                     params.append(source_type)
+                    if source_type != "url":
+                        updates.append("source_url = NULL")
 
                 params.append(str(source_id))
                 query = f"UPDATE sources SET {', '.join(updates)} WHERE id = %s;"
@@ -763,6 +782,7 @@ def get_source_passages(
                 FROM chunks c
                 JOIN sources s ON c.source_id = s.id
                 WHERE c.source_id = %s AND c.user_id = %s
+                  AND s.status = 'ready' AND c.source_version = s.version
             """
             params: list[Any] = [str(source_id), str(user_id)]
             if page_number is not None:

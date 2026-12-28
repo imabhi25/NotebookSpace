@@ -110,12 +110,12 @@ async function isSessionLost(tokenUsed: string | null): Promise<boolean> {
   // Another request already replaced the session: retry with the current one, no probe needed.
   if (getToken() !== tokenUsed) return true;
   try {
-    const me = await fetch(`${API_BASE_URL}/auth/me`, {
-      headers: { Authorization: `Bearer ${tokenUsed}` }, signal: AbortSignal.timeout?.(15_000),
-    });
-    return me.status === 401;
-  } catch {
-    return false;
+    // A private or removed notebook can fail several parallel resources at
+    // once. Share one identity check with those requests and with startup.
+    await apiFetch<User>('/auth/me');
+    return getToken() !== tokenUsed;
+  } catch (error) {
+    return getToken() !== tokenUsed || (error instanceof ApiError && error.status === 401);
   }
 }
 

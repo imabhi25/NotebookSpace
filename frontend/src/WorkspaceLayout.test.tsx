@@ -117,6 +117,17 @@ describe('Workspace navigation and progressive disclosure', () => {
     vi.spyOn(api, 'getStarterQuestions').mockResolvedValue([]);
   };
 
+  it('picks up finished imports after reopening a notebook mid-upload', async () => {
+    mockNotebook();
+    vi.mocked(api.getSources).mockResolvedValueOnce([{ ...source, status: 'processing' }]);
+    render(<App />);
+    expect(await screen.findByText('Processing...')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Ask a question about your course materials' })).toBeDisabled();
+    await waitFor(() => expect(screen.getByLabelText('Select Lecture')).toBeChecked(), { timeout: 4000 });
+    expect(screen.getByRole('textbox', { name: 'Ask a question about your course materials' })).toBeEnabled();
+    expect(api.getSources).toHaveBeenCalledTimes(2);
+  });
+
   it('remembers a cleared selection when reopening and selects only new sources', async () => {
     mockNotebook();
     const { unmount } = render(<App />);

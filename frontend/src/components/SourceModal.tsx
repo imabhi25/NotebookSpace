@@ -148,16 +148,16 @@ export const SourceModal: React.FC<SourceModalProps> = ({
           throw new Error('Please select at least one file to upload.');
         }
 
-        const MAX_UPLOAD_SIZE = 50 * 1024 * 1024;
         const results: FileUploadResult[] = [];
         setDoneCount(0);
 
         for (const file of selectedFiles) {
-          if (file.size > MAX_UPLOAD_SIZE) {
+          const maxMB = /\.(txt|md|markdown)$/i.test(file.name) ? 10 : 50;
+          if (file.size > maxMB * 1024 * 1024) {
             results.push({
               filename: file.name,
               status: 'failed',
-              reason: `File exceeds 50 MB limit (${(file.size / (1024 * 1024)).toFixed(1)} MB).`,
+              reason: `File exceeds ${maxMB} MB limit (${(file.size / (1024 * 1024)).toFixed(1)} MB).`,
             });
             setDoneCount(results.length);
             continue;
@@ -391,7 +391,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                     <p className="drop-zone-text">
                       Drop files here, or <span className="drop-zone-link">browse</span>
                     </p>
-                    <p className="drop-zone-hint">PDF, TXT, or Markdown · up to 50 MB</p>
+                    <p className="drop-zone-hint">PDF up to 50 MB · TXT or Markdown up to 10 MB</p>
                   </div>
 
                   {selectedFiles.length > 0 && (
