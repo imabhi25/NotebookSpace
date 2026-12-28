@@ -182,9 +182,10 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     if (!headers['Content-Type'] && options.body && !(options.body instanceof FormData)) {
       headers['Content-Type'] = 'application/json';
     }
-    // Allow for an idle API host to start. Bound reads, session checks and
-    // sample setup without interrupting long document uploads or chat streams.
-    const bounded = !options.method || options.method === 'GET' || !needsSession || endpoint.startsWith('/subjects/sample');
+    // Allow for an idle API host to start. Session dialogs need a retry path
+    // without interrupting long document uploads or generated answers.
+    const bounded = !options.method || options.method === 'GET' || !needsSession
+      || endpoint.startsWith('/subjects/sample') || /\/conversations(?:\/[^/]+)?$/.test(endpoint);
     const signal = options.signal ?? (bounded ? AbortSignal.timeout?.(90_000) : undefined);
     return fetch(url, { ...options, headers, signal });
   };

@@ -26,7 +26,7 @@ import { SourceReader, type ReaderNotice } from './SourceReader';
 import { useSourceText } from '../useSourceText';
 import type { PassageInput } from '../sourcePages';
 import { RetrievalMapView } from './RetrievalMapView';
-import { SessionsPopoverList } from './WorkspaceNav';
+import { SessionDialog, SessionsPopoverList } from './WorkspaceNav';
 import { abstainCopy, abstainText } from '../abstain';
 import { CommandPalette } from './CommandPalette';
 import { BackendStatus } from './BackendStatus';
@@ -200,6 +200,7 @@ interface SubjectWorkspaceViewProps {
   onSelectSources: (ids: string[]) => void;
   onSelectConversation?: (convId: string) => void;
   onCreateConversation?: () => Promise<void>;
+  creatingSession?: boolean;
   onRenameConversation?: (convId: string, title: string) => Promise<void>;
   onDeleteConversation?: (convId: string) => Promise<void>;
   onUploadFiles: (files: File[]) => Promise<void>;
@@ -257,6 +258,9 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   activeConversationId,
   onSelectConversation,
   onCreateConversation,
+  creatingSession = false,
+  onRenameConversation,
+  onDeleteConversation,
   selectedSourceIds,
   isDemoMode,
   onBackToDashboard,
@@ -554,6 +558,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   // Right contextual panel view: 'notes' | 'retrieval'
   const [contextView, setContextView] = useState<'notes' | 'retrieval'>('notes');
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [managedSession, setManagedSession] = useState<Conversation | null>(null);
   const historyRootRef = useRef<HTMLDivElement>(null);
   const historyBtnRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -723,7 +728,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   // Composer & Turn Feedback
   // The draft question is kept per notebook and session, so switching, reloading or a failed send never loses it.
   const [{ readDraft, writeDraft }] = useState(createDraftStore);
-  const draftKey = `notebookspace_draft_${subject.id}_${activeConversationId || 'new'}`;
+  const sessionDraftKey = (id: string) => `notebookspace_draft_${subject.id}_${id}`;
+  const draftKey = sessionDraftKey(activeConversationId || 'new');
   const draftKeyRef = useRef(draftKey);
   const [question, setQuestionState] = useState(() => readDraft(draftKey));
   const setQuestion = (value: string) => {
@@ -1019,7 +1025,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     }
   }, [isCreateNoteOpen, contextView, ctxW]);
   // A shortcut never opens on top of another dialog; the dialog owns the keyboard until it closes.
-  const dialogOpen = isAddSourceOpen || isCreateNoteOpen || isSettingsOpen || Boolean(viewingSource) || Boolean(renamingSource);
+  const dialogOpen = isAddSourceOpen || isCreateNoteOpen || isSettingsOpen || Boolean(viewingSource)
+    || Boolean(renamingSource) || Boolean(managedSession);
   const shortcutRef = useRef({ dialogOpen, paletteOpen, toggleSourcesPanel, toggleStudyPanel });
   shortcutRef.current = { dialogOpen, paletteOpen, toggleSourcesPanel, toggleStudyPanel };
   useEffect(() => {
@@ -1558,6 +1565,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               <div className="header-menu history-popover" role="dialog" aria-label="Conversation history">
                 <SessionsPopoverList conversations={conversations ?? []} activeConversationId={activeConversationId}
                   onNewSession={onCreateConversation ? () => { void onCreateConversation(); setHistoryOpen(false); } : undefined}
+                  managementDisabled={creatingSession || chatLoading || historyLoading}
+                  onManageSession={onRenameConversation && onDeleteConversation ? session => {
+                    setHistoryOpen(false);
+                    historyBtnRef.current?.focus();
+                    setManagedSession(session);
+                  } : undefined}
                   onSelectSession={onSelectConversation ? id => { onSelectConversation(id); setHistoryOpen(false); } : undefined} />
               </div>
             )}
@@ -1809,10 +1822,17 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
           ) : historyError ? (
             <div className="empty-state-scroll-container">
               <div className="empty-state-centered-box">
-                <p role="alert">Could not load this conversation. Check your connection and try again.</p>
+                <p role="alert">{activeConversationId
+                  ? 'Could not load this conversation. Check your connection and try again.'
+                  : 'Could not start a new session. Check your connection and try again.'}</p>
                 {activeConversationId && onSelectConversation && (
                   <button type="button" className="btn btn-secondary" onClick={() => onSelectConversation(activeConversationId)}>
                     Retry conversation
+                  </button>
+                )}
+                {!activeConversationId && onCreateConversation && (
+                  <button type="button" className="btn btn-secondary" onClick={() => void onCreateConversation()}>
+                    Retry new session
                   </button>
                 )}
               </div>
@@ -2469,6 +2489,16 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
           onRetry={() => { void handleOpenSourceViewer(viewingSource); }}
           onClose={closeViewer}
         />
+      )}
+
+      {managedSession && onRenameConversation && onDeleteConversation && (
+        <SessionDialog session={managedSession} onClose={() => setManagedSession(null)}
+          hasDraft={!!readDraft(sessionDraftKey(managedSession.id)).trim()}
+          onRename={onRenameConversation}
+          onDelete={async id => {
+            await onDeleteConversation(id);
+            writeDraft(sessionDraftKey(id), '');
+          }} />
       )}
 
       {/* Rename Source Modal */}

@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { SubjectWorkspaceView } from './components/SubjectWorkspaceView';
 import App from './App';
 import { DashboardView } from './components/DashboardView';
-import { api, setToken } from './api';
+import { api, ApiError, setToken } from './api';
 import * as exportNotes from './exportNotes';
 import { clearPrefetchCache, prefetchNotebook, takePrefetched } from './prefetch';
 import { MessageItem, Source, Subject } from './types';
@@ -223,6 +223,126 @@ describe('Workspace navigation and progressive disclosure', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
     expect(screen.getByRole('button', { name: 'Earlier' })).toHaveAttribute('aria-current', 'true');
     expect(screen.getByRole('button', { name: 'Just created' })).not.toHaveAttribute('aria-current');
+  });
+
+  const manageSession = (name: string) => {
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Manage session ' + name }));
+    return within(screen.getByRole('dialog', { name: 'Manage session' }));
+  };
+
+  it('keeps a failed session rename editable and preserves the message count on retry', async () => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Review')]);
+    vi.spyOn(api, 'getMessages').mockResolvedValue([message]);
+    const name = '🌍'.repeat(200);
+    const rename = vi.spyOn(api, 'renameConversation').mockRejectedValueOnce(new Error('Offline'))
+      .mockResolvedValue({ ...session('chat', name), message_count: undefined });
+    render(<App />);
+    await screen.findByTestId('answer-view');
+    const dialog = manageSession('Review');
+    const input = dialog.getByRole('textbox', { name: 'Session name' });
+    const save = dialog.getByRole('button', { name: 'Save' });
+    expect(input).toHaveFocus();
+    fireEvent.keyDown(input, { key: 'k', ctrlKey: true });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    expect(save).toBeDisabled();
+    fireEvent.change(input, { target: { value: '   ' } });
+    expect(save).toBeDisabled();
+    fireEvent.change(input, { target: { value: name + 'x' } });
+    expect(dialog.getByRole('alert')).toHaveTextContent('200 characters');
+    expect(save).toBeDisabled();
+    fireEvent.change(input, { target: { value: ' ' + name + ' ' } });
+    fireEvent.click(save);
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Could not rename');
+    expect(input).toHaveValue(' ' + name + ' ');
+    fireEvent.click(save);
+    await waitFor(() => expect(input).not.toBeInTheDocument());
+    expect(rename).toHaveBeenLastCalledWith(subject.id, 'chat', name);
+    expect(screen.getByRole('button', { name: 'Conversation history' })).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    expect(screen.getByRole('button', { name })).toHaveTextContent('1 message');
+  });
+
+  it('confirms session deletion, keeps the draft after failure and removes only the confirmed chat on retry', async () => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Current'), session('other', 'Other')]);
+    const read = vi.spyOn(api, 'getMessages').mockResolvedValue([message]);
+    const remove = vi.spyOn(api, 'deleteConversation').mockRejectedValueOnce(new Error('Response lost'))
+      .mockRejectedValue(new ApiError(404, 'Missing'));
+    const key = 'notebookspace_draft_' + subject.id + '_other';
+    sessionStorage.setItem(key, 'Unsent text');
+    render(<App />);
+    await screen.findByTestId('answer-view');
+    const confirm = () => {
+      fireEvent.click(manageSession('Other').getByRole('button', { name: 'Delete session' }));
+      return within(screen.getByRole('dialog', { name: 'Delete session?' }));
+    };
+    const cancel = confirm().getByRole('button', { name: 'Cancel' });
+    expect(cancel).toHaveFocus();
+    fireEvent.click(cancel);
+    expect(remove).not.toHaveBeenCalled();
+    const dialog = confirm();
+    expect(dialog.getByText(/unsent question/)).toBeVisible();
+    const button = dialog.getByRole('button', { name: 'Delete session' });
+    fireEvent.click(button);
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Could not delete');
+    expect(sessionStorage.getItem(key)).toBe('Unsent text');
+    fireEvent.click(button);
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Could not delete');
+    expect(sessionStorage.getItem(key)).toBe('Unsent text');
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Current')]);
+    fireEvent.click(button);
+    await waitFor(() => expect(button).not.toBeInTheDocument());
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(remove).toHaveBeenLastCalledWith(subject.id, 'other');
+    expect(read).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    expect(screen.queryByRole('button', { name: 'Other' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Current' })).toHaveAttribute('aria-current', 'true');
+  });
+
+  it('switches to the most recent surviving session without unmounting the note editor', async () => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Active'), session('older', 'Old'),
+      { ...session('recent', 'Recent'), updated_at: '2026-11-02' }]);
+    const read = vi.spyOn(api, 'getMessages').mockResolvedValueOnce([message])
+      .mockResolvedValue([{ ...message, id: 'a2', conversation_id: 'recent', content: 'The remaining answer.' }]);
+    vi.spyOn(api, 'deleteConversation').mockResolvedValue(undefined);
+    render(<App />);
+    await screen.findByTestId('answer-view');
+    fireEvent.click(screen.getByTestId('new-note-btn'));
+    const note = await screen.findByRole('textbox', { name: 'Note title' });
+    fireEvent.click(manageSession('Active').getByRole('button', { name: 'Delete session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session' }));
+    expect(await screen.findByText('The remaining answer.')).toBeVisible();
+    expect(read).toHaveBeenLastCalledWith(subject.id, 'recent');
+    expect(screen.getByRole('textbox', { name: 'Note title' })).toBe(note);
+    expect(api.createConversation).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('recovers after deleting the last session when its replacement fails (committed %s)', async committed => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValueOnce([session('chat', 'Last')]).mockResolvedValueOnce([])
+      .mockResolvedValue(committed ? [session('new', 'Fresh')] : []);
+    vi.spyOn(api, 'getMessages').mockResolvedValueOnce([message]).mockResolvedValue([]);
+    const remove = vi.spyOn(api, 'deleteConversation').mockResolvedValue(undefined);
+    vi.mocked(api.createConversation).mockRejectedValueOnce(new Error('Offline')).mockResolvedValue(session('new', 'Fresh'));
+    render(<App />);
+    await screen.findByTestId('answer-view');
+    fireEvent.click(manageSession('Last').getByRole('button', { name: 'Delete session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session' }));
+    const retry = await screen.findByRole('button', { name: 'Retry new session' });
+    expect(screen.queryByTestId('answer-view')).toBeNull();
+    expect(screen.getByRole('textbox', { name: /Ask a question/ })).toBeDisabled();
+    fireEvent.click(retry);
+    await screen.findByTestId('starter-state');
+    expect(remove).toHaveBeenCalledOnce();
+    expect(api.createConversation).toHaveBeenCalledTimes(committed ? 1 : 2);
+    expect(screen.getByRole('textbox', { name: /Ask a question/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    expect(screen.getByRole('button', { name: 'Fresh' })).toHaveAttribute('aria-current', 'true');
+    expect(screen.queryByRole('button', { name: 'Last' })).toBeNull();
   });
 
   it.each([

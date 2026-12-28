@@ -24,7 +24,8 @@ On two 30-question sets from an OpenStax textbook, the hybrid retriever found th
 - **Retrieval inspector.** A 2D PCA plot of the query against chunk embeddings, ranked passages with raw vs. boosted scores, and a slider to tune the hybrid (semantic + keyword) weighting.
 - **Note studio.** A rich-text editor in the side panel; one click saves an answer as a note with its citations. Note HTML is sanitized against XSS.
 - **Draft recovery.** If chat history fails to load, retry that conversation while keeping the editor open. If another tab resets the guest workspace, download the open unsaved note and question as Markdown before continuing. This download stays local.
-- **Chat history.** Removing the first question moves the automatic session title to the next question. Clearing the chat resets that title to “New Conversation” and keeps notes and sources. NotebookSpace recognizes automatic titles by matching the first question’s first 40 characters and any trailing ellipsis.
+- **Chat history.** Open the clock icon and choose the menu beside a session to rename or delete it. Deleting a session removes its messages and unsent question from this tab. Notes, sources and other sessions stay intact. Deleting the last session opens a fresh one.
+- **Automatic titles.** Removing the first question moves the automatic title to the next question. Clearing history resets that title to “New Conversation”. NotebookSpace identifies automatic titles by matching the first 40 characters of the question and any trailing ellipsis.
 
 ![Retrieval inspector with 2D PCA projection](docs/media/02-desktop-retrieval.png)
 *Retrieval details: hybrid boost slider, 2D PCA projection of the query and chunks, and passages ranked by raw cosine and final score.*
@@ -106,7 +107,10 @@ LLM_PROVIDER=fake uvicorn api.main:app --host 127.0.0.1 --port 8000
 python -m pip install playwright
 python -m playwright install chromium
 python tests/verify_guest_journey.py
+python tests/verify_remaining_flows.py
 ```
+
+The second walkthrough checks the read-only public demo, mobile session management, Stop after a reply has already been saved, source replacement, browser navigation and recovery after a lost session creation response.
 
 Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to use an existing browser, or `NOTEBOOKSPACE_SCREENSHOTS_DIR` to save screenshots. The separate API journey checks generated answers and requires a live key. Run it with `LLM_PROVIDER=gemini PYTHONPATH=. python tests/verify_e2e_journey.py`.
 
@@ -114,7 +118,7 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest) | 387 passing |
+| Frontend tests (Vitest) | 393 passing |
 | Backend tests (Pytest, PostgreSQL 16 with pgvector) | 356 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
