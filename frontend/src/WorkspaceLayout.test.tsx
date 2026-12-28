@@ -218,29 +218,33 @@ describe('Workspace navigation and progressive disclosure', () => {
     expect(screen.getByRole('button', { name: 'Just created' })).not.toHaveAttribute('aria-current');
   });
 
-  it('updates the history count when a turn is removed and the rest of the conversation is cleared', async () => {
+  it.each([
+    ['Latest', 'Latest', 'Latest'],
+    ['📒'.repeat(40) + '...', 'Second question', 'New Conversation'],
+  ])('updates counts and only replaces an automatic title after deletion (%s)', async (initial, next, empty) => {
     mockNotebook();
-    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Latest')]);
-    const question = { ...message, id: 'q', role: 'user' as const, content: 'First question' };
-    vi.spyOn(api, 'getMessages').mockResolvedValue([question, message, { ...question, id: 'q2' }, { ...message, id: 'a2' }]);
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', initial)]);
+    const question = { ...message, id: 'q', role: 'user' as const, content: '📒'.repeat(40) + ' private question' };
+    const second = { ...question, id: 'q2', content: 'Second question' };
+    vi.spyOn(api, 'getMessages').mockResolvedValue([question, message, second, { ...message, id: 'a2' }]);
     vi.spyOn(api, 'deleteMessages').mockResolvedValue(undefined);
     render(<App />);
     await screen.findAllByTestId('answer-view');
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
-    expect(screen.getByRole('button', { name: 'Latest' })).toHaveTextContent('4 messages');
+    expect(screen.getByRole('button', { name: initial })).toHaveTextContent('4 messages');
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
     fireEvent.click(screen.getAllByRole('button', { name: 'More actions' })[0]);
     fireEvent.click(screen.getByText('Remove turn'));
     await waitFor(() => expect(screen.getAllByTestId('answer-view')).toHaveLength(1));
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
-    expect(screen.getByRole('button', { name: 'Latest' })).toHaveTextContent('2 messages');
+    expect(screen.getByRole('button', { name: next })).toHaveTextContent('2 messages');
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
     fireEvent.click(screen.getByRole('button', { name: 'Notebook actions' }));
     fireEvent.click(screen.getByRole('menuitem', { name: /Delete chat history/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Delete history' }));
     await screen.findByTestId('starter-state');
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
-    expect(screen.getByRole('button', { name: 'Latest' })).not.toHaveTextContent('messages');
+    expect(screen.getByRole('button', { name: empty })).not.toHaveTextContent('messages');
   });
 
   it('keeps existing answers visible after removing the final source without allowing new questions', () => {

@@ -251,6 +251,45 @@ def test_oversized_page_stops_downloading_at_the_limit(monkeypatch):
     assert pulled["n"] <= 6
 
 
+@pytest.mark.parametrize("removal", ["pair", "request", "single"])
+def test_conversation_title_follows_the_first_remaining_question(nb, removal):
+    h, path = nb["h"], f"/subjects/{nb['sid']}/conversations"
+    chat = client.post(path, headers=h, json={}).json()
+    base = f"{path}/{chat['id']}"
+    url = base + "/messages"
+
+    def ask(question):
+        key = str(uuid.uuid4())
+        response = client.post(url, headers=h, json={"question": question, "request_id": key})
+        assert response.status_code == 200
+        return key, response.json()
+
+    def title():
+        return client.get(base, headers=h).json()["title"]
+
+    first = "📒" * 40 + " private question"
+    key, answer = ask(first)
+    ask("Keep this one")
+    assert title() == first[:40] + "..."
+    if removal == "pair":
+        query = {"message_ids": [answer["question_id"], answer["id"]]}
+        assert client.delete(url, headers=h, params=query).json() == {"deleted": 2}
+    elif removal == "request":
+        assert client.delete(f"{base}/turns/{key}", headers=h).json() == {"deleted": 2}
+    else:
+        assert client.delete(f"{url}/{answer['id']}", headers=h).status_code == 200
+        assert title() == first[:40] + "..."
+        assert client.delete(f"{url}/{answer['question_id']}", headers=h).status_code == 200
+    assert title() == "Keep this one"
+    assert client.delete(url, headers=h).json() == {"deleted": 2}
+    assert title() == "New Conversation"
+    ask("Fresh question")
+    assert title() == "Fresh question"
+    assert client.put(base, headers=h, json={"title": "My study notes"}).status_code == 200
+    assert client.delete(url, headers=h).json() == {"deleted": 2}
+    assert title() == "My study notes"
+
+
 def test_lost_chat_response_and_repeat_questions_are_different_turns(nb):
     base = f"/subjects/{nb['sid']}/conversations/{nb['conv']}"
     url, h = base + "/messages", nb["h"]

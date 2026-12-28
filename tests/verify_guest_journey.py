@@ -302,6 +302,10 @@ def check_chat(page: Page) -> str:
     expect(page.get_by_test_id("chat-history-loading")).to_have_count(0)
     expect(page.get_by_test_id("answer-view")).to_have_count(0)
     expect(page.get_by_role("heading", name=question)).to_have_count(0)
+    button(page, "Conversation history").click()
+    expect(page.locator(".history-row.active")).to_have_attribute("aria-label", "New Conversation")
+    expect(button(page, question)).to_have_count(0)
+    button(page, "Conversation history").click()
     print("Manual notebook, text ingestion, scoped retrieval, lost reply, retry and history clearing passed.")
     return page.url
 

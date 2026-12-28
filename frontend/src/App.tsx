@@ -47,6 +47,12 @@ const isDemoFromQuery =
   typeof window !== 'undefined' &&
   new URLSearchParams(window.location.search).get('demo') === 'true';
 
+// Mirror the server's first-question title without splitting a Unicode character.
+function questionTitle(question: MessageItem): string {
+  const chars = Array.from(question.content.trim());
+  return chars.slice(0, 40).join('') + (chars.length > 40 ? '...' : '');
+}
+
 // Remember exclusions per notebook. Newly added sources start selected and an
 // explicit "clear" remains empty on reload when nothing new has been added.
 function initialSelection(subjectId: string, sources: Source[]): string[] {
@@ -767,9 +773,16 @@ function NotebookApp({
       if (!stillHere()) return;
       const remaining = ids ? messages.filter((m) => !ids.includes(m.id)) : [];
       const count = remaining.filter((m) => !/^(temp|stopped|error)-/.test(m.id)).length;
-      setConversations((prev) => prev.map((c) => c.id === activeConversationId ? { ...c, message_count: count } : c));
+      const first = messages.find((m) => m.role === 'user');
+      const next = remaining.find((m) => m.role === 'user');
+      setConversations((prev) => prev.map((c) => {
+        if (c.id !== activeConversationId) return c;
+        const rename = first && first !== next && c.title === questionTitle(first);
+        const title = rename ? (next ? questionTitle(next) : 'New Conversation') : c.title;
+        return { ...c, title, message_count: count };
+      }));
       if (request === conversationRequest.current) setMessages(remaining);
-      if (!ids) {
+      if (!ids || messages.some((m) => ids.includes(m.id) && m.abstain_reason === 'stopped')) {
         try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
       }
     } catch {

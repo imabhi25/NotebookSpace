@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import datetime
 import json
 import logging
 import re
@@ -1282,14 +1283,39 @@ def delete_conversation(
                 return bool(row)
 
 
-def _touch_conversation(cur, conversation_id: str | UUID) -> None:
+def _question_title(text: str) -> str:
+    return text[:40] + ("..." if len(text) > 40 else "")
+
+
+def _touch_conversation(
+    cur, conversation_id: str | UUID, *, added_question: bool = False,
+    removed_question: tuple[datetime, UUID, str] | None = None,
+) -> None:
+    # This update locks the conversation before we read its first remaining
+    # question. A concurrent rename must never be overwritten by a stale title.
     cur.execute(
-        "UPDATE conversations SET updated_at = clock_timestamp() WHERE id = %s RETURNING subject_id",
+        "UPDATE conversations SET updated_at = clock_timestamp() WHERE id = %s RETURNING subject_id, title",
         (str(conversation_id),),
     )
     row = cur.fetchone()
-    if row:
-        _touch_subject(cur, row[0])
+    if not row:
+        return
+    subject_id, title = row
+    # Older conversations have no auto-title flag. Only replace an exact
+    # match for the removed first question, preserving custom session names.
+    if (added_question and title == "New Conversation") or (
+        removed_question and title == _question_title(removed_question[2])
+    ):
+        cur.execute(
+            """SELECT created_at, id, LEFT(content, 41) FROM messages
+               WHERE conversation_id = %s AND role = 'user' ORDER BY created_at, id LIMIT 1""",
+            (str(conversation_id),),
+        )
+        first = cur.fetchone()
+        if not removed_question or not first or removed_question[:2] < first[:2]:
+            new_title = _question_title(first[2]) if first else "New Conversation"
+            cur.execute("UPDATE conversations SET title = %s WHERE id = %s", (new_title, str(conversation_id)))
+    _touch_subject(cur, subject_id)
 
 
 class TurnChangedError(Exception):
@@ -1348,7 +1374,8 @@ def clear_conversation_messages(
             DELETE FROM messages m USING conversations c
             WHERE c.id = m.conversation_id AND c.user_id = m.user_id
               AND c.id = %s AND c.user_id = %s AND c.subject_id = %s
-              AND (%s OR m.id = ANY(%s::uuid[]));
+              AND (%s OR m.id = ANY(%s::uuid[]))
+            RETURNING m.created_at, m.id, CASE WHEN m.role = 'user' THEN LEFT(m.content, 41) END;
             """,
             (str(conversation_id), str(user_id), str(subject_id), message_ids is None, message_ids or []),
         )
@@ -1356,7 +1383,8 @@ def clear_conversation_messages(
         if message_ids is not None and count != len(set(message_ids)):
             raise TurnChangedError
         if count:
-            _touch_conversation(cur, conversation_id)
+            removed = min((row for row in cur if row[2] is not None), default=None)
+            _touch_conversation(cur, conversation_id, removed_question=removed)
         return count
 
 
@@ -1382,10 +1410,13 @@ def delete_message(
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
-                cur.execute(query + " RETURNING conversation_id", tuple(params))
+                cur.execute(
+                    query + " RETURNING conversation_id, created_at, id, CASE WHEN role = 'user' THEN LEFT(content, 41) END",
+                    tuple(params),
+                )
                 row = cur.fetchone()
                 if row:
-                    _touch_conversation(cur, row[0])
+                    _touch_conversation(cur, row[0], removed_question=row[1:] if row[3] is not None else None)
                 return bool(row)
 
 
@@ -1490,7 +1521,7 @@ def save_message(
                 row = cur.fetchone()
                 if not row:
                     raise TurnChangedError
-                _touch_conversation(cur, conversation_id)
+                _touch_conversation(cur, conversation_id, added_question=role == "user")
                 return {
                     "id": str(row[0]),
                     "conversation_id": str(row[1]),

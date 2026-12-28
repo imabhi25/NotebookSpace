@@ -1782,17 +1782,6 @@ def send_message_endpoint(
 
     settings = subj.get("settings", {})
 
-    # Auto-rename "New Conversation" on first question
-    if not payload.is_retry and conv["title"] == "New Conversation":
-        new_title = payload.question.strip()[:40]
-        if len(payload.question.strip()) > 40:
-            new_title += "..."
-        update_conversation_title(
-            user_id=current_user["id"],
-            conversation_id=conversation_id,
-            title=new_title,
-        )
-
     asst_msg = answer_notebook_question(
         question=payload.question,
         conversation_id=conversation_id,
