@@ -182,6 +182,7 @@ export function App({
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [chatLoading, setChatLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
   const [isMobileNotebooksOpen, setIsMobileNotebooksOpen] = useState(false);
   const chatAbortRef = useRef<AbortController | null>(null);
   const retryInFlight = useRef(false);
@@ -193,6 +194,7 @@ export function App({
   React.useLayoutEffect(() => { routeRef.current = route; }, [route]);
   const stillHere = () => routeRef.current === route;
   const conversationRequest = useRef(0);
+  const creatingConversation = useRef<Promise<Conversation> | null>(null);
 
   useEffect(() => {
     if (route.view === 'demo') return;
@@ -203,6 +205,7 @@ export function App({
     setMessages([]);
     setActiveConversationId(null);
     setHistoryLoading(false);
+    setHistoryError(false);
     setChatLoading(false);
 
     const load = async () => {
@@ -236,20 +239,7 @@ export function App({
       setStarterQuestions(sqs);
       setSelectedSourceIds(initialSelection(id, srcs));
       setActiveConversationId(first.id);
-      if (convs.length) {
-        const request = ++conversationRequest.current;
-        setHistoryLoading(true);
-        try {
-          const msgs = warmed?.firstMessages ?? await api.getMessages(id, first.id);
-          if (!cancelled && request === conversationRequest.current) {
-            setMessages(applyStoppedFilter(first.id, msgs));
-          }
-        } catch (err) {
-          if (request === conversationRequest.current) throw err;
-        } finally {
-          if (!cancelled && request === conversationRequest.current) setHistoryLoading(false);
-        }
-      }
+      if (convs.length) await loadHistory(id, first.id, warmed?.firstMessages);
     };
 
     void load().catch((err) => {
@@ -265,6 +255,7 @@ export function App({
     return () => {
       cancelled = true;
       conversationRequest.current++;
+      creatingConversation.current = null;
       chatAbortRef.current?.abort();
       chatAbortRef.current = null;
     };
@@ -286,42 +277,60 @@ export function App({
     } catch { return msgs; }
   };
 
-  // Switch conversation
-  const handleSelectConversation = async (convId: string) => {
-    if (!activeSubject) return;
+  // A history outage must not unmount an open editor or change the selected
+  // session on retry. Only the latest session can publish a result or error.
+  const loadHistory = async (subjectId: string, convId: string, prefetched?: MessageItem[] | null) => {
     const request = ++conversationRequest.current;
+    const current = () => request === conversationRequest.current && stillHere();
+    setHistoryError(false);
+    setHistoryLoading(true);
+    try {
+      const msgs = prefetched ?? await api.getMessages(subjectId, convId);
+      if (current()) {
+        setMessages(applyStoppedFilter(convId, msgs));
+        setConversations((prev) => prev.map((c) => c.id === convId ? { ...c, message_count: msgs.length } : c));
+      }
+    } catch {
+      if (current()) setHistoryError(true);
+    } finally {
+      if (current()) setHistoryLoading(false);
+    }
+  };
+
+  const handleSelectConversation = async (convId: string) => {
+    if (!activeSubject || (convId === activeConversationId && (chatLoading || historyLoading))) return;
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
     setChatLoading(false);
     setMessages([]);
     setActiveConversationId(convId);
-    setHistoryLoading(true);
-    try {
-      const msgs = await api.getMessages(activeSubject.id, convId);
-      if (request === conversationRequest.current) setMessages(applyStoppedFilter(convId, msgs));
-    } catch {
-      if (request === conversationRequest.current) setLoadError('Could not load this conversation. Please try again.');
-    } finally {
-      if (request === conversationRequest.current) setHistoryLoading(false);
-    }
+    await loadHistory(activeSubject.id, convId);
   };
 
   // Create new conversation
   const handleCreateConversation = async () => {
-    if (!activeSubject) return;
+    if (!activeSubject || creatingConversation.current) return;
+    const pending = api.createConversation(activeSubject.id, 'New Conversation');
+    creatingConversation.current = pending;
+    const request = conversationRequest.current;
     try {
-      const conv = await api.createConversation(activeSubject.id, 'New Conversation');
-      if (!stillHere()) return;
+      const conv = await pending;
+      if (!stillHere() || creatingConversation.current !== pending) return;
+      setConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
+      // A later selection takes precedence even if creation completed last.
+      if (request !== conversationRequest.current) return;
       conversationRequest.current++;
       chatAbortRef.current?.abort();
       chatAbortRef.current = null;
       setChatLoading(false);
       setHistoryLoading(false);
-      setConversations((prev) => [conv, ...prev]);
+      setHistoryError(false);
       setActiveConversationId(conv.id);
       setMessages([]);
     } catch (err: any) {
-      alert(err.message || 'Failed to create conversation');
+      if (stillHere() && creatingConversation.current === pending) alert(err.message || 'Failed to create conversation');
+    } finally {
+      if (creatingConversation.current === pending) creatingConversation.current = null;
     }
   };
 
@@ -481,7 +490,7 @@ export function App({
     queryText: string,
     options?: { is_retry?: boolean; retry_message_id?: string }
   ) => {
-    if (!activeSubject || !activeConversationId || chatLoading || historyLoading || chatAbortRef.current) return;
+    if (!activeSubject || !activeConversationId || chatLoading || historyLoading || historyError || chatAbortRef.current) return;
     const trimmed = queryText.trim();
     if (!trimmed) return;
 
@@ -670,7 +679,7 @@ export function App({
 
   // Keep the thread intact until the server has committed the deletion.
   const removeMessages = async (ids?: string[]) => {
-    if (!activeSubject || !activeConversationId || historyLoading || chatLoading) return;
+    if (!activeSubject || !activeConversationId || historyLoading || historyError || chatLoading) return;
     const request = ++conversationRequest.current;
     setHistoryLoading(true);
     try {
@@ -681,8 +690,11 @@ export function App({
       } else {
         await api.deleteMessages(activeSubject.id, activeConversationId, stored);
       }
-      if (request !== conversationRequest.current) return;
-      setMessages((prev) => ids ? prev.filter((m) => !ids.includes(m.id)) : []);
+      if (!stillHere()) return;
+      const remaining = ids ? messages.filter((m) => !ids.includes(m.id)) : [];
+      const count = remaining.filter((m) => !/^(temp|stopped|error)-/.test(m.id)).length;
+      setConversations((prev) => prev.map((c) => c.id === activeConversationId ? { ...c, message_count: count } : c));
+      if (request === conversationRequest.current) setMessages(remaining);
       if (!ids) {
         try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
       }
@@ -1357,10 +1369,11 @@ export function App({
               onUpdateNote={handleUpdateNote}
               onDeleteNote={handleDeleteNote}
               onDeleteMessage={handleDeleteMessage}
-              onClearChat={chatLoading || historyLoading ? undefined : () => removeMessages()}
+              onClearChat={chatLoading || historyLoading || historyError ? undefined : () => removeMessages()}
               messages={messages}
               chatLoading={chatLoading}
               historyLoading={historyLoading}
+              historyError={historyError}
               onStopGeneration={handleStopGeneration}
               onResetWorkspace={handleResetWorkspace}
             />

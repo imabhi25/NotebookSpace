@@ -214,6 +214,7 @@ interface SubjectWorkspaceViewProps {
   messages: MessageItem[];
   chatLoading: boolean;
   historyLoading?: boolean;
+  historyError?: boolean;
   onStopGeneration?: () => void;
   onResetWorkspace?: () => Promise<void>;
   /** Removes every turn of the open chat. */
@@ -270,6 +271,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   messages,
   chatLoading,
   historyLoading = false,
+  historyError = false,
   onStopGeneration,
   onResetWorkspace,
   onClearChat,
@@ -1765,7 +1767,18 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 </div>
               </div>
             </div>
-          ) : sources.length === 0 ? (
+          ) : historyError ? (
+            <div className="empty-state-scroll-container">
+              <div className="empty-state-centered-box">
+                <p role="alert">Could not load this conversation. Check your connection and try again.</p>
+                {activeConversationId && onSelectConversation && (
+                  <button type="button" className="btn btn-secondary" onClick={() => onSelectConversation(activeConversationId)}>
+                    Retry conversation
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : sources.length === 0 && messages.length === 0 ? (
             <div className="empty-state-scroll-container">
               <div className="study-intro workspace-zero-sources-box" data-testid="zero-sources-state">
                 <BrandLogo size={28} />
@@ -1845,13 +1858,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                             {msg.abstained || msg.abstain_reason === 'generation_failed' ? (
                               (() => {
                                 const copy = abstainCopy(msg, selectedSourceIds.length);
-                                const recoveryChips: string[] = [];
-                                if (selectedSourceIds.length > 0) {
-                                  recoveryChips.push('Summarize selected sources');
-                                } else if (sources.length > 0) {
-                                  recoveryChips.push('Summarize sources');
-                                }
-                                recoveryChips.push('List key topics');
+                                const recoveryChips = ['Summarize selected sources', 'List key topics'];
                                 const hasSyllabusOrPolicy = sources.some((s) =>
                                   /syllabus|policy|grading|schedule|handout|rule/i.test(s.title || s.file_name || '')
                                 );
@@ -1867,18 +1874,19 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                         ? <><span>{copy.title}.</span> <span>{copy.body}</span></>
                                         : abstainText(msg, selectedSourceIds.length)}
                                     </p>
-                                    <div className="abstain-recovery-chips" role="group" aria-label="Suggested follow-up questions">
-                                      {recoveryChips.slice(0, 3).map((chipText) => (
+                                    {someReadySelected && <div className="abstain-recovery-chips" role="group" aria-label="Suggested follow-up questions">
+                                      {recoveryChips.map((chipText) => (
                                         <button
                                           key={chipText}
                                           type="button"
+                                          disabled={chatLoading}
                                           className="starter-chip-btn abstain-recovery-chip"
                                           onClick={() => { void Promise.resolve(onSendMessage(chipText)).catch(() => undefined); }}
                                         >
                                           {chipText}
                                         </button>
                                       ))}
-                                    </div>
+                                    </div>}
                                     <div className="answer-action-toolbar">
                                       <button
                                         type="button"
@@ -2103,6 +2111,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 onStop={handleSafeStopGeneration}
                 scope={composerScope}
                 blockedReason={historyLoading ? 'Loading your conversation'
+                  : historyError ? 'Retry your conversation to continue'
                   : sources.length === 0 ? 'Add a source to start chatting'
                   : readySources.length === 0 ? 'Waiting for a ready source'
                   : !someReadySelected ? 'Select a source to ask a question' : undefined}

@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { SubjectWorkspaceView } from './components/SubjectWorkspaceView';
 import App from './App';
 import { DashboardView } from './components/DashboardView';
@@ -124,6 +124,145 @@ describe('Workspace navigation and progressive disclosure', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Ask Question' }));
     return input;
   };
+
+  const session = (id: string, title: string) => ({
+    id, title, user_id: 'guest', subject_id: subject.id, message_count: 2,
+    created_at: '2026-10-12', updated_at: '2026-10-12',
+  });
+  const selectSession = (name: string) => {
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Conversation history' })).getByRole('button', { name }));
+  };
+
+  it('keeps an unsaved note and retries only the selected conversation after a failed switch', async () => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Latest'), session('older', 'Earlier')]);
+    const read = vi.spyOn(api, 'getMessages').mockResolvedValueOnce([message])
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValue([{ ...message, conversation_id: 'older', content: 'Earlier reply' }]);
+    const save = vi.spyOn(api, 'createNote').mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({
+        id: 'note-1', title: 'New Note', content: 'Draft to keep', subject_id: subject.id, user_id: 'guest',
+        citations: [], is_saved_answer: false, created_at: '2026-10-12', updated_at: '2026-10-12',
+      });
+    render(<App />);
+    await screen.findByTestId('answer-view');
+    fireEvent.click(screen.getByTestId('new-note-btn'));
+    const body = await screen.findByRole('textbox', { name: 'Note body' });
+    body.innerHTML = 'Draft to keep';
+    fireEvent.input(body);
+    await screen.findByRole('button', { name: 'Retry save' }, { timeout: 3000 });
+    selectSession('Earlier');
+    const retry = await screen.findByRole('button', { name: 'Retry conversation' });
+    expect(screen.getByRole('textbox', { name: 'Note body' })).toHaveTextContent('Draft to keep');
+    expect(screen.getByRole('textbox', { name: /Ask a question/ })).toBeDisabled();
+    expect(screen.queryByTestId('starter-state')).toBeNull();
+    fireEvent.click(retry);
+    expect(await screen.findByText('Earlier reply')).toBeVisible();
+    expect(read.mock.calls.map(([, id]) => id)).toEqual(['chat', 'older', 'older']);
+    expect(api.getSubject).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('textbox', { name: 'Note body' })).toBe(body);
+    expect(screen.getByRole('textbox', { name: /Ask a question/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry save' }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(save.mock.calls[0]).toEqual(save.mock.calls[1]);
+  });
+
+  it('opens sources and notes when the first history request fails and recovers in place', async () => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Latest')]);
+    vi.spyOn(api, 'getMessages').mockRejectedValueOnce(new Error('Failed to read')).mockResolvedValue([message]);
+    render(<App />);
+    const retry = await screen.findByRole('button', { name: 'Retry conversation' });
+    expect(screen.getByLabelText('Select Lecture')).toBeChecked();
+    expect(screen.getByTestId('new-note-btn')).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Ask Question' })).toBeDisabled();
+    fireEvent.click(retry);
+    expect(await screen.findByTestId('answer-view')).toBeVisible();
+    expect(api.getSources).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a late history failure after another session has opened', async () => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Latest'), session('older', 'Earlier')]);
+    let fail!: (error: Error) => void;
+    vi.spyOn(api, 'getMessages').mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }))
+      .mockResolvedValue([{ ...message, conversation_id: 'older', content: 'Earlier reply' }]);
+    render(<App />);
+    await screen.findByTestId('chat-history-loading');
+    selectSession('Earlier');
+    await screen.findByText('Earlier reply');
+    await act(async () => fail(new Error('offline')));
+    expect(screen.getByText('Earlier reply')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Retry conversation' })).toBeNull();
+  });
+
+  it('creates one new chat and respects a newer selection while it is being created', async () => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Latest'), session('older', 'Earlier')]);
+    vi.spyOn(api, 'getMessages').mockResolvedValueOnce([message])
+      .mockResolvedValue([{ ...message, conversation_id: 'older', content: 'Earlier reply' }]);
+    let finish!: (value: ReturnType<typeof session>) => void;
+    vi.mocked(api.createConversation).mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    render(<App />);
+    await screen.findByTestId('answer-view');
+    selectSession('New session');
+    selectSession('New session');
+    expect(api.createConversation).toHaveBeenCalledTimes(1);
+    selectSession('Earlier');
+    await screen.findByText('Earlier reply');
+    await act(async () => finish(session('fresh', 'Just created')));
+    expect(screen.getByText('Earlier reply')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    expect(screen.getByRole('button', { name: 'Earlier' })).toHaveAttribute('aria-current', 'true');
+    expect(screen.getByRole('button', { name: 'Just created' })).not.toHaveAttribute('aria-current');
+  });
+
+  it('updates the history count when a turn is removed and the rest of the conversation is cleared', async () => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Latest')]);
+    const question = { ...message, id: 'q', role: 'user' as const, content: 'First question' };
+    vi.spyOn(api, 'getMessages').mockResolvedValue([question, message, { ...question, id: 'q2' }, { ...message, id: 'a2' }]);
+    vi.spyOn(api, 'deleteMessages').mockResolvedValue(undefined);
+    render(<App />);
+    await screen.findAllByTestId('answer-view');
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    expect(screen.getByRole('button', { name: 'Latest' })).toHaveTextContent('4 messages');
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'More actions' })[0]);
+    fireEvent.click(screen.getByText('Remove turn'));
+    await waitFor(() => expect(screen.getAllByTestId('answer-view')).toHaveLength(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    expect(screen.getByRole('button', { name: 'Latest' })).toHaveTextContent('2 messages');
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Notebook actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Delete chat history/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete history' }));
+    await screen.findByTestId('starter-state');
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
+    expect(screen.getByRole('button', { name: 'Latest' })).not.toHaveTextContent('messages');
+  });
+
+  it('keeps existing answers visible after removing the final source without allowing new questions', () => {
+    render(React.cloneElement(workspace(), {
+      sources: [], selectedSourceIds: [], messages: [{ ...message, retrieved: [
+        { source_id: 'source', file_name: 'lecture.pdf', page_number: 1, text: 'Initialization', score: 0.8 },
+      ] }],
+    }));
+    expect(screen.getByTestId('answer-view')).toHaveTextContent('Initialization establishes the invariant');
+    fireEvent.click(screen.getByRole('button', { name: 'Sources' }));
+    expect(screen.getByText('removed')).toBeVisible();
+    expect(screen.queryByTestId('zero-sources-state')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry question' })).toBeDisabled();
+    expect(screen.getByRole('textbox', { name: /Ask a question/ })).toBeDisabled();
+  });
+
+  it('does not offer follow-up questions without any selected sources', () => {
+    render(React.cloneElement(workspace(), {
+      selectedSourceIds: [], messages: [{ ...message, abstained: true, abstain_reason: 'not_found' }],
+    }));
+    expect(screen.getByTestId('abstained-view')).toBeVisible();
+    expect(screen.queryByRole('group', { name: 'Suggested follow-up questions' })).toBeNull();
+  });
 
   it.each(['Retry', 'Send'])('replays a lost answer via %s without duplicating the question', async (action) => {
     mockNotebook();
