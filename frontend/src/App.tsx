@@ -705,7 +705,10 @@ export function App({
   const handleUpdateSettings = async (settings: SubjectSettings) => {
     if (!activeSubject) return;
     const updated = await api.updateSubject(activeSubject.id, { settings });
-    if (stillHere()) setActiveSubject(updated);
+    invalidateNotebook(activeSubject.id);
+    const merge = (item: Subject) => item.id === updated.id ? { ...item, settings: updated.settings } : item;
+    setSubjects((prev) => prev.map(merge));
+    setActiveSubject((prev) => prev && merge(prev));
   };
 
   // Notes

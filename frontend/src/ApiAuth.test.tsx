@@ -59,6 +59,31 @@ const renderWorkspace = (
   );
 
 describe('Notebook settings save', () => {
+  it('combines quick changes without allowing an older save to overwrite the new settings', async () => {
+    let complete!: () => void;
+    const first = new Promise<void>(resolve => { complete = resolve; });
+    const update = vi.fn().mockReturnValueOnce(first).mockResolvedValue(undefined);
+    renderWorkspace(update);
+    fireEvent.click(screen.getByRole('button', { name: 'Notebook actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Configure chat/i }));
+    fireEvent.change(screen.getByLabelText('Response Length'), { target: { value: 'detailed' } });
+    fireEvent.change(screen.getByLabelText('Response Style'), { target: { value: 'learning-guide' } });
+    expect(screen.getByLabelText('Response Length')).toHaveValue('detailed');
+    expect(screen.getByLabelText('Response Style')).toHaveValue('learning-guide');
+    expect(update).toHaveBeenCalledTimes(1);
+    complete();
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update).toHaveBeenLastCalledWith({ response_length: 'detailed', response_style: 'learning-guide' });
+  });
+
+  it('reports a quick settings save failure even when Configure chat is closed', async () => {
+    const update = vi.fn().mockRejectedValue(new Error('Connection lost.'));
+    renderWorkspace(update);
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Answer depth/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Settings were not saved. Connection lost.');
+  });
+
   it('shows a message when the save fails', async () => {
     const onUpdateSettings = vi
       .fn()

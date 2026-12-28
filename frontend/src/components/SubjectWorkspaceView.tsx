@@ -644,27 +644,38 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     void transition.ready.catch(() => undefined);
   };
 
-  useEffect(() => {
-    if (!isSettingsOpen) setSettingsError(null);
-  }, [isSettingsOpen]);
+  const [pendingSettings, setPendingSettings] = useState<SubjectSettings | null>(null);
+  const desiredSettings = useRef<SubjectSettings | null>(null);
+  const responseSettings = pendingSettings ?? subject.settings;
 
-  // Saves one response setting. Only the two known settings are sent, since the server
-  // rejects anything else, and a failed save is shown instead of silently snapping back.
+  // Settings are stored as a pair. Merge edits into the latest choice, then
+  // send one write at a time so an earlier response cannot undo the next one.
   const saveSettings = async (patch: Partial<SubjectSettings>) => {
     const lengths: SubjectSettings['response_length'][] = ['concise', 'default', 'detailed'];
     const styles: SubjectSettings['response_style'][] = ['general', 'learning-guide'];
-    const current = subject.settings;
+    const writing = desiredSettings.current !== null;
+    const current = desiredSettings.current ?? subject.settings;
     const next: SubjectSettings = {
       response_length: current && lengths.includes(current.response_length) ? current.response_length : 'default',
       response_style: current && styles.includes(current.response_style) ? current.response_style : 'general',
       ...patch,
     };
+    desiredSettings.current = next;
+    setPendingSettings(next);
     setSettingsError(null);
-    try {
-      await onUpdateSettings(next);
-    } catch (err: any) {
-      setSettingsError(`Settings were not saved. ${err?.message || 'Please try again.'}`);
+    if (writing) return;
+    while (desiredSettings.current) {
+      const saving: SubjectSettings = desiredSettings.current;
+      try {
+        await onUpdateSettings(saving);
+      } catch (err: any) {
+        if (desiredSettings.current === saving) {
+          setSettingsError(`Settings were not saved. ${err?.message || 'Please try again.'}`);
+        }
+      }
+      if (desiredSettings.current === saving) desiredSettings.current = null;
     }
+    setPendingSettings(null);
   };
 
   const editor = useNoteEditor({ create: onCreateNote, update: onUpdateNote, remove: onDeleteNote });
@@ -1516,7 +1527,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
           </div>
           {isDemoMode && <span className="demo-pill" data-testid="demo-pill">Public demo</span>}
           <WorkspaceHeaderMenus hasChat={messages.length > 0}
-            answerDepth={subject.settings?.response_length === 'detailed' ? 'detailed' : 'concise'}
+            answerDepth={responseSettings?.response_length === 'detailed' ? 'detailed' : 'concise'}
             onAnswerDepth={(depth) => saveSettings(depth === 'detailed'
               ? { response_length: 'detailed', response_style: 'learning-guide' }
               : { response_length: 'concise', response_style: 'general' })}
@@ -2058,6 +2069,13 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
             </>
           )}
               {/* Pinned Bottom Composer */}
+              {!isSettingsOpen && settingsError && (
+                <div className="form-error-banner" role="alert">
+                  {settingsError}{' '}
+                  <button type="button" className="btn btn-secondary" onClick={openSettings}>Configure chat</button>
+                  <button type="button" className="btn btn-secondary" onClick={() => setSettingsError(null)}>Dismiss</button>
+                </div>
+              )}
               <Composer
                 question={question}
                 setQuestion={setQuestion}
@@ -2089,7 +2107,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 onAddSources={() => openAddSources()}
                 scrollDown={{ visible: showScrollDown, onClick: scrollThreadToBottom }}
                 depth={{
-                  value: subject.settings?.response_length ?? 'default',
+                  value: responseSettings?.response_length ?? 'default',
                   onChange: (v) => saveSettings({ response_length: v, response_style: v === 'detailed' ? 'learning-guide' : 'general' }),
                 }}
               />
@@ -2468,7 +2486,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 <label htmlFor="settings-resp-length">Response Length</label>
                 <select
                   id="settings-resp-length"
-                  value={subject.settings?.response_length || 'default'}
+                  value={responseSettings?.response_length || 'default'}
                   onChange={(e) =>
                     saveSettings({ response_length: e.target.value as SubjectSettings['response_length'] })
                   }
@@ -2483,7 +2501,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 <label htmlFor="settings-resp-style">Response Style</label>
                 <select
                   id="settings-resp-style"
-                  value={subject.settings?.response_style || 'general'}
+                  value={responseSettings?.response_style || 'general'}
                   onChange={(e) =>
                     saveSettings({ response_style: e.target.value as SubjectSettings['response_style'] })
                   }
@@ -2493,8 +2511,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 </select>
               </div>
 
-              <div className="settings-note">
-                Preferences are persisted per notebook for this browser session.
+              <div className="settings-note" role="status">
+                {pendingSettings ? 'Saving settings…' : 'These preferences apply to this notebook.'}
               </div>
 
               <div className="modal-actions">
