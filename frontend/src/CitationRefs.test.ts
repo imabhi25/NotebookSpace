@@ -16,6 +16,11 @@ describe('citation refs', () => {
     expect(trailingPunctuationGap(' . Next')).toBe(1);
     expect(trailingPunctuationGap(' next')).toBe(0);
   });
+  it('bounds ranges and ignores page numbers outside the API range', () => {
+    expect(parsePageList('2–4, p.5, 2, 1000000000')).toEqual([2, 3, 4, 5]);
+    expect(parsePageList('1–24, 25–40')).toHaveLength(24);
+    expect(parsePageList('0, 1000000001–1000000002')).toEqual([]);
+  });
 });
 
 describe('source titles', () => {

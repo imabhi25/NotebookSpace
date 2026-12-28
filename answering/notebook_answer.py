@@ -2,13 +2,14 @@ from collections import defaultdict
 import json
 import logging
 import os
-from pathlib import Path
+import re
 import time
 from typing import Any
 from uuid import UUID
 
 import copy
 
+from answering.citations import inline_citations, match_passage
 from answering.llm import BaseCachedLLMClient, LLMClient, LLMServiceError, get_llm_client, with_question_budget
 from db.notebook_store import (
     TurnChangedError,
@@ -498,43 +499,9 @@ def answer_notebook_question(
         )
 
     # 6. Validate Citations Server-Side
-    # Helper to match citations/claims against retrieved passages flexibly (by ID, title, filename)
-    def match_retrieved_passage(file_str: str, page_num: int) -> dict[str, Any] | None:
-        target_name = Path(str(file_str).strip()).name.lower()
-        target_raw = str(file_str).strip().lower()
-
-        for r in retrieved:
-            r_page = int(r.get("page_number", r.get("page", 0)))
-            if r_page != page_num:
-                continue
-
-            # 1. Match by stable source_id directly
-            r_src_id = str(r.get("source_id", "")).lower()
-            if r_src_id and (r_src_id == target_raw or r_src_id == target_name):
-                return r
-
-            # 2. Match by file_name, title, or alias
-            r_file = Path(str(r.get("file_name", ""))).name.lower()
-            r_title = Path(str(r.get("title", ""))).name.lower()
-            r_alias = Path(str(r.get("file", ""))).name.lower()
-            r_title_raw = str(r.get("title", "")).strip().lower()
-
-            if target_name in (r_file, r_title, r_alias) or target_raw in (r_file, r_title, r_alias, r_title_raw):
-                return r
-
-            # 3. Match by file stem (without extension)
-            if Path(target_name).stem in (Path(r_file).stem, Path(r_title).stem, Path(r_alias).stem):
-                return r
-
-        return None
-
-    # Also extract bracketed citations from answer text [file p.N] if raw_citations missed them
-    import re
-    # Provider JSON occasionally includes nulls or non-numeric pages. Collect
-    # inline references as well, then validate and deduplicate once by source ID.
+    # Provider JSON may omit references or contain invalid page values.
     raw_citations = list(raw_citations) if isinstance(raw_citations, list) else []
-    for m in re.finditer(r'\[([^\]\n]{1,512}?)\s+p(?:age|\.)?\s*(\d{1,9})\]', raw_answer, re.IGNORECASE):
-        raw_citations.append({"file": m.group(1).strip(), "page": int(m.group(2))})
+    raw_citations.extend(inline_citations(raw_answer))
 
     top_chunk_score = max(
         (float(r.get("similarity_score", r.get("score", 0.0))) for r in retrieved),
@@ -568,7 +535,7 @@ def answer_notebook_question(
                 continue
             cit_page = int(page_text)
 
-            match_r = match_retrieved_passage(str(cit["file"]), cit_page)
+            match_r = match_passage(retrieved, str(cit["file"]), cit_page)
             if match_r is not None:
                 # Filter out low-relevance noise chunks
                 if is_noise_chunk(match_r):
@@ -590,9 +557,9 @@ def answer_notebook_question(
                     "excerpt": match_r.get("text", "")[:250],
                 })
 
-    # The model drew on the materials but did not use a formal citation tag we could match: attach the
-    # top retrieved passage so the Citations panel still shows what the answer was grounded in.
-    if supported and not validated_citations and retrieved:
+    # For an untagged overview, offer the top passage. Never replace an
+    # explicit but unavailable source or page with evidence from another one.
+    if supported and not raw_citations and retrieved:
         top = max(retrieved, key=lambda r: r.get("similarity_score", r.get("score", 0.0)))
         source_id_str = str(top.get("source_id")) if top.get("source_id") else None
         file_name_val = top.get("title") or top.get("file_name") or "source"
@@ -635,7 +602,7 @@ def answer_notebook_question(
                 if not c_val:
                     continue
 
-                match_r = match_retrieved_passage(str(claim["file"]), c_page)
+                match_r = match_passage(retrieved, str(claim["file"]), c_page)
                 if match_r is None:
                     continue
 

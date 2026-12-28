@@ -9,13 +9,16 @@ export const createCitationRegex = (): RegExp => new RegExp(CITATION_PATTERN, 'g
 /** Expands "1, 2", "1-3", "1 & 2" and "1, p.2" into [1, 2], [1, 2, 3], ... (de-duplicated, capped). */
 export function parsePageList(raw: string): number[] {
   const pages: number[] = [];
-  const add = (n: number) => { if (n > 0 && !pages.includes(n) && pages.length < 24) pages.push(n); };
+  const valid = (n: number) => Number.isSafeInteger(n) && n > 0 && n < 1_000_000_000;
+  const add = (n: number) => { if (valid(n) && !pages.includes(n) && pages.length < 24) pages.push(n); };
   const cleaned = raw.replace(/pp?\.?/gi, ' ').replace(/\band\b|&/gi, ',');
   for (const part of cleaned.split(',')) {
+    if (pages.length === 24) break;
     const range = part.match(/(\d+)\s*[-–]\s*(\d+)/);
     if (range) {
       const from = parseInt(range[1], 10);
       const to = parseInt(range[2], 10);
+      if (!valid(from) || !valid(to)) continue;
       if (to >= from && to - from < 24) for (let n = from; n <= to; n += 1) add(n);
       else { add(from); add(to); }
       continue;
