@@ -46,6 +46,17 @@ const isDemoFromQuery =
   typeof window !== 'undefined' &&
   new URLSearchParams(window.location.search).get('demo') === 'true';
 
+// Remember exclusions per notebook. Newly added sources start selected and an
+// explicit "clear" remains empty on reload when nothing new has been added.
+function initialSelection(subjectId: string, sources: Source[]): string[] {
+  let excluded = new Set<string>();
+  try {
+    const ids = JSON.parse(localStorage.getItem(`notebookspace_excluded_${subjectId}`) || '[]');
+    if (Array.isArray(ids)) excluded = new Set(ids);
+  } catch { /* storage is optional */ }
+  return sources.filter((s) => s.status === 'ready' && !excluded.has(s.id)).map((s) => s.id);
+}
+
 // The workspace (chat, sources, inspector, math rendering) is the largest view; load it on demand.
 const SubjectWorkspaceView = lazyView(
   () => import('./components/SubjectWorkspaceView').then((m) => m.SubjectWorkspaceView),
@@ -202,7 +213,7 @@ export function App({
       setConversations(convs.length ? convs : [first]);
       setNotes(nts);
       setStarterQuestions(sqs);
-      setSelectedSourceIds(srcs.filter((s) => s.status === 'ready').map((s) => s.id));
+      setSelectedSourceIds(initialSelection(id, srcs));
       setActiveConversationId(first.id);
       if (convs.length) {
         const request = ++conversationRequest.current;
@@ -309,6 +320,7 @@ export function App({
     if (!activeSubject) return;
     try {
       await api.deleteConversation(activeSubject.id, convId);
+      if (!stillHere()) return;
       const remaining = conversations.filter((c) => c.id !== convId);
       setConversations(remaining);
       if (activeConversationId === convId) {
@@ -323,82 +335,77 @@ export function App({
     }
   };
 
-  // Source upload / add handlers
+  const selectSources = (ids: string[]) => {
+    if (!activeSubject) return;
+    const selected = new Set(ids);
+    const ready = sources.filter((s) => s.status === 'ready');
+    setSelectedSourceIds(ready.filter((s) => selected.has(s.id)).map((s) => s.id));
+    try {
+      const excluded = ready.filter((s) => !selected.has(s.id)).map((s) => s.id);
+      localStorage.setItem(`notebookspace_excluded_${activeSubject.id}`, JSON.stringify(excluded));
+    } catch { /* selection remains available in memory */ }
+  };
+
+  const starterRequest = useRef(0);
+  const refreshStarters = async (subjectId: string) => {
+    const request = ++starterRequest.current;
+    const suggestions = await api.getStarterQuestions(subjectId).catch(() => []);
+    if (stillHere() && request === starterRequest.current) setStarterQuestions(suggestions);
+  };
+
+  // A 200 response can carry a failed source. Keep the row for Retry, leave it
+  // out of the selection and surface the error without discarding pasted text.
+  const receiveSource = (source: Source, added = true) => {
+    if (!stillHere()) return;
+    const autoSelect = initialSelection(source.subject_id, [source]).length > 0;
+    setSources((prev) => added
+      ? [source, ...prev.filter((s) => s.id !== source.id)]
+      : prev.map((s) => s.id === source.id ? source : s));
+    setSelectedSourceIds((prev) => {
+      if (source.status !== 'ready') return prev.filter((id) => id !== source.id);
+      if (prev.includes(source.id) || !autoSelect) return prev;
+      return [...prev, source.id];
+    });
+    void refreshStarters(source.subject_id);
+    if (source.status === 'failed') throw new Error(source.error_message || 'Could not process this source.');
+  };
+
   const handleUploadFiles = async (files: File[]) => {
     if (!activeSubject) return;
-    for (const f of files) {
-      try {
-        const newSrc = await api.uploadSource(activeSubject.id, f);
-        setSources((prev) => [newSrc, ...prev.filter((s) => s.id !== newSrc.id)]);
-        if (newSrc.status === 'ready') {
-          setSelectedSourceIds((prev) => [...prev, newSrc.id]);
-        } else if (newSrc.status === 'failed') {
-          throw new Error(newSrc.error_message || 'Processing failed');
-        }
-      } catch (err: any) {
-        throw err;
-      }
-    }
-    const sqs = await api.getStarterQuestions(activeSubject.id).catch(() => []);
-    setStarterQuestions(sqs);
+    for (const file of files) receiveSource(await api.uploadSource(activeSubject.id, file));
   };
 
   const handlePasteText = async (title: string, text: string) => {
-    if (!activeSubject) return;
-    const newSrc = await api.pasteSource(activeSubject.id, title, text);
-    setSources((prev) => [newSrc, ...prev.filter((s) => s.id !== newSrc.id)]);
-    if (newSrc.status === 'ready') {
-      setSelectedSourceIds((prev) => [...prev, newSrc.id]);
-    }
-    const sqs = await api.getStarterQuestions(activeSubject.id);
-    setStarterQuestions(sqs);
+    if (activeSubject) receiveSource(await api.pasteSource(activeSubject.id, title, text));
   };
 
   const handleAddUrl = async (url: string, title?: string) => {
-    if (!activeSubject) return;
-    const newSrc = await api.urlSource(activeSubject.id, url, title);
-    setSources((prev) => [newSrc, ...prev.filter((s) => s.id !== newSrc.id)]);
-    if (newSrc.status === 'ready') {
-      setSelectedSourceIds((prev) => [...prev, newSrc.id]);
-    }
-    const sqs = await api.getStarterQuestions(activeSubject.id);
-    setStarterQuestions(sqs);
-    if (newSrc.status === 'failed') {
-      throw new Error(newSrc.error_message || 'Failed to fetch webpage.');
-    }
+    if (activeSubject) receiveSource(await api.urlSource(activeSubject.id, url, title));
   };
 
   const handleRenameSource = async (sourceId: string, title: string) => {
     if (!activeSubject) return;
     const updated = await api.renameSource(activeSubject.id, sourceId, title);
+    if (!stillHere()) return;
     setSources((prev) => prev.map((s) => (s.id === sourceId ? { ...s, title: updated.title } : s)));
+    void refreshStarters(activeSubject.id);
   };
 
   const handleDeleteSource = async (sourceId: string) => {
     if (!activeSubject) return;
     await api.deleteSource(activeSubject.id, sourceId);
+    if (!stillHere()) return;
     setSources((prev) => prev.filter((s) => s.id !== sourceId));
     setSelectedSourceIds((prev) => prev.filter((id) => id !== sourceId));
-    const sqs = await api.getStarterQuestions(activeSubject.id);
-    setStarterQuestions(sqs);
+    void refreshStarters(activeSubject.id);
   };
 
   const handleRetrySource = async (sourceId: string) => {
-    if (!activeSubject) return;
-    const retried = await api.retrySource(activeSubject.id, sourceId);
-    setSources((prev) => prev.map((s) => (s.id === sourceId ? retried : s)));
-    if (retried.status === 'ready') {
-      setSelectedSourceIds((prev) => [...prev, retried.id]);
-    }
+    if (activeSubject) receiveSource(await api.retrySource(activeSubject.id, sourceId), false);
   };
 
   const handleReplaceSource = async (sourceId: string, file: File) => {
-    if (!activeSubject) return;
-    const replaced = await api.replaceSource(activeSubject.id, sourceId, file);
-    setSources((prev) => prev.map((s) => (s.id === sourceId ? replaced : s)));
-    if (replaced.status === 'ready' && !selectedSourceIds.includes(replaced.id)) {
-      setSelectedSourceIds((prev) => [...prev, replaced.id]);
-    }
+    if (activeSubject) receiveSource(await api.replaceSource(activeSubject.id, sourceId, file), false);
   };
 
   // Send grounded chat message
@@ -574,7 +581,7 @@ export function App({
   const handleUpdateSettings = async (settings: SubjectSettings) => {
     if (!activeSubject) return;
     const updated = await api.updateSubject(activeSubject.id, { settings });
-    setActiveSubject(updated);
+    if (stillHere()) setActiveSubject(updated);
   };
 
   // Notes
@@ -1174,7 +1181,7 @@ export function App({
               isDemoMode={isDemoMode}
               currentUser={currentUser}
               onBackToDashboard={() => navigateTo('notebooks')}
-              onSelectSources={setSelectedSourceIds}
+              onSelectSources={selectSources}
               onSelectConversation={handleSelectConversation}
               onCreateConversation={handleCreateConversation}
               onRenameConversation={handleRenameConversation}

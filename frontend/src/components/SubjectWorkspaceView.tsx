@@ -545,6 +545,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     setSelectedRetrievalMessageId(null);
   }, [activeConversationId]);
 
+  useEffect(() => {
+    if (selectedRetrievalMessageId && !messages.some((m) => m.id === selectedRetrievalMessageId)) {
+      setSelectedRetrievalMessageId(null);
+    }
+  }, [messages, selectedRetrievalMessageId]);
+
   // Search queries
   const [sourceSearch, setSourceSearch] = useState('');
   const [autoRename, setAutoRename] = useState<boolean>(readAutoRename);
@@ -731,7 +737,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
         } else if (isSettingsOpen) {
           setIsSettingsOpen(false);
         } else if (viewingSource) {
-          setViewingSource(null);
+          closeViewer();
         } else if (isAddSourceOpen) {
           setIsAddSourceOpen(false);
         } else if (contextOverlayOpen) {
@@ -800,24 +806,33 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
 
   const handleReplaceFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0] && replacingSourceId) {
-      await onReplaceSource(replacingSourceId, e.target.files[0]);
-      setReplacingSourceId(null);
-      e.target.value = '';
+      try {
+        await onReplaceSource(replacingSourceId, e.target.files[0]);
+      } catch (err: any) {
+        alert(err.message || 'Could not replace this source.');
+      } finally {
+        setReplacingSourceId(null);
+        e.target.value = '';
+      }
     }
   };
 
   // View full source content modal
+  const viewerRequest = useRef(0);
+  const closeViewer = () => { viewerRequest.current++; setViewingSource(null); };
   const handleOpenSourceViewer = async (s: Source) => {
+    const request = ++viewerRequest.current;
     setViewingSource(s);
     setViewerStatus('loading');
     try {
       const full = await api.getSourceDetail(subject.id, s.id);
+      if (request !== viewerRequest.current) return;
       if (full) {
         setViewingSource(full);
       }
       setViewerStatus('ready');
     } catch (err) {
-      console.error('Failed to load source detail:', err);
+      if (request !== viewerRequest.current) return;
       setViewerStatus('error');
     }
   };
@@ -1052,9 +1067,9 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     const activeCit: ActiveCitation = { ...cit, messageId };
     setSelectedCitation(activeCit);
 
-    const matchingSource =
-      sources.find((s) => s.id === cit.source_id) ??
-      sources.find((s) => normalizeFileName(s.file_name) === normalizeFileName(cit.file) || s.title === cit.file);
+    const matchingSource = cit.source_id
+      ? sources.find((s) => s.id === cit.source_id)
+      : sources.find((s) => normalizeFileName(s.file_name) === normalizeFileName(cit.file) || s.title === cit.file);
 
     const fallbackSrc: Source = {
       id: cit.source_id || 'removed-source',
@@ -1082,12 +1097,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     );
   };
 
-  const handleSelectPassageFromRetrieval = (fileName: string, pageNumber: number) => {
-    const matchingSource = sources.find((s) => s.file_name === fileName || s.title === fileName);
+  const handleSelectPassageFromRetrieval = (fileName: string, pageNumber: number, sourceId: string) => {
+    const matchingSource = sources.find((s) => s.id === sourceId);
     const cit: Citation = {
       file: fileName,
       page: pageNumber,
-      source_id: matchingSource?.id,
+      source_id: sourceId,
       source_version: matchingSource?.version ?? 1,
     };
     handleSelectCitation(cit, '');
@@ -1487,7 +1502,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               : { response_length: 'concise', response_style: 'general' })}
             onConfigureChat={openSettings}
             onCustomize={() => setRenameTick((n) => n + 1)}
-            onRetrievalAnalytics={() => openContext('retrieval')}
+            onRetrievalAnalytics={() => { setSelectedRetrievalMessageId(null); openContext('retrieval'); }}
             onExportNotes={exportNotes}
             onClearChat={onClearChat}
             onResetWorkspace={onResetWorkspace} />
@@ -1660,10 +1675,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                             onView={() => handleOpenSourceViewer(s)}
                             onRead={() => openSourceInReader(s)}
                             onRename={() => { setRenamingSource(s); setNewSourceTitle(s.title); }}
-                            onRetry={() => onRetrySource(s.id)}
+                            onRetry={() => { void onRetrySource(s.id).catch((err) => alert(err.message || 'Could not retry this source.')); }}
                             onReplace={() => handleTriggerReplace(s.id)}
                             onRemove={() => {
-                              if (window.confirm(`Remove source "${s.title}" from this notebook?`)) onDeleteSource(s.id);
+                              if (window.confirm(`Remove source "${s.title}" from this notebook?`)) {
+                                void onDeleteSource(s.id).catch((err) => alert(err.message || 'Could not delete this source.'));
+                              }
                             }}
                           />
                         ))}
@@ -2308,7 +2325,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 subjectId={subject.id}
                 conversationId={activeConversationId || (messages.length > 0 ? messages[0].conversation_id : undefined)}
                 messageId={selectedRetrievalMessageId || undefined}
-                selectedSourceIds={selectedSourceIds}
+                selectedSourceIds={selectedRetrievalMessageId ? undefined : selectedSourceIds}
                 sources={sources}
                 onSelectPassage={handleSelectPassageFromRetrieval}
               />
@@ -2345,7 +2362,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
           source={viewingSource}
           status={viewerStatus}
           onRetry={() => { void handleOpenSourceViewer(viewingSource); }}
-          onClose={() => setViewingSource(null)}
+          onClose={closeViewer}
         />
       )}
 
@@ -2364,8 +2381,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (newSourceTitle.trim()) {
-                  await onRenameSource(renamingSource.id, newSourceTitle.trim());
-                  setRenamingSource(null);
+                  try {
+                    await onRenameSource(renamingSource.id, newSourceTitle.trim());
+                    setRenamingSource(null);
+                  } catch (err: any) {
+                    alert(err.message || 'Could not rename this source.');
+                  }
                 }
               }}
               className="modal-form"
@@ -2373,7 +2394,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               <div className="form-group">
                 <label htmlFor="rename-src-input">Display Title</label>
                 <input
-                  id="rename-src-input"
+                  id="rename-src-input" maxLength={200}
                   type="text"
                   required
                   value={newSourceTitle}

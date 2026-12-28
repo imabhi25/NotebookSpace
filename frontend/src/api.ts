@@ -546,7 +546,8 @@ export const api = {
     if (options?.conversationId) params.append('conversation_id', options.conversationId);
     if (options?.messageId) params.append('message_id', options.messageId);
     if (options?.question) params.append('question', options.question);
-    if (options?.selectedSourceIds && options.selectedSourceIds.length > 0) {
+    if (options?.selectedSourceIds) {
+      if (options.selectedSourceIds.length === 0) params.append('selected_source_ids', '');
       for (const sid of options.selectedSourceIds) {
         params.append('selected_source_ids', sid);
       }

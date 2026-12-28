@@ -12,6 +12,12 @@ describe('getSourceDetail', () => {
   // The client may call the guest-session endpoint first; look only at the source request.
   const sourceUrls = (f: ReturnType<typeof stub>) =>
     f.mock.calls.map(c => String(c[0])).filter(u => u.includes('/sources/'));
+  it('distinguishes explicitly cleared retrieval sources from the default scope', async () => {
+    const f = stub();
+    await api.getRetrievalMap('s1', { selectedSourceIds: [] });
+    await api.getRetrievalMap('s1');
+    expect(f.mock.calls.map(([url]) => String(url).split('/retrieval-map')[1])).toEqual(['?selected_source_ids=', '']);
+  });
   it('keeps the default request unchanged', async () => {
     const f = stub();
     await api.getSourceDetail('s1', 'x1');

@@ -5,6 +5,8 @@ Projects stored chunk embeddings and question query vector into a shared 3D coor
 Provides in-memory caching keyed by notebook sources and their versions.
 """
 
+from collections import OrderedDict
+from threading import Lock
 from typing import Any, Sequence
 from uuid import UUID
 import numpy as np
@@ -13,19 +15,39 @@ from db.connection import get_connection
 from db.notebook_store import extract_key_terms
 from ingestion.embedder import embed_text
 
-# In-memory cache: (subject_id, tuple(sorted((source_id, version)))) -> cached data
-_retrieval_map_cache: dict[tuple, dict[str, Any]] = {}
+# Each selection keeps embeddings and the full passage text. Bound both the
+# number and size of entries on the small API host.
+_retrieval_map_cache: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_cache_lock = Lock()
+_MAX_MAPS = 16
+_MAX_CACHE_BYTES = 16 * 1024 * 1024
+_cache_generation = 0
+
+
+def _cache_map(key: tuple, result: dict[str, Any], generation: int) -> None:
+    size = sum(a.nbytes for a in result.values() if isinstance(a, np.ndarray))
+    size += sum(len(row["text"].encode("utf-8")) + 512 for row in result["chunks_meta"])
+    if size > _MAX_CACHE_BYTES:
+        return
+    with _cache_lock:
+        if generation != _cache_generation:
+            return  # a source changed during the fit
+        result["_cache_bytes"] = size
+        _retrieval_map_cache[key] = result
+        _retrieval_map_cache.move_to_end(key)
+        while (len(_retrieval_map_cache) > _MAX_MAPS
+               or sum(v["_cache_bytes"] for v in _retrieval_map_cache.values()) > _MAX_CACHE_BYTES):
+            _retrieval_map_cache.popitem(last=False)
 
 
 def invalidate_retrieval_map_cache(subject_id: str | None = None) -> None:
     """Invalidate cache entries for a given subject (or all if subject_id is None)."""
-    if subject_id is None:
-        _retrieval_map_cache.clear()
-    else:
-        sid_str = str(subject_id)
-        keys_to_del = [k for k in _retrieval_map_cache if k[0] == sid_str]
-        for k in keys_to_del:
-            _retrieval_map_cache.pop(k, None)
+    global _cache_generation
+    with _cache_lock:
+        _cache_generation += 1
+        for key in list(_retrieval_map_cache):
+            if subject_id is None or key[0] == str(subject_id):
+                del _retrieval_map_cache[key]
 
 
 def compute_pca_3d(
@@ -100,11 +122,14 @@ def get_or_fit_retrieval_map(
     """
     sel_set = {str(sid) for sid in selected_source_ids}
     sel_sources = [s for s in sources if str(s["id"]) in sel_set and s.get("status") == "ready"]
-    sources_key = tuple(sorted((str(s["id"]), int(s.get("version", 1))) for s in sel_sources))
-    cache_key = (str(subject_id), sources_key)
+    sources_key = tuple(sorted((str(s["id"]), int(s.get("version", 1)), s.get("title")) for s in sel_sources))
+    cache_key = (str(subject_id), str(user_id), sources_key)
 
-    if cache_key in _retrieval_map_cache:
-        return _retrieval_map_cache[cache_key]
+    with _cache_lock:
+        generation = _cache_generation
+        if cache_key in _retrieval_map_cache:
+            _retrieval_map_cache.move_to_end(cache_key)
+            return _retrieval_map_cache[cache_key]
 
     if not sel_sources:
         empty_res = {
@@ -114,7 +139,6 @@ def get_or_fit_retrieval_map(
             "mean": np.zeros((384,), dtype=np.float32),
             "components": np.eye(3, 384, dtype=np.float32),
         }
-        _retrieval_map_cache[cache_key] = empty_res
         return empty_res
 
     source_ids_str = [str(s["id"]) for s in sel_sources]
@@ -128,10 +152,12 @@ def get_or_fit_retrieval_map(
                 FROM chunks
                 WHERE user_id = %s
                   AND subject_id = %s
-                  AND source_id = ANY(%s::uuid[])
+                  AND (source_id, source_version) IN (
+                      SELECT * FROM unnest(%s::uuid[], %s::int[])
+                  )
                 ORDER BY source_id, page_number ASC, chunk_index ASC;
                 """,
-                (str(user_id), str(subject_id), source_ids_str),
+                (str(user_id), str(subject_id), source_ids_str, [s.get("version", 1) for s in sel_sources]),
             )
             rows = cur.fetchall()
 
@@ -173,7 +199,7 @@ def get_or_fit_retrieval_map(
         "mean": mean,
         "components": components,
     }
-    _retrieval_map_cache[cache_key] = result
+    _cache_map(cache_key, result, generation)
     return result
 
 
@@ -214,7 +240,7 @@ def build_retrieval_map_payload(
     query_vector = None
     key_terms = []
 
-    if question and question.strip():
+    if chunks_meta and question and question.strip():
         # Re-embed question with local FastEmbed (no paid/external API)
         q_emb = embed_text(question.strip())
         query_vector = np.array(q_emb, dtype=np.float32)
@@ -295,11 +321,12 @@ def build_retrieval_map_payload(
 
     abstained = message_abstained
     abstain_reason = message_abstain_reason
-    if not message_retrieved and question and top_score < support_min_score:
+    if message_retrieved is None and question and top_score < support_min_score:
         abstained = True
         abstain_reason = "low_retrieval_score"
 
-    retrieved_chunk_ids = list(retrieved_map.keys())
+    visible_ids = {c["id"] for c in output_chunks}
+    retrieved_chunk_ids = [cid for cid in retrieved_map if cid in visible_ids]
 
     return {
         "subject_id": str(subject_id),

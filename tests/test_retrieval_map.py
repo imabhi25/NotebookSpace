@@ -97,6 +97,18 @@ def test_retrieval_map_api_endpoint(monkeypatch):
             headers=headers,
         )
         assert ask_resp.status_code == 200
+        path = f"/subjects/{sid}/retrieval-map"
+        saved = {"conversation_id": cid, "message_id": ask_resp.json()["id"]}
+        assert client.get(path, params={**saved, "message_id": str(uuid.uuid4())}, headers=headers).status_code == 404
+        other = client.post("/subjects", json={"name": "Different notebook"}, headers=headers).json()
+        assert client.get(f"/subjects/{other['id']}/retrieval-map", params=saved, headers=headers).status_code == 404
+
+        # A cleared selection has a different meaning from an omitted selection.
+        cleared = client.get(path, params={**saved, "selected_source_ids": ""}, headers=headers).json()
+        assert cleared["chunks"] == [] and cleared["retrieved_chunk_ids"] == []
+        historical = client.get(path, params=saved, headers=headers).json()
+        assert {c["source_id"] for c in historical["chunks"]} == {src1["id"], src2["id"]}
+        assert historical["retrieved_chunk_ids"]
 
         # Query retrieval map
         resp = client.get(
@@ -119,6 +131,29 @@ def test_retrieval_map_api_endpoint(monkeypatch):
             assert "raw_cosine" in c
             assert "score" in c
 
+        replaced = client.post(
+            f"/subjects/{sid}/sources/{src2['id']}/replace",
+            files={"file": ("revision.txt", b"This is an unrelated study guide.", "text/plain")},
+            headers=headers,
+        ).json()
+        assert replaced["version"] == 2
+        historical = client.get(path, params=saved, headers=headers).json()
+        assert {c["source_id"] for c in historical["chunks"]} == {src1["id"]}
+        assert set(historical["retrieved_chunk_ids"]) <= {c["id"] for c in historical["chunks"]}
+        current = client.get(
+            path, params={"conversation_id": cid, "selected_source_ids": src2["id"]}, headers=headers,
+        ).json()
+        assert [c["file_name"] for c in current["chunks"]] == ["revision.txt"]
+        assert current["retrieved_chunk_ids"] == []
+
+        no_sources = client.post(
+            f"/subjects/{sid}/conversations/{cid}/messages",
+            json={"question": "What is an eigenvector?", "selected_source_ids": []}, headers=headers,
+        ).json()
+        empty = client.get(path, params={**saved, "message_id": no_sources["id"]}, headers=headers).json()
+        assert empty["chunks"] == []
+        assert empty["abstain_reason"] == "no_sources_selected"
+
         # Cache invalidation via delete source
         del_resp = client.delete(f"/subjects/{sid}/sources/{src2['id']}", headers=headers)
         assert del_resp.status_code == 200
@@ -128,6 +163,30 @@ def test_retrieval_map_api_endpoint(monkeypatch):
 
     finally:
         _delete_user(user_id)
+
+
+def test_retrieval_cache_respects_identity_title_and_limits(monkeypatch):
+    from answering import retrieval_map
+
+    user, subject, source = (str(uuid.uuid4()) for _ in range(3))
+
+    def fit(title, owner=user):
+        return get_or_fit_retrieval_map(
+            owner, subject, [source], [{"id": source, "title": title, "version": 1, "status": "ready"}],
+        )
+
+    invalidate_retrieval_map_cache()
+    monkeypatch.setattr(retrieval_map, "_MAX_MAPS", 2)
+    original = fit("Original")
+    assert fit("Original") is original
+    assert fit("Original", str(uuid.uuid4())) is not original
+    assert fit("Renamed") is not original
+    assert len(_retrieval_map_cache) == 2
+    assert fit("Original") is not original  # oldest was evicted
+    invalidate_retrieval_map_cache()
+    monkeypatch.setattr(retrieval_map, "_MAX_CACHE_BYTES", 1)
+    fit("Too large")
+    assert not _retrieval_map_cache
 
 
 def test_keyword_boost_flips_ranking():

@@ -102,7 +102,7 @@ describe('Workspace navigation and progressive disclosure', () => {
     expect(back).toHaveBeenCalledOnce();
   });
 
-  it('returns to the dashboard without reopening the first notebook', async () => {
+  const mockNotebook = () => {
     window.history.replaceState({}, '', '/subject/' + subject.id);
     vi.spyOn(api, 'ensureSession').mockResolvedValue({ id: 'guest', email: 'Guest Workspace' });
     vi.spyOn(api, 'getSubjects').mockResolvedValue([subject]);
@@ -115,6 +115,24 @@ describe('Workspace navigation and progressive disclosure', () => {
     });
     vi.spyOn(api, 'getNotes').mockResolvedValue([]);
     vi.spyOn(api, 'getStarterQuestions').mockResolvedValue([]);
+  };
+
+  it('remembers a cleared selection when reopening and selects only new sources', async () => {
+    mockNotebook();
+    const { unmount } = render(<App />);
+    const selectAll = await screen.findByTestId('select-all-sources');
+    expect(selectAll).toBeChecked();
+    fireEvent.click(selectAll);
+    expect(selectAll).not.toBeChecked();
+    unmount();
+    vi.mocked(api.getSources).mockResolvedValue([source, { ...source, id: 'second', title: 'New file' }]);
+    render(<App />);
+    expect(await screen.findByLabelText('Select Lecture')).not.toBeChecked();
+    expect(screen.getByLabelText('Select New file')).toBeChecked();
+  });
+
+  it('returns to the dashboard without reopening the first notebook', async () => {
+    mockNotebook();
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: "Back to notebooks" }));
     await waitFor(() => expect(screen.getByRole('heading', { name: 'My notebooks' })).toBeVisible());

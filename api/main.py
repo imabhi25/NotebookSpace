@@ -262,6 +262,7 @@ def check_user_ask_rate_limit(user_id: str, limit: int = 15) -> None:
 
 
 guest_session_history: dict[str, list[float]] = defaultdict(list)
+retrieval_map_history: dict[str, list[float]] = defaultdict(list)
 
 
 def get_guest_sessions_limit() -> int:
@@ -290,6 +291,7 @@ def reset_rate_limits() -> None:
     ask_rate_limit_history.clear()
     user_ask_history.clear()
     guest_session_history.clear()
+    retrieval_map_history.clear()
 
 
 # Response settings a notebook may store. Anything else is rejected.
@@ -943,6 +945,7 @@ def delete_subject_endpoint(
     deleted = delete_subject(user_id=current_user["id"], subject_id=subject_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Subject not found.")
+    invalidate_retrieval_map_cache(subject_id)
     return {"message": "Subject successfully deleted."}
 
 
@@ -1884,47 +1887,50 @@ def get_retrieval_map_endpoint(
     Optionally projects a question and computes raw cosine similarity, keyword-boosted score,
     matched terms, and whether the answer abstained.
     """
-    check_user_ask_rate_limit(current_user["id"])
-    subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
-    if not subj:
+    user_id = current_user["id"]
+    _enforce_rate_limit(retrieval_map_history, user_id, 30, "Too many retrieval views. Try again in a minute.")
+    if not get_subject_by_id(user_id=user_id, subject_id=subject_id):
         raise HTTPException(status_code=404, detail="Subject not found.")
 
-    sources = get_sources_for_subject(user_id=current_user["id"], subject_id=subject_id)
-
-    # If selected_source_ids not explicitly provided, use all ready sources
-    if not selected_source_ids:
-        selected_source_ids = [s["id"] for s in sources if s["status"] == "ready"]
-    else:
-        # validate they belong to this subject
-        valid_ids = {s["id"] for s in sources}
-        selected_source_ids = [sid for sid in selected_source_ids if sid in valid_ids]
-
-    target_msg = None
     all_msgs = []
     if conversation_id:
-        all_msgs = get_messages_for_conversation(user_id=current_user["id"], conversation_id=conversation_id)
+        conv = get_conversation_by_id(user_id=user_id, conversation_id=conversation_id)
+        if not conv or conv["subject_id"] != subject_id:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        all_msgs = get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id)
 
-    if message_id and all_msgs:
-        target_msg = next((m for m in all_msgs if str(m.get("id")) == str(message_id)), None)
-    elif all_msgs:
-        target_msg = next((m for m in reversed(all_msgs) if m.get("role") == "assistant"), None)
+    target_msg = next((
+        m for m in reversed(all_msgs)
+        if m["role"] == "assistant" and (not message_id or m["id"] == message_id)
+    ), None)
+    if message_id and not target_msg:
+        raise HTTPException(status_code=404, detail="Message not found.")
 
+    sources = get_sources_for_subject(user_id=user_id, subject_id=subject_id)
+    ready = {s["id"]: s["version"] for s in sources if s["status"] == "ready"}
     q_text = question
     msg_retrieved = None
     abstained = False
     abstain_reason = None
-
-    if target_msg:
+    # Omitting the selection requests the saved scope. An explicitly empty
+    # selection is intentional and must never expand to the whole notebook.
+    saved_ids = set(target_msg.get("selected_source_ids") or []) if target_msg else set()
+    versions = (target_msg.get("source_versions") or {}) if target_msg else {}
+    saved_scope = {sid for sid in saved_ids if sid in ready and versions.get(sid, ready[sid]) == ready[sid]}
+    chosen = set(selected_source_ids) if selected_source_ids is not None else set(ready)
+    inspect_saved = bool(message_id) or (question is None and selected_source_ids is None)
+    if target_msg and inspect_saved:
+        chosen &= saved_scope
+    if target_msg and (inspect_saved or (question is None and chosen == saved_scope == saved_ids)):
         msg_retrieved = target_msg.get("retrieved") or []
         abstained = bool(target_msg.get("abstained", False))
         abstain_reason = target_msg.get("abstain_reason")
         if not q_text:
-            # Look for corresponding user question in conversation
-            for m in all_msgs:
-                if m.get("role") == "user" and m.get("created_at") <= target_msg.get("created_at"):
-                    q_text = m.get("content")
-        if target_msg.get("selected_source_ids"):
-            selected_source_ids = target_msg["selected_source_ids"]
+            index = all_msgs.index(target_msg)
+            q_text = next((m["content"] for m in reversed(all_msgs[:index]) if m["role"] == "user"), None)
+    selected_source_ids = [sid for sid in ready if sid in chosen]
+    if msg_retrieved is not None:
+        msg_retrieved = [r for r in msg_retrieved if r.get("source_id") in selected_source_ids]
 
     support_min_score = float(os.getenv("SUPPORT_MIN_SCORE", "0.20"))
 
