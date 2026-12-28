@@ -190,7 +190,7 @@ def answer_notebook_question(
             replaced = history[target]
             question_row = history[target - 1]
             history = history[:target - 1]
-        elif retry_message_id and history:
+        elif retry_message_id:
             raise TurnChangedError
         elif history and history[-1]["role"] == "user" and history[-1]["content"] == question:
             question_row = history[-1]
@@ -204,6 +204,8 @@ def answer_notebook_question(
     def persist(**kwargs):
         if replaced:
             if not replaced.get("abstained") and not replaced.get("abstain_reason"):
+                if kwargs.get("abstain_reason") == "bad_output":
+                    raise RetryUnavailable("The AI service returned an unreadable reply. Please try again.")
                 if kwargs.get("abstain_reason") in {"generation_failed", "no_sources_selected"}:
                     raise RetryUnavailable(kwargs["content"])
             kwargs["created_at"] = replaced["created_at"]
@@ -305,13 +307,7 @@ def answer_notebook_question(
     user_prompt = "\n\n".join(user_prompt_parts)
 
     # 5. Call LLM Client
-    client = with_question_budget(llm_client or get_llm_client())
-    if is_retry and isinstance(client, BaseCachedLLMClient):
-        # A retry repeats the previous prompt, so a cached answer would only replay the
-        # answer the user is retrying.
-        client = copy.copy(client)
-        client.read_cache = False
-    model_name = getattr(client, "model", "gemini")
+    model_name = os.getenv("LLM_MODEL", "gemini")
 
     def save_generation_failure(error: Exception):
         logger.error("Failed to generate answer from LLM: %s", type(error).__name__)
@@ -329,6 +325,18 @@ def answer_notebook_question(
             source_versions=source_versions, latency=time.perf_counter() - start_time,
             db_url=db_url,
         )
+
+    try:
+        client = with_question_budget(llm_client or get_llm_client())
+        model_name = getattr(client, "model", model_name)
+        if is_retry and isinstance(client, BaseCachedLLMClient):
+            # A retry must not replay the cached answer.
+            client = copy.copy(client)
+            client.read_cache = False
+    except ValueError:
+        return save_generation_failure(LLMServiceError("configuration", "Invalid model settings"))
+    except (OSError, LLMServiceError) as exc:
+        return save_generation_failure(exc)
 
     try:
         resp = client.generate(system=system_prompt, user=user_prompt)
@@ -349,7 +357,9 @@ def answer_notebook_question(
             content = "\n".join(lines).strip()
         try:
             val = json.loads(content)
-            return val if isinstance(val, dict) else None
+            if not isinstance(val, dict) or not isinstance(val.get("answer"), str) or not val["answer"].strip():
+                return None
+            return val
         except Exception:
             return None
 
@@ -376,7 +386,7 @@ def answer_notebook_question(
     }
     latency = pre_llm_seconds + llm_latency
 
-    if parsed is None and resp.text.strip():
+    if parsed is None and resp.text.strip() and not resp.text.lstrip().startswith(("{", "[", "```json")):
         # The model answered in prose instead of JSON: keep its answer rather than discarding it.
         parsed = {"supported": bool(retrieved), "answer": resp.text.strip(), "citations": [], "conflicts": []}
 
@@ -397,7 +407,7 @@ def answer_notebook_question(
             db_url=db_url,
         )
 
-    supported = bool(parsed.get("supported", False))
+    supported = parsed.get("supported") is True
     raw_answer = str(parsed.get("answer", "")).strip()
     raw_citations = parsed.get("citations", [])
 
@@ -438,7 +448,7 @@ def answer_notebook_question(
                 parsed = parsed_retry
                 raw_answer = str(parsed.get("answer", "")).strip()
                 raw_citations = parsed.get("citations", [])
-                supported = bool(parsed.get("supported", False))
+                supported = parsed.get("supported") is True
                 llm_latency += retry_resp.latency_seconds
                 total_in_tok += retry_resp.input_tokens
                 total_out_tok += retry_resp.output_tokens
@@ -518,17 +528,11 @@ def answer_notebook_question(
 
     # Also extract bracketed citations from answer text [file p.N] if raw_citations missed them
     import re
-    if isinstance(raw_citations, list):
-        existing_pairs = {
-            (Path(str(c.get("file", ""))).name.lower(), int(c.get("page", 0)))
-            for c in raw_citations
-            if isinstance(c, dict) and "page" in c
-        }
-        for m in re.finditer(r'\[([^\]]+?)\s+p(?:age|\.)?\s*(\d+)\]', raw_answer, re.IGNORECASE):
-            f_name, p_num = m.group(1).strip(), int(m.group(2))
-            if (Path(f_name).name.lower(), p_num) not in existing_pairs:
-                raw_citations.append({"file": f_name, "page": p_num})
-                existing_pairs.add((Path(f_name).name.lower(), p_num))
+    # Provider JSON occasionally includes nulls or non-numeric pages. Collect
+    # inline references as well, then validate and deduplicate once by source ID.
+    raw_citations = list(raw_citations) if isinstance(raw_citations, list) else []
+    for m in re.finditer(r'\[([^\]\n]{1,512}?)\s+p(?:age|\.)?\s*(\d{1,9})\]', raw_answer, re.IGNORECASE):
+        raw_citations.append({"file": m.group(1).strip(), "page": int(m.group(2))})
 
     top_chunk_score = max(
         (float(r.get("similarity_score", r.get("score", 0.0))) for r in retrieved),
@@ -555,12 +559,12 @@ def answer_notebook_question(
 
     if isinstance(raw_citations, list):
         for cit in raw_citations:
-            if not isinstance(cit, dict) or "file" not in cit or "page" not in cit:
+            if not isinstance(cit, dict) or not isinstance(cit.get("file"), str) or not cit["file"].strip():
                 continue
-            try:
-                cit_page = int(cit["page"])
-            except (ValueError, TypeError):
+            page_text = str(cit.get("page", "")).strip()
+            if not re.fullmatch(r"[0-9]{1,9}", page_text):
                 continue
+            cit_page = int(page_text)
 
             match_r = match_retrieved_passage(str(cit["file"]), cit_page)
             if match_r is not None:
@@ -620,11 +624,11 @@ def answer_notebook_question(
             for claim in claims:
                 if not isinstance(claim, dict) or "file" not in claim or "page" not in claim or "value" not in claim:
                     continue
-                try:
-                    c_page = int(claim["page"])
-                    c_val = str(claim["value"]).strip()
-                except (ValueError, TypeError):
+                page_text = str(claim["page"]).strip()
+                if not re.fullmatch(r"[0-9]{1,9}", page_text) or not isinstance(claim["file"], str):
                     continue
+                c_page = int(page_text)
+                c_val = str(claim["value"]).strip() if claim["value"] is not None else ""
 
                 if not c_val:
                     continue

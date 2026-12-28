@@ -286,8 +286,16 @@ def test_message_cannot_pull_in_another_guests_source_or_delete_their_message(wo
         },
         headers=guest_b,
     )
-    assert resp.status_code == 200
-    body = resp.json()
+    assert resp.status_code == 409
+    url = f"/subjects/{b_sid}/conversations/{b_conv}/messages"
+    assert client.get(url, headers=guest_b).json() == []
+    assert _snapshot(world) == before
+    # A new question with a foreign selection must still return no evidence.
+    fresh = client.post(
+        url, json={"question": f"What is {CANARY}?", "selected_source_ids": [ids["source_id"]]}, headers=guest_b,
+    )
+    assert fresh.status_code == 200
+    body = fresh.json()
     assert body["retrieved"] == []
     assert CANARY not in " ".join(str(c.get("excerpt", "")) for c in body.get("citations", []))
     assert _snapshot(world) == before

@@ -60,6 +60,33 @@ def test_untagged_grounded_answer_gets_top_passage_as_citation(env):
     assert res["citations"][0]["source_id"] == "src-1" and res["citations"][0]["page"] == 2
 
 
+def test_bad_page_values_do_not_hide_a_valid_inline_citation(env):
+    reply = json.dumps({
+        "supported": False, "answer": "See the second law [notes.pdf p.2].",
+        "citations": [None, {"page": None}, {"file": "notes.pdf", "page": "unknown"},
+                      {"file": "notes.pdf", "page": 2.8}],
+    })
+    result = ask("why", reply)
+    assert [(c["source_id"], c["page"]) for c in result["citations"]] == [("src-1", 2)]
+
+
+def test_wrong_answer_type_is_repaired_or_rejected_instead_of_printing_json(env):
+    malformed = '{"answer":null,"citations":null}'
+    repaired = ask("why", [malformed, '{"answer":"A valid answer.","supported":false}'])
+    assert repaired["content"] == "A valid answer."
+    rejected = ask("a different question", [malformed, malformed])
+    assert rejected["abstain_reason"] == "bad_output"
+    assert "null" not in rejected["content"]
+
+
+def test_missing_provider_settings_leave_a_retryable_turn(env, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "not-a-provider")
+    result = na.answer_notebook_question("why", "c1", "u1", "s1", ["src-1"])
+    assert result["abstain_reason"] == "generation_failed"
+    assert "configuration" in result["content"]
+    assert "not-a-provider" not in result["content"]
+
+
 def test_general_explanation_is_kept_without_citations(env):
     reply = json.dumps({"supported": False, "answer": "Heat flows from hot to cold, which is why.", "citations": [], "conflicts": []})
     res = ask("why?", reply)

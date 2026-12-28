@@ -20,6 +20,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from answering.answer import answer_question
+from answering.llm import LLMServiceError
 from answering.notebook_answer import RetryUnavailable, answer_notebook_question
 from answering.retrieval_map import build_retrieval_map_payload, invalidate_retrieval_map_cache
 from api.auth import (
@@ -762,7 +763,12 @@ def search_endpoint(payload: SearchRequest):
 def ask_endpoint(payload: AskRequest, request: Request):
     """Answer a question using retrieved passages, citations, and support checks."""
     check_ask_rate_limit(get_client_ip(request))
-    result = answer_question(question=payload.question, k=payload.k)
+    try:
+        result = answer_question(question=payload.question, k=payload.k)
+    except LLMServiceError as exc:
+        detail = ("The AI service has reached its usage limit. Please try again later."
+                  if exc.category == "quota" else "The AI service is temporarily unavailable. Please try again.")
+        raise HTTPException(status_code=503, detail=detail) from exc
     return AskResponse(**result)
 
 

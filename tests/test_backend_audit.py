@@ -247,6 +247,11 @@ def test_failed_or_late_replacement_cannot_destroy_a_turn(nb):
     assert client.delete(url, headers=nb["h"]).status_code == 200
     with pytest.raises(TurnChangedError):
         save_message(**base, role="assistant", content="Late response", reply_to_id=q["id"])
+    stale = client.post(url, headers=nb["h"], json={
+        "question": q["content"], "selected_source_ids": [nb["src"]],
+        "is_retry": True, "retry_message_id": new["id"],
+    })
+    assert stale.status_code == 409
     assert client.get(url, headers=nb["h"]).json() == []
 
 

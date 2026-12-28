@@ -7,6 +7,38 @@ from answering.llm import GeminiLLMClient, LLMResponse, LLMServiceError
 from answering.notebook_answer import answer_notebook_question
 
 
+@pytest.mark.parametrize("payload", [None, {}, {"candidates": []}, {"candidates": [{"content": None}]}])
+def test_empty_provider_response_is_a_retryable_failure(tmp_path, payload):
+    client = GeminiLLMClient(api_key="test", cache_dir=tmp_path)
+    with patch("httpx.Client.post", return_value=httpx.Response(200, json=payload)):
+        with pytest.raises(LLMServiceError) as exc:
+            client.generate("system", "question")
+    assert exc.value.category == "unavailable"
+
+
+def test_provider_returns_only_public_answer_text_even_with_missing_usage(tmp_path):
+    client = GeminiLLMClient(api_key="test", cache_dir=tmp_path)
+    parts = [{"text": "internal", "thought": True}, None, {"text": "The answer"}]
+    response = httpx.Response(200, json={"candidates": [{"content": {"parts": parts}}], "usageMetadata": None})
+    with patch("httpx.Client.post", return_value=response):
+        reply = client.generate("system", "question")
+    assert reply.text == "The answer"
+    assert reply.input_tokens == reply.output_tokens == 0
+
+
+def test_public_demo_returns_a_safe_retryable_error_on_provider_failure(monkeypatch):
+    from fastapi.testclient import TestClient
+    import api.main as main
+
+    def offline(**kwargs):
+        raise LLMServiceError("quota", "private detail")
+
+    monkeypatch.setattr(main, "answer_question", offline)
+    response = TestClient(main.app).post("/ask", json={"question": "When is the exam?"})
+    assert response.status_code == 503
+    assert "usage limit" in response.json()["detail"] and "private detail" not in response.text
+
+
 @pytest.mark.parametrize('status, body, category', [
     (402, {'error': {'status': 'RESOURCE_EXHAUSTED', 'message': 'credits depleted'}}, 'quota'),
     (400, {'error': {'status': 'INVALID_ARGUMENT', 'message': 'bad key'}}, 'configuration'),
