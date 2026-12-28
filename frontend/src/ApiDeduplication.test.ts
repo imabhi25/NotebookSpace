@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { api, setToken, clearInFlightRequests } from './api';
+import { api, setToken, clearInFlightRequests, watchWorkspaceChange } from './api';
 import { Subject, User } from './types';
 
 const jsonResponse = (status: number, body: unknown) =>
@@ -268,6 +268,49 @@ describe('Guest workspace continuity', () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(401, {}));
     await expect(api.createSubject({ name: 'Biology' })).rejects.toThrow(/session changed/);
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('forgets old reads on an external workspace reset and rejects their late responses', async () => {
+    setToken('first');
+    const changed = vi.fn();
+    const unwatch = watchWorkspaceChange(changed);
+    try {
+      let complete!: (response: Response) => void;
+      const fetch = vi.spyOn(globalThis, 'fetch')
+        .mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }))
+        .mockResolvedValueOnce(jsonResponse(200, []));
+      const old = api.getSubjects();
+      localStorage.setItem('notebook_auth_token', 'second');
+      window.dispatchEvent(new StorageEvent('storage', { key: 'notebook_auth_token' }));
+      window.dispatchEvent(new Event('focus'));
+      expect(changed).toHaveBeenCalledTimes(1);
+      await expect(api.getSubjects()).resolves.toEqual([]);
+      complete(jsonResponse(200, [{ name: 'Previous guest' }]));
+      await expect(old).rejects.toThrow('workspace changed');
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      unwatch();
+    }
+  });
+
+  it('ignores local resets and unrelated storage, and detects a clear while the page was suspended', () => {
+    const changed = vi.fn();
+    const unwatch = watchWorkspaceChange(changed);
+    try {
+      setToken('same-tab');
+      window.dispatchEvent(new StorageEvent('storage', { key: 'reading_font' }));
+      window.dispatchEvent(new Event('pageshow'));
+      expect(changed).not.toHaveBeenCalled();
+      localStorage.clear();
+      window.dispatchEvent(new Event('pageshow'));
+      window.dispatchEvent(new StorageEvent('storage', { key: null }));
+      expect(changed).toHaveBeenCalledTimes(1);
+    } finally {
+      unwatch();
+    }
+    localStorage.setItem('notebook_auth_token', 'another');
+    window.dispatchEvent(new Event('pageshow'));
+    expect(changed).toHaveBeenCalledTimes(1);
   });
 
   it('does not silently post unauthenticated data if session creation fails', async () => {

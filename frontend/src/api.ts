@@ -18,6 +18,7 @@ export const API_BASE_URL = (
 const TOKEN_KEY = 'notebook_auth_token';
 let volatileToken: string | null | undefined;
 let sessionRevision = 0;
+const localSessionListeners = new Set<() => void>();
 
 export const hasTemporarySession = (): boolean => typeof volatileToken === 'string';
 
@@ -37,9 +38,14 @@ export const getToken = (): string | null => {
   }
 };
 
-export const setToken = (token: string | null): void => {
+function invalidateSessionRequests() {
   sessionRevision++;
   sessionInitPromise = null;
+  clearInFlightRequests();
+}
+
+export const setToken = (token: string | null): void => {
+  invalidateSessionRequests();
   try {
     if (token) {
       localStorage.setItem(TOKEN_KEY, token);
@@ -51,8 +57,37 @@ export const setToken = (token: string | null): void => {
     // Storage may be blocked. Keep one workspace for the lifetime of this tab.
     volatileToken = token;
   }
-  clearInFlightRequests();
+  localSessionListeners.forEach((sync) => sync());
 };
+
+/** Other tabs share the stored guest key. A tab using memory-only storage is independent. */
+export function watchWorkspaceChange(onChange: () => void): () => void {
+  let observed = getToken();
+  const sync = () => { observed = getToken(); };
+  const check = () => {
+    if (volatileToken !== undefined) return;
+    let stored: string | null;
+    try { stored = localStorage.getItem(TOKEN_KEY); } catch { return; }
+    if (stored === observed) return;
+    observed = stored;
+    invalidateSessionRequests();
+    onChange();
+  };
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === TOKEN_KEY || event.key === null) check();
+  };
+  localSessionListeners.add(sync);
+  window.addEventListener('storage', onStorage);
+  // A suspended tab may have missed the original storage event.
+  window.addEventListener('pageshow', check);
+  window.addEventListener('focus', check);
+  return () => {
+    localSessionListeners.delete(sync);
+    window.removeEventListener('storage', onStorage);
+    window.removeEventListener('pageshow', check);
+    window.removeEventListener('focus', check);
+  };
+}
 
 export const getAuthHeaders = (extraHeaders: Record<string, string> = {}): Record<string, string> => {
   const token = getToken();
@@ -153,7 +188,7 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     const signal = options.signal ?? (bounded ? AbortSignal.timeout?.(90_000) : undefined);
     return fetch(url, { ...options, headers, signal });
   };
-  const tokenUsed = getToken();
+  let tokenUsed = getToken();
   let res = await send();
 
   // User-data routes answer 404 for a missing or expired session, exactly as they do for a
@@ -169,7 +204,7 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     if (getToken() === tokenUsed) setToken(null);
     // Never replay a write under another identity.
     if (!options.method || options.method === 'GET') {
-      await getOrInitToken();
+      tokenUsed = await getOrInitToken();
       res = await send();
     } else {
       throw new ApiError(401, 'Your workspace session changed. Reload before trying again.');
@@ -186,7 +221,11 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     }
     throw new ApiError(res.status, errorDetail);
   }
-  return res.json();
+  const result = await res.json();
+  if (needsSession && getToken() !== tokenUsed) {
+    throw new ApiError(401, 'The workspace changed during this request.');
+  }
+  return result;
 }
 
 /**

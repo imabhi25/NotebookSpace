@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { api, ApiError, apiErrorMessage, API_BASE_URL } from './api';
+import { api, ApiError, apiErrorMessage, API_BASE_URL, watchWorkspaceChange } from './api';
+import { downloadFile } from './exportNotes';
 import { takePrefetched, clearPrefetchCache, invalidateNotebook } from './prefetch';
 import {
   Subject,
@@ -65,10 +66,61 @@ const SubjectWorkspaceView = lazyView(
   <WorkspaceSkeleton />
 );
 
-export function App({
+export function App(props: AppProps = {}) {
+  // Unmount the previous session, including dialogs and the notebook list.
+  // The only state carried over is a local, unsaved draft for the user to keep.
+  const [draft, setDraft] = useState<string | null>(null);
+  if (draft === null) return <NotebookApp {...props} onWorkspaceChanged={setDraft} />;
+  return <WorkspaceChanged draft={draft} onContinue={() => {
+    window.history.replaceState({}, '', '/');
+    setDraft(null);
+  }} />;
+}
+
+function WorkspaceChanged({ draft, onContinue }: { draft: string; onContinue: () => void }) {
+  const [downloaded, setDownloaded] = useState(false);
+  const [copyInstead, setCopyInstead] = useState(false);
+  const unsaved = !!draft && !downloaded;
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsaved]);
+  const download = () => {
+    try {
+      downloadFile(new Blob([draft], { type: 'text/markdown' }), 'notebookspace-draft.md');
+      setDownloaded(true);
+    } catch {
+      setCopyInstead(true);
+    }
+  };
+  return (
+    <main className="app-shell">
+      <section className="dashboard-empty-state workspace-change" aria-labelledby="workspace-change-title">
+        <h1 className="empty-heading" id="workspace-change-title">Workspace changed in another tab</h1>
+        <p className="empty-subtext" role="alert">
+          {draft ? 'This tab has an unsaved draft. Download it before continuing. It stays out of the new workspace.'
+            : 'This tab closed the previous workspace. You can now open the current one.'}
+        </p>
+        {draft && <button className="btn btn-primary" type="button" onClick={download}>Download draft</button>}
+        {copyInstead && <textarea readOnly aria-label="Copy your unsaved draft" value={draft} />}
+        <button className={draft ? 'btn btn-secondary' : 'btn btn-primary'} type="button" onClick={onContinue}>
+          {unsaved ? 'Discard draft and continue' : 'Open current workspace'}
+        </button>
+      </section>
+    </main>
+  );
+}
+
+function NotebookApp({
   isDemoMode = import.meta.env.VITE_DEMO_MODE === 'true' || isDemoFromQuery,
   defaultView,
-}: AppProps = {}) {
+  onWorkspaceChanged,
+}: AppProps & { onWorkspaceChanged: (draft: string) => void }) {
   useKeyboardInset();
   // Fetch the workspace code in the background so opening a notebook does not wait on it.
   useEffect(() => {
@@ -100,6 +152,7 @@ export function App({
 
   const [route, setRoute] = useState<{ view: 'notebooks' | 'workspace' | 'demo'; subjectId?: string }>(getInitialRoute);
   const saveBeforeLeave = useRef<(() => Promise<boolean>) | null>(null);
+  const takeUnsavedWork = useRef<(() => string) | null>(null);
   const navigation = useRef(0);
 
   // Sync URL changes via browser back / forward
@@ -191,10 +244,31 @@ export function App({
   // Only the current route can publish a response. In particular, a slow notebook
   // must never render its messages or redirect a newer one back to the library.
   const routeRef = useRef(route);
-  React.useLayoutEffect(() => { routeRef.current = route; }, [route]);
+  React.useLayoutEffect(() => {
+    routeRef.current = route;
+    return () => { routeRef.current = { view: 'notebooks' }; };
+  }, [route]);
   const stillHere = () => routeRef.current === route;
   const conversationRequest = useRef(0);
   const creatingConversation = useRef<Promise<Conversation> | null>(null);
+
+  React.useLayoutEffect(() => watchWorkspaceChange(() => {
+    clearPrefetchCache();
+    if (route.view === 'demo') {
+      // The public viewer can stay open. Recheck identity before returning to notebooks.
+      setCurrentUser(null);
+      setSubjects([]);
+      return;
+    }
+    if (!currentUser) {
+      // Two tabs might be opening the same browser's first guest session.
+      retryLoad();
+      return;
+    }
+    conversationRequest.current++;
+    chatAbortRef.current?.abort();
+    onWorkspaceChanged(takeUnsavedWork.current?.() ?? '');
+  }), [route, currentUser, onWorkspaceChanged]);
 
   useEffect(() => {
     if (route.view === 'demo') return;
@@ -1346,6 +1420,7 @@ export function App({
             <SubjectWorkspaceView
               key={activeSubject.id}
               saveBeforeLeave={saveBeforeLeave}
+              takeUnsavedWork={takeUnsavedWork}
               subject={activeSubject}
               sources={sources}
               conversations={conversations}

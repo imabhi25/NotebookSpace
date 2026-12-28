@@ -48,7 +48,7 @@ export function useNoteEditor(actions: Actions) {
     publish(d, 'saving');
     const write = async () => {
       try {
-        while (d.dirty && d.status !== 'deleting') {
+        while (draft.current === d && d.dirty && d.status !== 'deleting') {
           const version = d.version;
           const title = d.title.trim() || 'New Note';
           const body = sanitizeNoteHtml(d.html).trim();
@@ -138,6 +138,7 @@ export function useNoteEditor(actions: Actions) {
     publish(d, 'deleting');
     // A first autosave may still be obtaining the ID to delete.
     await d.pending;
+    if (draft.current !== d) return;
     try {
       if (d.note) await actionsRef.current.remove(d.note.id);
       close(d);
@@ -145,6 +146,15 @@ export function useNoteEditor(actions: Actions) {
       setError('Could not delete this note. Please try again.');
       publish(d, 'error');
     }
+  };
+
+  // A different tab replaced our workspace. Detach before React unmounts:
+  // the normal autosave and cleanup paths must not write to the new session.
+  const takeUnsavedNote = () => {
+    const d = draft.current;
+    window.clearTimeout(timer.current);
+    draft.current = null;
+    return d?.dirty && d.status !== 'deleting' ? { title: d.title, html: d.html } : null;
   };
 
   useEffect(() => {
@@ -167,5 +177,5 @@ export function useNoteEditor(actions: Actions) {
     };
   }, []);
 
-  return { view, error, open, edit, finish, save, remove };
+  return { view, error, open, edit, finish, save, remove, takeUnsavedNote };
 }

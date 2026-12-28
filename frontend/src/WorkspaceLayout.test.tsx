@@ -5,6 +5,7 @@ import { SubjectWorkspaceView } from './components/SubjectWorkspaceView';
 import App from './App';
 import { DashboardView } from './components/DashboardView';
 import { api, setToken } from './api';
+import * as exportNotes from './exportNotes';
 import { clearPrefetchCache, prefetchNotebook, takePrefetched } from './prefetch';
 import { MessageItem, Source, Subject } from './types';
 
@@ -344,6 +345,60 @@ describe('Workspace navigation and progressive disclosure', () => {
     } finally {
       setToken(null);
     }
+  });
+
+  it('closes the old workspace on a reset in another tab and offers only unsaved work for download', async () => {
+    setToken('original');
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Latest')]);
+    vi.spyOn(api, 'getMessages').mockResolvedValue([message]);
+    vi.mocked(api.getSubjects).mockResolvedValue([]);
+    const save = vi.spyOn(api, 'createNote').mockRejectedValue(new Error('old session'));
+    const download = vi.spyOn(exportNotes, 'downloadFile').mockImplementation(() => {});
+    render(<App />);
+    await screen.findByTestId('answer-view');
+    fireEvent.change(screen.getByRole('textbox', { name: /Ask a question/ }), { target: { value: 'Unsent question text' } });
+    fireEvent.click(screen.getByTestId('new-note-btn'));
+    const body = await screen.findByRole('textbox', { name: 'Note body' });
+    body.innerHTML = 'Keep this <strong>draft</strong>';
+    fireEvent.input(body);
+    act(() => {
+      localStorage.setItem('notebook_auth_token', 'replacement');
+      window.dispatchEvent(new StorageEvent('storage', { key: 'notebook_auth_token' }));
+    });
+    expect(await screen.findByRole('heading', { name: 'Workspace changed in another tab' })).toBeVisible();
+    expect(screen.queryByTestId('answer-view')).toBeNull();
+    expect(screen.queryByLabelText('Note body')).toBeNull();
+    expect(screen.queryByText(subject.name)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Discard draft and continue' })).toBeVisible();
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Download draft' }));
+    const [file, name] = download.mock.calls[0];
+    expect(name).toBe('notebookspace-draft.md');
+    const text = await file.text();
+    expect(text).toContain('Keep this **draft**');
+    expect(text).toContain('Unsent question text');
+    expect(text).not.toContain(subject.name);
+    expect(text).not.toContain('Initialization establishes');
+    fireEvent.click(screen.getByRole('button', { name: 'Open current workspace' }));
+    expect(await screen.findByTestId('create-sample-notebook-btn')).toBeVisible();
+    expect(window.location.pathname).toBe('/');
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('hides the previous library when another tab clears the workspace, without exporting saved data', async () => {
+    setToken('original');
+    mockNotebook();
+    window.history.replaceState({}, '', '/');
+    render(<App />);
+    await screen.findByTestId('subject-card-' + subject.id);
+    act(() => {
+      localStorage.clear();
+      window.dispatchEvent(new StorageEvent('storage', { key: null }));
+    });
+    expect(await screen.findByRole('button', { name: 'Open current workspace' })).toBeVisible();
+    expect(screen.queryByText(subject.name)).toBeNull();
+    expect(screen.queryByText('Download draft')).toBeNull();
   });
 
   it('does not open a prefetched copy with the old name after a dashboard rename', async () => {

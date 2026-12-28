@@ -1,7 +1,7 @@
 import { EmptyStateIcon } from './EmptyStateIcon';
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useNoteEditor } from '../useNoteEditor';
-import { downloadFile, exportAllNotes, notebookMarkdown } from '../exportNotes';
+import { downloadFile, exportAllNotes, notebookMarkdown, unsavedMarkdown } from '../exportNotes';
 import { api } from '../api';
 import { settingsForDepth } from '../answerDepth';
 import {
@@ -103,20 +103,25 @@ function readPanelPref(key: string): boolean {
     return true;
   }
 }
-function readDraft(key: string): string {
-  try {
-    return window.sessionStorage.getItem(key) ?? '';
-  } catch {
-    return '';
-  }
-}
-function writeDraft(key: string, value: string): void {
-  try {
-    if (value) window.sessionStorage.setItem(key, value);
-    else window.sessionStorage.removeItem(key);
-  } catch {
-    /* storage unavailable: the draft lives in memory only */
-  }
+function createDraftStore() {
+  // Storage can be readable but full. An unsaved edit (including clearing the
+  // input) must win over the last successful write when switching chats.
+  const local = new Map<string, string>();
+  return {
+    readDraft(key: string) {
+      if (local.has(key)) return local.get(key)!;
+      try { return window.sessionStorage.getItem(key) ?? ''; } catch { return ''; }
+    },
+    writeDraft(key: string, value: string) {
+      try {
+        if (value) window.sessionStorage.setItem(key, value);
+        else window.sessionStorage.removeItem(key);
+        local.delete(key);
+      } catch {
+        local.set(key, value);
+      }
+    },
+  };
 }
 const AUTO_RENAME_KEY = 'notebookspace_auto_rename';
 type SourceSortKey = 'title' | 'date';
@@ -181,6 +186,7 @@ const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => void;
 interface SubjectWorkspaceViewProps {
   subject: Subject;
   saveBeforeLeave?: React.MutableRefObject<(() => Promise<boolean>) | null>;
+  takeUnsavedWork?: React.MutableRefObject<(() => string) | null>;
   sources: Source[];
   conversations?: Conversation[];
   notes: Note[];
@@ -244,6 +250,7 @@ interface ReturnTarget {
 export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   subject,
   saveBeforeLeave,
+  takeUnsavedWork,
   sources,
   conversations,
   notes,
@@ -715,6 +722,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
 
   // Composer & Turn Feedback
   // The draft question is kept per notebook and session, so switching, reloading or a failed send never loses it.
+  const [{ readDraft, writeDraft }] = useState(createDraftStore);
   const draftKey = `notebookspace_draft_${subject.id}_${activeConversationId || 'new'}`;
   const draftKeyRef = useRef(draftKey);
   const [question, setQuestionState] = useState(() => readDraft(draftKey));
@@ -726,7 +734,16 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     if (draftKeyRef.current === draftKey) return;
     draftKeyRef.current = draftKey;
     setQuestionState(readDraft(draftKey));
-  }, [draftKey]);
+  }, [draftKey, readDraft]);
+  useLayoutEffect(() => {
+    if (!takeUnsavedWork) return;
+    takeUnsavedWork.current = () => {
+      const note = editor.takeUnsavedNote();
+      writeDraft(draftKey, '');
+      return unsavedMarkdown(note, question);
+    };
+    return () => { takeUnsavedWork.current = null; };
+  }, [takeUnsavedWork, editor.takeUnsavedNote, draftKey, question, writeDraft]);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [savedNoteMsgId, setSavedNoteMsgId] = useState<string | null>(null);
   const [savingNoteMsgId, setSavingNoteMsgId] = useState<string | null>(null);
