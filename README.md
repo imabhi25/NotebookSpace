@@ -24,6 +24,7 @@ On two 30-question sets from an OpenStax textbook, the hybrid retriever found th
 - **Retrieval inspector.** A 2D PCA plot of the query against chunk embeddings, ranked passages with raw vs. boosted scores, and a slider to tune the hybrid (semantic + keyword) weighting.
 - **Note studio.** A rich-text editor in the side panel; one click saves an answer as a note with its citations. Note HTML is sanitized against XSS.
 - **Draft recovery.** If chat history fails to load, retry that conversation while keeping the editor open. If another tab resets the guest workspace, download the open unsaved note and question as Markdown before continuing. This download stays local.
+- **Chat history.** Removing the first question moves the automatic session title to the next question. Clearing the chat resets that title to “New Conversation” and keeps notes and sources. NotebookSpace recognizes automatic titles by matching the first question’s first 40 characters and any trailing ellipsis.
 
 ![Retrieval inspector with 2D PCA projection](docs/media/02-desktop-retrieval.png)
 *Retrieval details: hybrid boost slider, 2D PCA projection of the query and chunks, and passages ranked by raw cosine and final score.*
@@ -113,8 +114,8 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest) | 385 passing |
-| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 352 passing |
+| Frontend tests (Vitest) | 387 passing |
+| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 355 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
 | MDN HTTP Observatory | A+ |
