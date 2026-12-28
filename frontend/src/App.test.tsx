@@ -68,6 +68,29 @@ describe('NotebookSpace UI', () => {
     expect(screen.getByTestId('citation-chip-0')).toHaveTextContent('syllabus.pdf p.2');
   });
 
+  it('lets the visitor reload a failed demo passage without generating another answer', async () => {
+    let asks = 0;
+    let reads = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('/ask')) {
+        asks++;
+        return { ok: true, json: async () => ({
+          answer: 'Wednesday.', citations: [{ file: 'syllabus.pdf', page: 1 }], conflicts: [], retrieved: [],
+        }) } as Response;
+      }
+      if (String(url).includes('/passages')) {
+        if (++reads === 1) return { ok: false, status: 503, json: async () => ({}) } as Response;
+        return { ok: true, json: async () => [{ text: 'Wednesday afternoon.', page_number: 1 }] } as Response;
+      }
+      return { ok: true, json: async () => [] } as Response;
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Lecture room' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry loading page' }));
+    expect(await screen.findByText('Wednesday afternoon.')).toBeInTheDocument();
+    expect(asks).toBe(1);
+  });
+
   it('renders abstention state with plain explanation and what was searched', async () => {
     const mockAbstainResponse = {
       answer: 'NOT_FOUND',
@@ -612,7 +635,7 @@ describe('NotebookSpace UI', () => {
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Grade breakdown' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Lecture room' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Do the syllabi disagree?' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Midterm date change' })).toBeInTheDocument();
     expect(screen.getAllByText('NotebookSpace').length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/Independent student project/)).toBeNull();
   });

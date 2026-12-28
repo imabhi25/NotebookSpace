@@ -13,6 +13,7 @@ interface SourcePanelProps {
   citations: Citation[];
   passages: PassageItem[];
   passageLoading: boolean;
+  passageFailed?: boolean;
   retrieved?: Array<{
     file_name?: string;
     file?: string;
@@ -34,6 +35,7 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
   citations,
   passages,
   passageLoading,
+  passageFailed,
   retrieved = [],
   sources,
   onSelectCitation,
@@ -205,6 +207,14 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
           </div>
         ) : selectedCitation ? (
           <div className="passage-content" data-testid="passage-content">
+            {passageFailed && (
+              <div className="form-error-banner" role="alert">
+                Could not load the full page.{' '}
+                <button type="button" className="btn btn-secondary" onClick={() => onSelectCitation(selectedCitation)}>
+                  Retry loading page
+                </button>
+              </div>
+            )}
             <div className="passage-content-banner">
               Showing content from <strong>{selectedCitation.file}</strong> (Page {selectedCitation.page}):
             </div>
@@ -262,7 +272,7 @@ export const SourcePanel: React.FC<SourcePanelProps> = ({
                 </div>
               </div>
             ) : (
-              <p className="empty-state">No text chunks found for this page.</p>
+              !passageFailed && <p className="empty-state">No text chunks found for this page.</p>
             )}
           </div>
         ) : (

@@ -9,7 +9,7 @@ from uuid import UUID
 
 import copy
 
-from answering.citations import inline_citations, match_passage
+from answering.citations import citation_page, inline_citations, match_passage
 from answering.llm import BaseCachedLLMClient, LLMClient, LLMServiceError, get_llm_client, with_question_budget
 from db.notebook_store import (
     TurnChangedError,
@@ -553,10 +553,9 @@ def answer_notebook_question(
         for cit in raw_citations:
             if not isinstance(cit, dict) or not isinstance(cit.get("file"), str) or not cit["file"].strip():
                 continue
-            page_text = str(cit.get("page", "")).strip()
-            if not re.fullmatch(r"[0-9]{1,9}", page_text):
+            cit_page = citation_page(cit.get("page"))
+            if cit_page is None:
                 continue
-            cit_page = int(page_text)
 
             match_r = match_passage(retrieved, str(cit["file"]), cit_page)
             if match_r is not None:
@@ -616,10 +615,9 @@ def answer_notebook_question(
             for claim in claims:
                 if not isinstance(claim, dict) or "file" not in claim or "page" not in claim or "value" not in claim:
                     continue
-                page_text = str(claim["page"]).strip()
-                if not re.fullmatch(r"[0-9]{1,9}", page_text) or not isinstance(claim["file"], str):
+                c_page = citation_page(claim["page"])
+                if c_page is None or not isinstance(claim["file"], str):
                     continue
-                c_page = int(page_text)
                 c_val = str(claim["value"]).strip() if claim["value"] is not None else ""
 
                 if not c_val:

@@ -881,6 +881,7 @@ export function App({
   const [demoSelectedCitation, setDemoSelectedCitation] = useState<ActiveCitation | null>(null);
   const [demoPassages, setDemoPassages] = useState<PassageItem[]>([]);
   const [demoPassageLoading, setDemoPassageLoading] = useState(false);
+  const [demoPassageFailed, setDemoPassageFailed] = useState(false);
   const [isDemoSourceOpen, setIsDemoSourceOpen] = useState(false);
   const [demoDocuments, setDemoDocuments] = useState<DocumentItem[]>([]);
   const [demoDocumentStatus, setDemoDocumentStatus] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -925,6 +926,7 @@ export function App({
     setDemoSelectedCitation(null);
     setDemoPassages([]);
     setDemoPassageLoading(false);
+    setDemoPassageFailed(false);
     setIsDemoSourceOpen(false);
   };
 
@@ -949,8 +951,9 @@ export function App({
 
   const loadDemoPassage = async (messageId: string, citation: Citation) => {
     const reqId = ++demoPassageReqId.current;
-    setDemoSelectedCitation({ messageId, file: citation.file, page: citation.page });
+    setDemoSelectedCitation({ ...citation, messageId });
     setDemoPassageLoading(true);
+    setDemoPassageFailed(false);
     try {
       const data = await api.getPassages(citation.file, citation.page);
       if (reqId !== demoPassageReqId.current) return;
@@ -958,6 +961,7 @@ export function App({
     } catch {
       if (reqId !== demoPassageReqId.current) return;
       setDemoPassages([]);
+      setDemoPassageFailed(true);
     } finally {
       if (reqId === demoPassageReqId.current) setDemoPassageLoading(false);
     }
@@ -1213,11 +1217,10 @@ export function App({
                       type="button"
                       className="starter-chip-btn"
                       onClick={() => {
-                        setDemoQuestion('Do the syllabi disagree on any policies or dates?');
-                        executeDemoAsk('Do the syllabi disagree on any policies or dates?');
+                        executeDemoAsk('What is the midterm examination date according to the syllabus and the announcement?');
                       }}
                     >
-                      Do the syllabi disagree?
+                      Midterm date change
                     </button>
                   </div>
                   <Composer
@@ -1281,6 +1284,7 @@ export function App({
             citations={demoActiveCitations}
             passages={demoPassages}
             passageLoading={demoPassageLoading}
+            passageFailed={demoPassageFailed}
             retrieved={demoActiveRetrieved as any}
             onSelectCitation={(cit) => {
               const targetMsgId = demoSelectedCitation?.messageId || demoActiveMessage?.id;

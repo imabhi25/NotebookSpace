@@ -1,4 +1,4 @@
-"""Resolve model references against the passages used for this notebook answer."""
+"""Resolve model references against the passages used for an answer."""
 
 from pathlib import Path
 import re
@@ -12,6 +12,12 @@ _INLINE = re.compile(
     r"(\d{1,9}(?:\s*(?:[-–,＆&]|and)\s*(?:pp?\.?\s*)?\d{1,9}){0,48})\s*\]",
     re.IGNORECASE,
 )
+
+
+def citation_page(value: Any) -> int | None:
+    """Accept page numbers and decimal strings, without rounding or boolean coercion."""
+    text = str(value).strip()
+    return (int(text) or None) if re.fullmatch(r"[0-9]{1,9}", text) else None
 
 
 def inline_citations(answer: str) -> Iterator[dict[str, Any]]:
