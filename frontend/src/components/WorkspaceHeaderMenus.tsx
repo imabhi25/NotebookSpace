@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { useModalFocus } from '../useModalFocus';
 import { getReadingFont, setReadingFont, ReadingFont } from '../readingFont';
 import { shortcutLabel } from '../commandPalette';
+import { AnswerDepth, depthOption, depths } from '../answerDepth';
 
 const svgProps = {
   width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
@@ -103,8 +104,8 @@ const ShortcutsDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
 export interface WorkspaceHeaderMenusProps {
   hasChat: boolean;
-  answerDepth: 'concise' | 'detailed';
-  onAnswerDepth: (depth: 'concise' | 'detailed') => void;
+  answerDepth: AnswerDepth;
+  onAnswerDepth: (depth: AnswerDepth) => void;
   onConfigureChat: () => void;
   onCustomize: () => void;
   onRetrievalAnalytics: () => void;
@@ -122,6 +123,8 @@ export const WorkspaceHeaderMenus: React.FC<WorkspaceHeaderMenusProps> = ({
   const [dialog, setDialog] = useState<null | 'clear' | 'reset' | 'help'>(null);
   const close = () => setDialog(null);
   const [exporting, setExporting] = useState(false);
+  const currentDepth = depthOption(answerDepth);
+  const nextDepth = depths[(depths.indexOf(currentDepth) + 1) % depths.length];
   const [exportError, setExportError] = useState<{ all: boolean; message: string } | null>(null);
   const startExport = async (all: boolean) => {
     if (exporting) return;
@@ -141,7 +144,7 @@ export const WorkspaceHeaderMenus: React.FC<WorkspaceHeaderMenusProps> = ({
   const row = (icon: React.ReactNode, text: React.ReactNode, onClick: () => void, o: { disabled?: boolean; danger?: boolean; value?: string } = {}) => (
     <button type="button" role="menuitem" className={`header-menu-item${o.danger ? ' is-danger' : ''}`} disabled={o.disabled} onClick={onClick}>
       {icon}<span className="header-menu-text">{text}</span>
-      {o.value && <span className="header-menu-value" aria-hidden="true">{o.value}</span>}
+      {o.value && <span className="header-menu-value">{o.value}</span>}
     </button>
   );
   return (
@@ -161,8 +164,7 @@ export const WorkspaceHeaderMenus: React.FC<WorkspaceHeaderMenusProps> = ({
         {(done) => (<>
           {row(Icon.type, 'Reading font', () => { const next = font === 'sans' ? 'serif' : 'sans'; setFont(next); setReadingFont(next); },
             { value: font === 'sans' ? 'Sans' : 'Serif' })}
-          {row(Icon.sliders, 'Answer depth', () => onAnswerDepth(answerDepth === 'concise' ? 'detailed' : 'concise'),
-            { value: answerDepth === 'concise' ? 'Concise' : 'Detailed' })}
+          {row(Icon.sliders, 'Answer depth', () => onAnswerDepth(nextDepth.value), { value: currentDepth.label })}
           {row(Icon.help, 'Help & shortcuts', () => { done(); setDialog('help'); })}
           {row(Icon.download, exporting ? 'Preparing export…' : 'Export all notes', () => { done(); void startExport(true); }, { disabled: exporting })}
           <div className="header-menu-divider" role="separator" />

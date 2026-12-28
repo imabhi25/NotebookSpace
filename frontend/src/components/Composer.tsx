@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { Source } from '../types';
+import { AnswerDepth, depthOption, depths } from '../answerDepth';
 
 export interface ComposerScope {
   sources: Source[];
@@ -24,7 +25,7 @@ interface ComposerProps {
   /** Opens the add-sources dialog from a `+` button in the composer. */
   onAddSources?: () => void;
   /** Answer depth picker inside the pill, wired to the notebook's response length. */
-  depth?: { value: 'concise' | 'default' | 'detailed'; onChange: (v: 'concise' | 'default' | 'detailed') => void };
+  depth?: { value: AnswerDepth; onChange: (v: AnswerDepth) => void };
   /** Floating jump-to-latest button above the composer. */
   scrollDown?: { visible: boolean; onClick: () => void };
 }
@@ -147,11 +148,8 @@ function ScopeChip({ scope }: { scope: ComposerScope }) {
   );
 }
 
-const DEPTHS: Array<{ value: 'concise' | 'default' | 'detailed'; label: string }> = [
-  { value: 'concise', label: 'Concise' }, { value: 'default', label: 'Balanced' }, { value: 'detailed', label: 'Detailed' },
-];
 /** Compact answer-depth picker: a small "Concise v" button with a three-item menu above it. */
-function DepthPicker({ value, onChange }: { value: 'concise' | 'default' | 'detailed'; onChange: (v: 'concise' | 'default' | 'detailed') => void }) {
+function DepthPicker({ value, onChange }: { value: AnswerDepth; onChange: (v: AnswerDepth) => void }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -161,7 +159,7 @@ function DepthPicker({ value, onChange }: { value: 'concise' | 'default' | 'deta
     document.addEventListener('mousedown', onDown); window.addEventListener('keydown', onKey, true);
     return () => { document.removeEventListener('mousedown', onDown); window.removeEventListener('keydown', onKey, true); };
   }, [open]);
-  const current = DEPTHS.find((d) => d.value === value) ?? DEPTHS[1];
+  const current = depthOption(value);
   return (
     <div className="composer-depth-wrap" ref={rootRef}>
       <button type="button" className="composer-depth" aria-haspopup="menu" aria-expanded={open} aria-label={`Answer depth: ${current.label}`} onClick={() => setOpen((o) => !o)}>
@@ -170,7 +168,7 @@ function DepthPicker({ value, onChange }: { value: 'concise' | 'default' | 'deta
       </button>
       {open && (
         <div className="composer-depth-menu" role="menu" aria-label="Answer depth">
-          {DEPTHS.map((d) => (
+          {depths.map((d) => (
             <button key={d.value} type="button" role="menuitemradio" aria-checked={d.value === value} className="composer-depth-item"
               onClick={() => { setOpen(false); onChange(d.value); }}>
               {d.label}{d.value === value && <span aria-hidden="true">✓</span>}

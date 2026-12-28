@@ -379,9 +379,22 @@ describe('Workspace navigation and progressive disclosure', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     expect(screen.queryByRole('menuitem', { name: /All settings/ })).toBeNull();
     const depth = screen.getByRole('menuitem', { name: /Answer depth/ });
-    expect(depth).toHaveTextContent('Concise');
+    expect(depth).toHaveTextContent('Balanced');
+    expect(screen.getByRole('button', { name: 'Answer depth: Balanced' })).toBeVisible();
     fireEvent.click(depth);
     await waitFor(() => expect(update).toHaveBeenCalledWith({ response_length: 'detailed', response_style: 'learning-guide' }));
+  });
+
+  it('can return from Concise to Balanced in quick settings', async () => {
+    const update = vi.fn(async () => {});
+    render(React.cloneElement(workspace(), { onUpdateSettings: update, subject: {
+      ...subject, settings: { response_length: 'concise', response_style: 'general' },
+    } }));
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    const depth = screen.getByRole('menuitem', { name: /Answer depth/ });
+    expect(depth).toHaveTextContent('Concise');
+    fireEvent.click(depth);
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ response_length: 'default', response_style: 'general' }));
   });
 
   it('shows three starter cards that send their question, and no pills above the composer', () => {

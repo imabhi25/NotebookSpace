@@ -3,6 +3,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useNoteEditor } from '../useNoteEditor';
 import { downloadFile, exportAllNotes, notebookMarkdown } from '../exportNotes';
 import { api } from '../api';
+import { settingsForDepth } from '../answerDepth';
 import {
   Subject,
   Source,
@@ -1531,10 +1532,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
           </div>
           {isDemoMode && <span className="demo-pill" data-testid="demo-pill">Public demo</span>}
           <WorkspaceHeaderMenus hasChat={messages.length > 0}
-            answerDepth={responseSettings?.response_length === 'detailed' ? 'detailed' : 'concise'}
-            onAnswerDepth={(depth) => saveSettings(depth === 'detailed'
-              ? { response_length: 'detailed', response_style: 'learning-guide' }
-              : { response_length: 'concise', response_style: 'general' })}
+            answerDepth={responseSettings?.response_length ?? 'default'}
+            onAnswerDepth={(depth) => saveSettings(settingsForDepth(depth))}
             onConfigureChat={openSettings}
             onCustomize={() => setRenameTick((n) => n + 1)}
             onRetrievalAnalytics={() => { setSelectedRetrievalMessageId(null); openContext('retrieval'); }}
@@ -2112,7 +2111,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 scrollDown={{ visible: showScrollDown, onClick: scrollThreadToBottom }}
                 depth={{
                   value: responseSettings?.response_length ?? 'default',
-                  onChange: (v) => saveSettings({ response_length: v, response_style: v === 'detailed' ? 'learning-guide' : 'general' }),
+                  onChange: (v) => saveSettings(settingsForDepth(v)),
                 }}
               />
         </section>
