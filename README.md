@@ -112,8 +112,8 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest) | 325 passing |
-| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 319 passing |
+| Frontend tests (Vitest) | 366 passing |
+| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 346 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
 | MDN HTTP Observatory | A+ |
