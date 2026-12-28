@@ -127,6 +127,11 @@ def subject_creation(user_id: str | UUID) -> Iterator[int]:
         yield row[0]
 
 
+def _touch_subject(cur, subject_id: str | UUID) -> None:
+    """Keep the library's Recent order in the same transaction as the actual edit."""
+    cur.execute("UPDATE subjects SET updated_at = clock_timestamp() WHERE id = %s", (str(subject_id),))
+
+
 def create_subject(
     user_id: str | UUID,
     name: str,
@@ -285,9 +290,11 @@ def update_subject(
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
-                # Fetch current subject
+                # Serialize patch merges so a concurrent settings change cannot
+                # be lost when another tab edits the notebook title.
                 cur.execute(
-                    "SELECT name, course_code, description, is_archived, settings FROM subjects WHERE id = %s AND user_id = %s;",
+                    """SELECT name, course_code, description, is_archived, settings
+                       FROM subjects WHERE id = %s AND user_id = %s FOR UPDATE""",
                     (str(subject_id), str(user_id)),
                 )
                 curr = cur.fetchone()
@@ -295,8 +302,8 @@ def update_subject(
                     return None
 
                 new_name = name.strip() if name is not None else curr[0]
-                new_course_code = course_code.strip() if course_code is not None else curr[1]
-                new_description = description.strip() if description is not None else curr[2]
+                new_course_code = (course_code.strip() or None) if course_code is not None else curr[1]
+                new_description = (description.strip() or None) if description is not None else curr[2]
                 new_archived = is_archived if is_archived is not None else curr[3]
                 curr_settings = curr[4] if isinstance(curr[4], dict) else json.loads(curr[4])
                 new_settings = {**curr_settings, **(settings or {})}
@@ -436,11 +443,7 @@ def create_source(
                     ),
                 )
                 row = cur.fetchone()
-                # Update subject's updated_at
-                cur.execute(
-                    "UPDATE subjects SET updated_at = CURRENT_TIMESTAMP WHERE id = %s;",
-                    (str(subject_id),),
-                )
+                _touch_subject(cur, subject_id)
                 return {
                     "id": str(row[0]),
                     "subject_id": str(row[1]),
@@ -610,6 +613,7 @@ def update_source_title(
                 row = cur.fetchone()
                 if not row:
                     return None
+                _touch_subject(cur, row[1])
                 return {
                     "id": str(row[0]),
                     "subject_id": str(row[1]),
@@ -671,8 +675,11 @@ def update_source_status(
                         updates.append("source_url = NULL")
 
                 params.append(str(source_id))
-                query = f"UPDATE sources SET {', '.join(updates)} WHERE id = %s;"
+                query = f"UPDATE sources SET {', '.join(updates)} WHERE id = %s RETURNING subject_id;"
                 cur.execute(query, tuple(params))
+                row = cur.fetchone()
+                if row and status == "ready":
+                    _touch_subject(cur, row[0])
 
 
 def fail_stale_processing_sources(
@@ -717,10 +724,7 @@ def delete_source(
                 )
                 row = cur.fetchone()
                 if row:
-                    cur.execute(
-                        "UPDATE subjects SET updated_at = CURRENT_TIMESTAMP WHERE id = %s;",
-                        (str(row[0]),),
-                    )
+                    _touch_subject(cur, row[0])
                     return True
                 return False
 
@@ -1249,6 +1253,7 @@ def update_conversation_title(
                 row = cur.fetchone()
                 if not row:
                     return None
+                _touch_subject(cur, row[1])
                 return {
                     "id": str(row[0]),
                     "subject_id": str(row[1]),
@@ -1268,10 +1273,23 @@ def delete_conversation(
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM conversations WHERE id = %s AND user_id = %s;",
+                    "DELETE FROM conversations WHERE id = %s AND user_id = %s RETURNING subject_id;",
                     (str(conversation_id), str(user_id)),
                 )
-                return cur.rowcount > 0
+                row = cur.fetchone()
+                if row:
+                    _touch_subject(cur, row[0])
+                return bool(row)
+
+
+def _touch_conversation(cur, conversation_id: str | UUID) -> None:
+    cur.execute(
+        "UPDATE conversations SET updated_at = clock_timestamp() WHERE id = %s RETURNING subject_id",
+        (str(conversation_id),),
+    )
+    row = cur.fetchone()
+    if row:
+        _touch_subject(cur, row[0])
 
 
 class TurnChangedError(Exception):
@@ -1293,9 +1311,12 @@ def clear_conversation_messages(
             """,
             (str(conversation_id), str(user_id), str(subject_id), message_ids is None, message_ids or []),
         )
-        if message_ids is not None and cur.rowcount != len(set(message_ids)):
+        count = cur.rowcount
+        if message_ids is not None and count != len(set(message_ids)):
             raise TurnChangedError
-        return cur.rowcount
+        if count:
+            _touch_conversation(cur, conversation_id)
+        return count
 
 
 def delete_message(
@@ -1320,8 +1341,11 @@ def delete_message(
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
-                cur.execute(query + ";", tuple(params))
-                return cur.rowcount > 0
+                cur.execute(query + " RETURNING conversation_id", tuple(params))
+                row = cur.fetchone()
+                if row:
+                    _touch_conversation(cur, row[0])
+                return bool(row)
 
 
 def save_message(
@@ -1419,11 +1443,7 @@ def save_message(
                     ),
                 )
                 row = cur.fetchone()
-                # Update conversation updated_at
-                cur.execute(
-                    "UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = %s;",
-                    (str(conversation_id),),
-                )
+                _touch_conversation(cur, conversation_id)
                 return {
                     "id": str(row[0]),
                     "conversation_id": str(row[1]),
@@ -1534,7 +1554,9 @@ def create_note(
                     ),
                 )
                 row = cur.fetchone()
-                if not row:
+                if row:
+                    _touch_subject(cur, subject_id)
+                else:
                     cur.execute(
                         """SELECT id, subject_id, user_id, title, content, is_saved_answer, citations, created_at, updated_at
                            FROM notes WHERE id = %s AND subject_id = %s AND user_id = %s""",
@@ -1637,26 +1659,19 @@ def update_note(
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT title, content FROM notes WHERE id = %s AND user_id = %s;",
-                    (str(note_id), str(user_id)),
-                )
-                curr = cur.fetchone()
-                if not curr:
-                    return None
-
-                new_title = title.strip() if title is not None else curr[0]
-                new_content = content.strip() if content is not None else curr[1]
-
-                cur.execute(
                     """
                     UPDATE notes
-                    SET title = %s, content = %s, updated_at = CURRENT_TIMESTAMP
+                    SET title = COALESCE(%s, title), content = COALESCE(%s, content), updated_at = clock_timestamp()
                     WHERE id = %s AND user_id = %s
                     RETURNING id, subject_id, user_id, title, content, is_saved_answer, citations, created_at, updated_at;
                     """,
-                    (new_title, new_content, str(note_id), str(user_id)),
+                    (title.strip() if title is not None else None, content.strip() if content is not None else None,
+                     str(note_id), str(user_id)),
                 )
                 row = cur.fetchone()
+                if not row:
+                    return None
+                _touch_subject(cur, row[1])
                 return {
                     "id": str(row[0]),
                     "subject_id": str(row[1]),
@@ -1679,7 +1694,10 @@ def delete_note(
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM notes WHERE id = %s AND user_id = %s;",
+                    "DELETE FROM notes WHERE id = %s AND user_id = %s RETURNING subject_id;",
                     (str(note_id), str(user_id)),
                 )
-                return cur.rowcount > 0
+                row = cur.fetchone()
+                if row:
+                    _touch_subject(cur, row[0])
+                return bool(row)

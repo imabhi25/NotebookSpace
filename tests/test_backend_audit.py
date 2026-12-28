@@ -90,6 +90,50 @@ def test_wrong_notebook_cannot_edit_or_delete_a_note(nb):
     assert note["title"] == "SYNTHETIC note"
 
 
+def test_notebook_optional_fields_can_be_cleared_or_left_unchanged(nb):
+    url = f"/subjects/{nb['sid']}"
+    data = {"course_code": "TEST 101", "description": "Previous term"}
+    assert client.put(url, headers=nb["h"], json=data).status_code == 200
+    renamed = client.put(url, headers=nb["h"], json={"name": "Renamed"}).json()
+    assert all(renamed[k] == v for k, v in data.items())
+    cleared = client.put(url, headers=nb["h"], json={"course_code": "", "description": "  "}).json()
+    assert cleared["name"] == "Renamed"
+    assert cleared["course_code"] is None and cleared["description"] is None
+
+
+def test_recent_notebooks_follow_real_edits_but_not_a_replayed_save(nb):
+    h, base = nb["h"], f"/subjects/{nb['sid']}"
+
+    def recent():
+        return [(s["id"], s["updated_at"]) for s in client.get("/subjects", headers=h).json()]
+
+    def check_write(method, path, **kwargs):
+        before = dict(recent())[nb["sid"]]
+        response = client.request(method, base + path, headers=h, **kwargs)
+        assert response.status_code == 200
+        first_id, last_edit = recent()[0]
+        assert first_id == nb["sid"] and last_edit > before
+        assert client.get(base, headers=h).json()["updated_at"] == last_edit
+        return response.json()
+
+    client.put(f"/subjects/{nb['other_sid']}", headers=h, json={"name": "Most recent"})
+    assert recent()[0][0] == nb["other_sid"]
+    draft = {"title": "A reminder", "content": "Bring handout", "request_id": str(uuid.uuid4())}
+    note = check_write("POST", "/notes", json=draft)
+    saved = recent()
+    assert client.post(base + "/notes", headers=h, json=draft).json()["id"] == note["id"]
+    assert recent() == saved
+    updated = check_write("PUT", f"/notes/{note['id']}", json={"content": "Read handout"})
+    assert updated["title"] == draft["title"]
+    check_write("DELETE", f"/notes/{note['id']}")
+    check_write("PUT", f"/sources/{nb['src']}", json={"title": "Revised label"})
+    conversation = f"/conversations/{nb['conv']}"
+    check_write("PUT", conversation, json={"title": "Planning"})
+    check_write("POST", conversation + "/messages", json={"question": "Review", "selected_source_ids": []})
+    check_write("DELETE", conversation + "/messages")
+    check_write("DELETE", conversation)
+
+
 def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
     url = f"/subjects/{nb['sid']}/notes"
     data = {"request_id": str(uuid.uuid4()), "title": "Same title", "content": "First"}
