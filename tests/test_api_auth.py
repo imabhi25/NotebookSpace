@@ -53,6 +53,7 @@ OWNER_ROUTES = {
     ("GET", "/subjects/{subject_id}/retrieval-map"),
     ("DELETE", "/subjects/{subject_id}/conversations/{conversation_id}/messages/{message_id}"),
     ("DELETE", "/subjects/{subject_id}/conversations/{conversation_id}/messages"),
+    ("DELETE", "/subjects/{subject_id}/conversations/{conversation_id}/turns/{request_id}"),
     ("POST", "/subjects/sample"),
     ("GET", "/subjects/{subject_id}/sources"),
     ("POST", "/subjects/{subject_id}/sources/upload"),
@@ -70,6 +71,7 @@ OWNER_ROUTES = {
     ("DELETE", "/subjects/{subject_id}/conversations/{conversation_id}"),
     ("GET", "/subjects/{subject_id}/conversations/{conversation_id}/messages"),
     ("POST", "/subjects/{subject_id}/conversations/{conversation_id}/messages"),
+    ("POST", "/subjects/{subject_id}/conversations/{conversation_id}/turns/{request_id}/stop"),
     ("GET", "/subjects/{subject_id}/notes"),
     ("POST", "/subjects/{subject_id}/notes"),
     ("GET", "/subjects/{subject_id}/notes/{note_id}"),
@@ -143,9 +145,10 @@ def world(monkeypatch):
     ).json()
     assert source["status"] == "ready"
     conversation = client.post(f"/subjects/{sid}/conversations", json={"title": "SYNTHETIC chat"}, headers=headers).json()
+    request_id = str(uuid.uuid4())
     message = client.post(
         f"/subjects/{sid}/conversations/{conversation['id']}/messages",
-        json={"question": "What is the private marker?", "selected_source_ids": [source["id"]]},
+        json={"question": "What is the private marker?", "selected_source_ids": [source["id"]], "request_id": request_id},
         headers=headers,
     )
     assert message.status_code == 200
@@ -161,6 +164,7 @@ def world(monkeypatch):
             "source_id": source["id"],
             "conversation_id": conversation["id"],
             "message_id": message.json()["id"],
+            "request_id": request_id,
             "note_id": note["id"],
             "source_name": source_name,
         },

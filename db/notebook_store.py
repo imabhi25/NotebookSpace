@@ -1296,6 +1296,47 @@ class TurnChangedError(Exception):
     """The question or answer changed while a reply was being generated."""
 
 
+def question_id_for_request(conversation_id: str | UUID, request_id: UUID) -> UUID:
+    """A replay identifies one question, scoped to this conversation."""
+    return uuid5(UUID(str(conversation_id)), f"question:{request_id}")
+
+
+def change_requested_turn(
+    user_id: str, subject_id: str, conversation_id: str, request_id: UUID, *, remove: bool,
+) -> dict[str, Any] | None:
+    """Stop or remove a turn before the browser has received its database IDs."""
+    question_id = str(question_id_for_request(conversation_id, request_id))
+    with transaction() as conn:
+        # Use the same lock as save_message. A racing completion can neither
+        # resurrect a removed question nor append a second answer after Stop.
+        question = conn.execute(
+            """SELECT m.created_at FROM messages m JOIN conversations c ON c.id = m.conversation_id
+               WHERE c.user_id = %s AND c.subject_id = %s AND c.id = %s AND m.user_id = c.user_id
+                 AND m.id = %s AND m.role = 'user' FOR UPDATE OF m""",
+            (user_id, subject_id, conversation_id, question_id),
+        ).fetchone()
+        if not question:
+            return {"deleted": 0} if remove else None
+        following = conn.execute(
+            """SELECT id, role, abstain_reason FROM messages
+               WHERE user_id = %s AND conversation_id = %s AND created_at > %s
+               ORDER BY created_at LIMIT 1""",
+            (user_id, conversation_id, question[0]),
+        ).fetchone()
+        answer = following if following and following[1] == "assistant" else None
+        if remove:
+            ids = [question_id] + ([str(answer[0])] if answer else [])
+            return {"deleted": clear_conversation_messages(user_id, subject_id, conversation_id, ids)}
+        if answer:
+            # If generation already completed, keep the answer the server saved.
+            return {"id": str(answer[0]), "question_id": question_id, "abstain_reason": answer[2]}
+        stopped = save_message(
+            user_id=user_id, conversation_id=conversation_id, role="assistant", reply_to_id=question_id,
+            content="Generation stopped by user.", abstained=True, abstain_reason="stopped",
+        )
+        return {"id": stopped["id"], "question_id": question_id, "abstain_reason": "stopped"}
+
+
 def clear_conversation_messages(
     user_id: str | UUID, subject_id: str | UUID, conversation_id: str | UUID,
     message_ids: list[str] | None = None, db_url: str | None = None,
@@ -1368,8 +1409,10 @@ def save_message(
     created_at: str | None = None,
     replace_message_id: str | None = None,
     reply_to_id: str | None = None,
+    request_id: UUID | None = None,
 ) -> dict[str, Any]:
     """Store an answer and retire the old one together, only while its question still exists."""
+    message_id = question_id_for_request(conversation_id, request_id) if request_id and role == "user" else uuid4()
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
@@ -1410,20 +1453,22 @@ def save_message(
                 cur.execute(
                     """
                     INSERT INTO messages (
-                        conversation_id, user_id, role, content, model,
+                        id, conversation_id, user_id, role, content, model,
                         citations, conflicts, conflict_detected, abstained, abstain_reason,
                         retrieved, selected_source_ids, source_versions, tokens, latency, created_at
                     )
                     VALUES (
-                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s,
                         %s::jsonb, %s::jsonb, %s, %s, %s,
                         %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, COALESCE(%s::timestamptz, clock_timestamp())
                     )
+                    ON CONFLICT (id) DO NOTHING
                     RETURNING id, conversation_id, user_id, role, content, model,
                               citations, conflicts, conflict_detected, abstained, abstain_reason,
                               retrieved, selected_source_ids, source_versions, tokens, latency, created_at;
                     """,
                     (
+                        message_id,
                         str(conversation_id),
                         str(user_id),
                         role,
@@ -1443,6 +1488,8 @@ def save_message(
                     ),
                 )
                 row = cur.fetchone()
+                if not row:
+                    raise TurnChangedError
                 _touch_conversation(cur, conversation_id)
                 return {
                     "id": str(row[0]),

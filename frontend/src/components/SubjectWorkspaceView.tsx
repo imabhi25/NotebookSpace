@@ -1392,6 +1392,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     setRetryingMessageId(message.id);
     try {
       await onSendMessage(previous.content, { is_retry: true, retry_message_id: message.id });
+      // A failed POST restores its text to the composer. A successful retry
+      // consumes that draft only if the user has not started a different one.
+      if (message.id.startsWith('error-') && draftKeyRef.current === draftKey && question.trim() === previous.content) {
+        if (readDraft(draftKey).trim() === previous.content) writeDraft(draftKey, '');
+        setQuestionState((value) => value.trim() === previous.content ? '' : value);
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'Please try again.';
       setActionError({ id: message.id, text: `Could not retry this answer. ${reason}` });

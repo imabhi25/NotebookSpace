@@ -13,6 +13,7 @@ from answering.citations import inline_citations, match_passage
 from answering.llm import BaseCachedLLMClient, LLMClient, LLMServiceError, get_llm_client, with_question_budget
 from db.notebook_store import (
     TurnChangedError,
+    question_id_for_request,
     search_scoped,
     save_message,
     get_messages_for_conversation,
@@ -168,6 +169,7 @@ def answer_notebook_question(
     db_url: str | None = None,
     is_retry: bool = False,
     retry_message_id: str | None = None,
+    request_id: UUID | None = None,
 ) -> dict[str, Any]:
     start_time = time.perf_counter()
     settings = settings or {}
@@ -176,7 +178,24 @@ def answer_notebook_question(
     history = get_messages_for_conversation(user_id=user_id, conversation_id=conversation_id, db_url=db_url)
     replaced = None
     question_row = None
-    if is_retry:
+    if request_id and not retry_message_id:
+        question_id = str(question_id_for_request(conversation_id, request_id))
+        idx = next((i for i, m in enumerate(history) if str(m["id"]) == question_id), None)
+        if idx is not None:
+            question_row = history[idx]
+            if question_row["role"] != "user" or question_row["content"] != question:
+                raise TurnChangedError
+            following = history[idx + 1] if idx + 1 < len(history) else None
+            if following and following["role"] == "assistant":
+                if not is_retry:
+                    return {**following, "question_id": question_id}
+                replaced = following
+            elif not is_retry:
+                # The first attempt is still generating. Never start two model
+                # calls for a duplicate network submission.
+                raise TurnChangedError
+            history = history[:idx]
+    elif is_retry:
         # Keep the old answer until its replacement can commit. A retry in the
         # middle of a thread must not see the answer itself or any later turns.
         target = next((i for i, m in enumerate(history) if str(m["id"]) == retry_message_id), None)
@@ -200,6 +219,7 @@ def answer_notebook_question(
     if question_row is None:
         question_row = save_message(
             user_id=user_id, conversation_id=conversation_id, role="user", content=question, db_url=db_url,
+            request_id=request_id,
         )
 
     def persist(**kwargs):
@@ -211,7 +231,10 @@ def answer_notebook_question(
                     raise RetryUnavailable(kwargs["content"])
             kwargs["created_at"] = replaced["created_at"]
             kwargs["replace_message_id"] = str(replaced["id"])
-        return save_message(reply_to_id=question_row.get("id"), **kwargs)
+        answer = save_message(reply_to_id=question_row.get("id"), **kwargs)
+        if request_id:
+            return {**answer, "question_id": question_row["id"]}
+        return answer
 
     # Resolve the current selection against this notebook before using prior
     # passages. Deleted, failed and superseded versions are never evidence.

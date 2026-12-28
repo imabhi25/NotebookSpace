@@ -37,6 +37,7 @@ from db.connection import transaction
 from db.notebook_store import (
     NoteRemovedError,
     TurnChangedError,
+    change_requested_turn,
     clear_conversation_messages,
     check_duplicate_source,
     create_conversation,
@@ -478,6 +479,7 @@ class ConversationRenameRequest(BaseModel):
 
 
 class MessageSendRequest(BaseModel):
+    request_id: UUID | None = None
     question: str = Field(..., max_length=4000)
     selected_source_ids: list[str] = Field(default_factory=list)
     is_retry: bool = False
@@ -1792,8 +1794,35 @@ def send_message_endpoint(
         settings=settings,
         is_retry=payload.is_retry,
         retry_message_id=payload.retry_message_id,
+        request_id=payload.request_id,
     )
     return asst_msg
+
+
+@app.post("/subjects/{subject_id}/conversations/{conversation_id}/turns/{request_id}/stop")
+def stop_chat_turn(
+    subject_id: str, conversation_id: str, request_id: UUID,
+    current_user: dict[str, Any] = Depends(get_current_user_or_404),
+):
+    if not _is_uuid(conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    result = change_requested_turn(current_user["id"], subject_id, conversation_id, request_id, remove=False)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Question not found.")
+    return result
+
+
+@app.delete("/subjects/{subject_id}/conversations/{conversation_id}/turns/{request_id}")
+def delete_requested_turn(
+    subject_id: str, conversation_id: str, request_id: UUID,
+    current_user: dict[str, Any] = Depends(get_current_user_or_404),
+):
+    # Keep this separate from the bulk /messages DELETE. An older API must
+    # never mistake a new client's single-turn request for clearing history.
+    conv = get_conversation_by_id(user_id=current_user["id"], conversation_id=conversation_id)
+    if not conv or conv["subject_id"] != subject_id:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return change_requested_turn(current_user["id"], subject_id, conversation_id, request_id, remove=True)
 
 
 @app.delete("/subjects/{subject_id}/conversations/{conversation_id}/messages")

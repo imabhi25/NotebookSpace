@@ -489,11 +489,23 @@ export function App({
 
     try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
 
-    retryInFlight.current = !!options?.is_retry;
-    if (!options?.is_retry) {
+    const last = messages[messages.length - 1];
+    // Sending the restored composer text and clicking Retry both replay the
+    // same interrupted request. A fresh question gets a distinct ID.
+    const repeat = !options?.is_retry && last?.id.startsWith('error-') && last.request_id
+      && messages[messages.length - 2]?.content === trimmed;
+    const target = repeat ? last : messages.find((m) => m.id === options?.retry_message_id);
+    const requestId = target?.request_id ?? (options?.is_retry ? undefined : globalThis.crypto?.randomUUID?.());
+    const localTurn = target?.request_id && /^(error|stopped)-/.test(target.id);
+    const replay = localTurn && target?.id.startsWith('error-')
+      && selectedSourceIds.length === target.selected_source_ids.length
+      && selectedSourceIds.every((id) => target.selected_source_ids.includes(id));
+    retryInFlight.current = !!target || !!options?.is_retry;
+    if (!retryInFlight.current) {
       // Optimistic user turn only if not retrying
       const tempUserMsg: MessageItem = {
-        id: `temp-${Date.now()}`,
+        id: `temp-${requestId ?? Date.now()}`,
+        request_id: requestId,
         conversation_id: activeConversationId,
         user_id: currentUser?.id || '',
         role: 'user',
@@ -523,7 +535,11 @@ export function App({
         trimmed,
         selectedSourceIds,
         controller.signal,
-        options
+        {
+          request_id: requestId,
+          is_retry: localTurn ? !replay : options?.is_retry,
+          retry_message_id: localTurn ? undefined : options?.retry_message_id,
+        }
       );
       if (controller.signal.aborted) return;
       // A failed refresh must not turn a successfully persisted answer into a
@@ -536,17 +552,25 @@ export function App({
       if (msgs) {
         setMessages(msgs);
       } else {
-        setMessages((prev) => options?.retry_message_id
-          ? prev.map((m) => m.id === options.retry_message_id ? answer : m)
-          : [...prev, answer]);
+        setMessages((prev) => {
+          const next = prev.map((m) => {
+            if (m.id === target?.id) return answer;
+            if (requestId && m.role === 'user' && m.request_id === requestId && answer.question_id) {
+              return { ...m, id: answer.question_id };
+            }
+            return m;
+          });
+          return target ? next : [...next, answer];
+        });
       }
       if (convs) setConversations(convs);
     } catch (err: any) {
       if (controller.signal.aborted) return;
-      if (options?.is_retry) throw err;
+      if (options?.is_retry || target) throw err;
       // Inline error on failed question with Retry button
       const errorMsg: MessageItem = {
-        id: `error-${Date.now()}`,
+        id: `error-${requestId ?? Date.now()}`,
+        request_id: requestId,
         conversation_id: activeConversationId,
         user_id: currentUser?.id || '',
         role: 'assistant',
@@ -584,13 +608,17 @@ export function App({
     setChatLoading(false);
     if (retryInFlight.current) return;
     if (activeSubject && activeConversationId) {
-      try {
-        const question = messages[messages.length - 1]?.content;
-        const previousId = messages[messages.length - 2]?.id;
-        localStorage.setItem(`notebookspace_stopped_${activeConversationId}`, JSON.stringify({ question, previousId }));
-      } catch { /* optional */ }
+      const requestId = messages[messages.length - 1]?.request_id;
+      if (!requestId) {
+        try {
+          const question = messages[messages.length - 1]?.content;
+          const previousId = messages[messages.length - 2]?.id;
+          localStorage.setItem(`notebookspace_stopped_${activeConversationId}`, JSON.stringify({ question, previousId }));
+        } catch { /* optional */ }
+      }
       const stoppedMsg: MessageItem = {
-        id: `stopped-${Date.now()}`,
+        id: `stopped-${requestId ?? Date.now()}`,
+        request_id: requestId,
         conversation_id: activeConversationId,
         user_id: currentUser?.id || '',
         role: 'assistant',
@@ -614,6 +642,29 @@ export function App({
         }
         return [...prev, stoppedMsg];
       });
+      if (requestId) {
+        const request = conversationRequest.current;
+        void api.stopTurn(activeSubject.id, activeConversationId, requestId).then(async (result) => {
+          if (request !== conversationRequest.current || !stillHere()) return;
+          // If the API had already finished, reflect its saved answer. Only
+          // reconcile the interrupted pair, never a more recent question.
+          const answer = result.abstain_reason === 'stopped'
+            ? { ...stoppedMsg, id: result.id, request_id: undefined }
+            : (await api.getMessages(activeSubject.id, activeConversationId)).find((m) => m.id === result.id);
+          if (!answer || request !== conversationRequest.current || !stillHere()) return;
+          setMessages((prev) => {
+            if (!prev.some((m) => m.id === stoppedMsg.id)) return prev;
+            return prev.map((m) => {
+              if (m.id === stoppedMsg.id) return answer;
+              if (m.role === 'user' && m.request_id === requestId) return { ...m, id: result.question_id };
+              return m;
+            });
+          });
+        }).catch(() => {
+          // An aborted POST may never have reached the API. Keep the local
+          // placeholder so it can still be removed or retried by request ID.
+        });
+      }
     }
   };
 
@@ -624,7 +675,12 @@ export function App({
     setHistoryLoading(true);
     try {
       const stored = ids?.filter((id) => !/^(temp|stopped|error)-/.test(id));
-      await api.deleteMessages(activeSubject.id, activeConversationId, stored);
+      const pending = ids && messages.find((m) => ids.includes(m.id) && m.id.startsWith('temp-'));
+      if (pending?.request_id) {
+        await api.deleteRequestedTurn(activeSubject.id, activeConversationId, pending.request_id);
+      } else {
+        await api.deleteMessages(activeSubject.id, activeConversationId, stored);
+      }
       if (request !== conversationRequest.current) return;
       setMessages((prev) => ids ? prev.filter((m) => !ids.includes(m.id)) : []);
       if (!ids) {

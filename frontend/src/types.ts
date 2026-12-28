@@ -107,6 +107,10 @@ export interface Conversation {
 }
 
 export interface MessageItem {
+  /** Links an optimistic question with a replay, even when the first response was lost. */
+  request_id?: string;
+  /** Returned on a new answer so a failed history refresh can still resolve the user row. */
+  question_id?: string;
   id: string;
   conversation_id: string;
   user_id: string;

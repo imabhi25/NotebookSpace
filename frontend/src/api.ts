@@ -478,7 +478,7 @@ export const api = {
     question: string,
     selectedSourceIds: string[],
     signal?: AbortSignal,
-    options?: { is_retry?: boolean; retry_message_id?: string }
+    options?: { is_retry?: boolean; retry_message_id?: string; request_id?: string }
   ): Promise<MessageItem> {
     return apiFetch<MessageItem>(`/subjects/${subjectId}/conversations/${conversationId}/messages`, {
       method: 'POST',
@@ -486,9 +486,24 @@ export const api = {
       body: JSON.stringify({
         question,
         selected_source_ids: selectedSourceIds,
+        request_id: options?.request_id,
         is_retry: options?.is_retry || false,
         retry_message_id: options?.retry_message_id || null,
       }),
+    });
+  },
+
+  async stopTurn(subjectId: string, conversationId: string, requestId: string): Promise<{
+    id: string; question_id: string; abstain_reason: string | null;
+  }> {
+    return apiFetch(`/subjects/${subjectId}/conversations/${conversationId}/turns/${requestId}/stop`, {
+      method: 'POST',
+    });
+  },
+
+  async deleteRequestedTurn(subjectId: string, conversationId: string, requestId: string): Promise<void> {
+    await apiFetch(`/subjects/${subjectId}/conversations/${conversationId}/turns/${requestId}`, {
+      method: 'DELETE',
     });
   },
 
