@@ -99,12 +99,27 @@ export function App({
   };
 
   const [route, setRoute] = useState<{ view: 'notebooks' | 'workspace' | 'demo'; subjectId?: string }>(getInitialRoute);
+  const saveBeforeLeave = useRef<(() => Promise<boolean>) | null>(null);
+  const navigation = useRef(0);
 
   // Sync URL changes via browser back / forward
   useEffect(() => {
-    const handlePopState = () => {
+    const handlePopState = async () => {
+      const request = ++navigation.current;
       const path = window.location.pathname;
       const queryDemo = new URLSearchParams(window.location.search).get('demo') === 'true';
+      const current = routeRef.current;
+      const save = saveBeforeLeave.current;
+      if (current.view === 'workspace' && current.subjectId && save) {
+        // popstate runs after the address changed. Keep the current editor
+        // mounted until its last edit is safe, even when the API is offline.
+        const saved = await save();
+        if (request !== navigation.current || current !== routeRef.current) return;
+        if (!saved) {
+          window.history.pushState({}, '', `/subject/${current.subjectId}`);
+          return;
+        }
+      }
       if (queryDemo || path === '/demo') {
         setRoute({ view: 'demo' });
         return;
@@ -118,10 +133,14 @@ export function App({
     };
 
     window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+    return () => {
+      navigation.current++;
+      window.removeEventListener('popstate', handlePopState);
+    };
   }, []);
 
   const navigateTo = (newView: 'notebooks' | 'workspace' | 'demo', subjectId?: string) => {
+    navigation.current++;
     let url = '/';
     if (newView === 'demo') {
       url = '/demo';
@@ -1213,6 +1232,7 @@ export function App({
             /* Selected Notebook Workspace View */
             <SubjectWorkspaceView
               key={activeSubject.id}
+              saveBeforeLeave={saveBeforeLeave}
               subject={activeSubject}
               sources={sources}
               conversations={conversations}

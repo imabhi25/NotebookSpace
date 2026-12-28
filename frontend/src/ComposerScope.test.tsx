@@ -176,6 +176,20 @@ describe('Session drafts (mocked)', () => {
     fireEvent.change(box(), { target: { value: 'first question' } });
     expect(window.sessionStorage.getItem('notebookspace_draft_p1_new')).toBe('first question');
   });
+
+  it('restores a failed question only to the draft it came from', async () => {
+    let reject!: (error: Error) => void;
+    const send = () => new Promise<void>((_, fail) => { reject = fail; });
+    const { rerender } = render(<Harness conv="c1" onSend={send} />);
+    fireEvent.change(box(), { target: { value: 'First question' } });
+    fireEvent.keyDown(box(), { key: 'Enter' });
+    rerender(<Harness conv="c2" />);
+    fireEvent.change(box(), { target: { value: 'Second draft' } });
+    await act(async () => { reject(new Error('offline')); });
+    expect(box().value).toBe('Second draft');
+    rerender(<Harness conv="c1" />);
+    expect(box().value).toBe('First question');
+  });
 });
 
 describe('Answer actions and citation access without the chip row (mocked)', () => {

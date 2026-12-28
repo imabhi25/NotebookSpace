@@ -1,6 +1,7 @@
 import { EmptyStateIcon } from './EmptyStateIcon';
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useNoteEditor } from '../useNoteEditor';
+import { downloadFile, exportAllNotes, notebookMarkdown } from '../exportNotes';
 import { api } from '../api';
 import {
   Subject,
@@ -177,6 +178,7 @@ const NotebookTitle: React.FC<{ name: string; onRename?: (name: string) => Promi
 
 interface SubjectWorkspaceViewProps {
   subject: Subject;
+  saveBeforeLeave?: React.MutableRefObject<(() => Promise<boolean>) | null>;
   sources: Source[];
   conversations?: Conversation[];
   notes: Note[];
@@ -238,6 +240,7 @@ interface ReturnTarget {
 
 export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   subject,
+  saveBeforeLeave,
   sources,
   conversations,
   notes,
@@ -671,6 +674,11 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   const noteFormContent = editor.view?.html ?? '';
   const noteSaveStatus = editor.view?.status ?? 'idle';
   const backToNotebooks = () => { void editor.finish(onBackToDashboard); };
+  useLayoutEffect(() => {
+    if (!saveBeforeLeave || !editor.view) return;
+    saveBeforeLeave.current = editor.save;
+    return () => { saveBeforeLeave.current = null; };
+  }, [saveBeforeLeave, editor.view, editor.save]);
 
   // Focus trap refs
   const settingsModalRef = useModalFocus(isSettingsOpen, () => setIsSettingsOpen(false));
@@ -688,7 +696,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     setQuestionState(value);
     writeDraft(draftKeyRef.current, value);
   };
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (draftKeyRef.current === draftKey) return;
     draftKeyRef.current = draftKey;
     setQuestionState(readDraft(draftKey));
@@ -994,17 +1002,14 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
 
   // Downloads the notebook's notes and the open chat as one Markdown file.
   const exportNotes = () => {
-    const parts = [`# ${subject.name}`];
-    if (notes.length) parts.push('## Notes', ...notes.map((n) => `### ${n.title || 'Untitled note'}\n\n${noteToText(n.content)}`));
-    if (messages.length) parts.push('## Chat', ...messages.map((m) => `**${m.role === 'user' ? 'You' : 'Assistant'}:** ${m.content}`));
-    const blob = new Blob([parts.join('\n\n') + '\n'], { type: 'text/markdown' });
-    if (typeof URL.createObjectURL !== 'function') return;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${subject.name.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'notebook'}-notes.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const markdown = notebookMarkdown(subject.name, notes, messages, editor.view);
+    const name = subject.name.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'notebook';
+    downloadFile(new Blob([markdown], { type: 'text/markdown' }), `${name}-notes.md`);
+  };
+  const exportWorkspace = async () => {
+    if (editor.view && !await editor.save()) return false;
+    await exportAllNotes();
+    return true;
   };
 
   const buildPaletteItems = (): CommandItem[] => {
@@ -1513,8 +1518,11 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
             onCustomize={() => setRenameTick((n) => n + 1)}
             onRetrievalAnalytics={() => { setSelectedRetrievalMessageId(null); openContext('retrieval'); }}
             onExportNotes={exportNotes}
+            onExportWorkspace={exportWorkspace}
             onClearChat={onClearChat}
-            onResetWorkspace={onResetWorkspace} />
+            onResetWorkspace={onResetWorkspace && (async () => {
+              if (!editor.view || await editor.save()) await onResetWorkspace();
+            })} />
         </div>
       </header>
       {/* ======================================================================
@@ -2052,11 +2060,15 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                   if (question.trim() && !chatLoading) {
                     lastSendTimeRef.current = Date.now();
                     const q = question.trim();
+                    const originalKey = draftKey;
                     try {
                       setQuestion('');
                       await onSendMessage(q);
                     } catch {
-                      setQuestion(q);
+                      if (!readDraft(originalKey)) {
+                        writeDraft(originalKey, q);
+                        if (draftKeyRef.current === originalKey) setQuestionState((value) => value || q);
+                      }
                     }
                   }
                 }}
