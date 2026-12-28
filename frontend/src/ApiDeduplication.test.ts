@@ -17,6 +17,15 @@ describe('In-flight request deduplication', () => {
     clearInFlightRequests();
   });
 
+  it('shows a concise validation message without repeating the submitted data', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse(422, {
+      detail: [{ loc: ['body', 'question'], msg: 'String should have at most 4000 characters', input: 'private question' }],
+    }));
+    await expect(api.getSubjects()).rejects.toMatchObject({
+      status: 422, message: 'Question: String should have at most 4000 characters',
+    });
+  });
+
   it('deduplicates concurrent GET /subjects requests into a single network call', async () => {
     const mockSubjects: Subject[] = [
       {

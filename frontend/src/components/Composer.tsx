@@ -202,6 +202,11 @@ export const Composer: React.FC<ComposerProps> = ({
   const composingRef = useRef(false);
   const compositionEndedAt = useRef(0);
   const submittingRef = useRef(false);
+  const limitId = useId();
+  const trimmed = question.trim();
+  // The notebook API counts code points. A pasted emoji may use two UTF-16 units.
+  const tooLong = !!scope && trimmed.length > 4000 && (trimmed.length > 8000 || Array.from(trimmed).length > 4000);
+  const canSubmit = !loading && !blockedReason && !tooLong && !!trimmed;
 
   useEffect(() => {
     if (loading) {
@@ -218,7 +223,7 @@ export const Composer: React.FC<ComposerProps> = ({
   }, [question]);
 
   const submit = (e: React.FormEvent) => {
-    if (submittingRef.current || blockedReason) return;
+    if (submittingRef.current || !canSubmit) return;
     lastSendTimeRef.current = Date.now();
     submittingRef.current = true;
     const release = () => {
@@ -233,7 +238,7 @@ export const Composer: React.FC<ComposerProps> = ({
       e.nativeEvent.isComposing || e.keyCode === 229 || composingRef.current || Date.now() - compositionEndedAt.current < 60;
     if (composing) return; // confirming an IME candidate: neither send nor swallow the key
     e.preventDefault();
-    if (!loading && question.trim()) submit(e);
+    submit(e);
   };
 
   const handleFormSubmit = (e: React.FormEvent) => {
@@ -257,7 +262,7 @@ export const Composer: React.FC<ComposerProps> = ({
         </svg>
       </button>
     ) : (
-      <button type="submit" className="composer-send-btn" disabled={loading || Boolean(blockedReason) || !question.trim()} aria-label="Ask Question">
+      <button type="submit" className="composer-send-btn" disabled={!canSubmit} aria-label="Ask Question">
         <span className="send-btn-icon" aria-hidden="true">
           {loading ? (
             <span className="composer-spinner" />
@@ -285,12 +290,19 @@ export const Composer: React.FC<ComposerProps> = ({
       onCompositionStart={() => { composingRef.current = true; }}
       onCompositionEnd={() => { composingRef.current = false; compositionEndedAt.current = Date.now(); }}
       disabled={loading || Boolean(blockedReason)}
+      aria-invalid={tooLong || undefined}
+      aria-describedby={tooLong ? limitId : undefined}
       aria-label="Ask a question about your course materials"
     />
   );
 
   return (
     <div className="composer-container">
+      {tooLong && (
+        <div className="form-error-banner" id={limitId} role="alert">
+          Shorten your question to 4,000 characters or fewer. You can add longer text as a source.
+        </div>
+      )}
       {scrollDown?.visible && (
         <button type="button" className="scroll-bottom-btn" onClick={scrollDown.onClick} aria-label="Scroll to latest message" data-tooltip="Scroll to latest">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19" /><polyline points="19 12 12 19 5 12" /></svg>

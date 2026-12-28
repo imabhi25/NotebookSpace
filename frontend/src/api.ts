@@ -122,6 +122,22 @@ async function isSessionLost(tokenUsed: string | null): Promise<boolean> {
 }
 
 // Generic fetch wrapper with error parsing and automatic guest session init
+export function apiErrorMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  // FastAPI also includes the original input and validator context. Never
+  // repeat those fields in a banner or chat, especially for long documents.
+  if (Array.isArray(detail)) {
+    const issue = detail.find((entry) => typeof entry?.msg === 'string' && entry.msg.trim());
+    if (issue) {
+      const field = Array.isArray(issue.loc) ? issue.loc.at(-1) : undefined;
+      const prefix = typeof field === 'string' && /^[a-z][a-z0-9_]{0,39}$/i.test(field)
+        ? field[0].toUpperCase() + field.slice(1).replace(/_/g, ' ') + ': ' : '';
+      return prefix + issue.msg.slice(0, 240);
+    }
+  }
+  return fallback;
+}
+
 async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const url = `${API_BASE_URL}${endpoint}`;
   const needsSession = !endpoint.startsWith('/auth/');
@@ -164,9 +180,7 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     let errorDetail = `Request failed (${res.status})`;
     try {
       const errJson = await res.json();
-      if (errJson.detail) {
-        errorDetail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
-      }
+      errorDetail = apiErrorMessage(errJson?.detail, errorDetail);
     } catch {
       // ignore
     }
@@ -604,7 +618,7 @@ export const api = {
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || `Server returned ${res.status}`);
+      throw new Error(apiErrorMessage(err?.detail, `Server returned ${res.status}`));
     }
     return res.json();
   },

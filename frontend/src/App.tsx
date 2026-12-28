@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { api, ApiError, API_BASE_URL } from './api';
+import { api, ApiError, apiErrorMessage, API_BASE_URL } from './api';
 import { takePrefetched, clearPrefetchCache, invalidateNotebook } from './prefetch';
 import {
   Subject,
@@ -996,7 +996,7 @@ export function App({
 
       if (!res.ok) {
         const errData = typeof res.json === 'function' ? await res.json().catch(() => ({})) : {};
-        throw new Error(errData?.detail || `Server returned status ${res.status}`);
+        throw new Error(apiErrorMessage(errData?.detail, `Server returned status ${res.status}`));
       }
 
       const data: AskResponse = await res.json();
@@ -1066,7 +1066,7 @@ export function App({
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData?.detail || 'Upload failed');
+        throw new Error(apiErrorMessage(errData?.detail, 'Upload failed'));
       }
       const data = await res.json();
       setDemoUploadMsg(`Successfully uploaded ${data.file_name}: stored ${data.chunks_stored} chunk(s).`);
