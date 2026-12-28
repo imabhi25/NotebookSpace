@@ -475,12 +475,12 @@ class NoteCreateRequest(BaseModel):
     is_saved_answer: bool = False
     citations: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
 
-    @field_validator("title", "content")
+    @field_validator("title")
     @classmethod
     def validate_text(cls, v: str) -> str:
         s = v.strip()
         if not s:
-            raise ValueError("Field cannot be empty or whitespace.")
+            raise ValueError("Title cannot be empty or whitespace.")
         return s
 
 
@@ -488,14 +488,14 @@ class NoteUpdateRequest(BaseModel):
     title: Optional[str] = Field(default=None, max_length=200)
     content: Optional[str] = Field(default=None, max_length=100000)
 
-    @field_validator("title", "content")
+    @field_validator("title")
     @classmethod
     def validate_optional_text(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return None
         s = v.strip()
         if not s:
-            raise ValueError("Field cannot be empty or whitespace.")
+            raise ValueError("Title cannot be empty or whitespace.")
         return s
 
 

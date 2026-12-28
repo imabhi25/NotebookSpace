@@ -310,3 +310,82 @@ describe('Sources panel', () => {
     window.history.replaceState({}, '', '/');
   });
 });
+
+describe('Note autosave', () => {
+  const note = { id: 'n1', subject_id: subject.id, user_id: 'guest', title: 'Heaps', content: 'Initial',
+    is_saved_answer: false, citations: [], created_at: '', updated_at: '' };
+  const edit = (html: string) => {
+    const body = screen.getByRole('textbox', { name: 'Note body' });
+    body.innerHTML = html;
+    fireEvent.input(body);
+  };
+
+  it('flushes an edit before navigating and keeps a failed draft open for retry', async () => {
+    const onBackToDashboard = vi.fn();
+    const onCreateNote = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(note);
+    render(React.cloneElement(workspace([], []), { onCreateNote, onBackToDashboard }));
+    fireEvent.click(screen.getByTestId('new-note-btn'));
+    edit('A &amp; B');
+    fireEvent.click(screen.getByRole('button', { name: 'Back to notebooks' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be saved');
+    expect(onBackToDashboard).not.toHaveBeenCalled();
+    expect(screen.getByRole('textbox', { name: 'Note body' })).toHaveTextContent('A & B');
+    expect(screen.queryByText('✓ Saved')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry save' }));
+    expect(await screen.findByText('✓ Saved')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Back to notebooks' }));
+    await waitFor(() => expect(onBackToDashboard).toHaveBeenCalledTimes(1));
+    expect(onCreateNote).toHaveBeenCalledTimes(2);
+    expect(onCreateNote).toHaveBeenLastCalledWith('New Note', '<p>A &amp; B</p>');
+  });
+
+  it('queues newer edits behind a slow create and waits for the last update before closing', async () => {
+    let created!: (value: typeof note) => void;
+    const onCreateNote = vi.fn(() => new Promise<typeof note>((resolve) => { created = resolve; }));
+    let updated!: () => void;
+    const onUpdateNote = vi.fn(() => new Promise<void>((resolve) => { updated = resolve; }));
+    const onBackToDashboard = vi.fn();
+    render(React.cloneElement(workspace([], []), { onCreateNote, onUpdateNote, onBackToDashboard }));
+    fireEvent.click(screen.getByTestId('new-note-btn'));
+    edit('First version');
+    await waitFor(() => expect(onCreateNote).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    edit('Second version');
+    fireEvent.change(screen.getByLabelText('Note title'), { target: { value: 'Revised title' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Back to notebooks' }));
+    expect(onUpdateNote).not.toHaveBeenCalled();
+    created(note);
+    await waitFor(() => expect(onUpdateNote).toHaveBeenCalledWith('n1', 'Revised title', 'Second version'));
+    expect(onBackToDashboard).not.toHaveBeenCalled();
+    expect(screen.getByTestId('note-save-status')).toHaveTextContent('Saving');
+    updated();
+    await waitFor(() => expect(onBackToDashboard).toHaveBeenCalledTimes(1));
+    expect(onCreateNote).toHaveBeenCalledTimes(1);
+    expect(onUpdateNote).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not send overlapping updates when a second edit arrives during a save', async () => {
+    let release!: () => void;
+    const onUpdateNote = vi.fn().mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }))
+      .mockResolvedValue(undefined);
+    render(React.cloneElement(workspace([], []), { notes: [note], onUpdateNote }));
+    fireEvent.click(screen.getByText('Heaps'));
+    edit('Slow');
+    await waitFor(() => expect(onUpdateNote).toHaveBeenCalledOnce(), { timeout: 3000 });
+    edit('Final');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    expect(screen.getByTestId('inline-note-editor')).toBeVisible();
+    expect(onUpdateNote).toHaveBeenCalledOnce();
+    release();
+    await waitFor(() => expect(screen.queryByTestId('inline-note-editor')).toBeNull());
+    expect(onUpdateNote).toHaveBeenLastCalledWith('n1', 'Heaps', 'Final');
+  });
+
+  it('flushes pending changes on browser history navigation', async () => {
+    const onUpdateNote = vi.fn(done);
+    const { unmount } = render(React.cloneElement(workspace([], []), { notes: [note], onUpdateNote }));
+    fireEvent.click(screen.getByText('Heaps'));
+    edit('Last sentence');
+    unmount();
+    await waitFor(() => expect(onUpdateNote).toHaveBeenCalledWith('n1', 'Heaps', 'Last sentence'));
+  });
+});

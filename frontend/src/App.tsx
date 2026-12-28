@@ -606,7 +606,7 @@ export function App({
   const handleCreateNote = async (title: string, content: string): Promise<Note | void> => {
     if (!activeSubject) return;
     const note = await api.createNote(activeSubject.id, { title, content });
-    setNotes((prev) => [note, ...prev]);
+    if (stillHere()) setNotes((prev) => [note, ...prev]);
     return note;
   };
 
@@ -614,13 +614,14 @@ export function App({
     if (!activeSubject) return;
     const msgIdx = messages.findIndex((m) => m.id === msg.id);
     const prevUser = [...messages.slice(0, msgIdx)].reverse().find((m) => m.role === 'user');
-    const questionTitle = prevUser?.content?.trim() || (msg.citations?.[0]?.file
+    const title = prevUser?.content?.trim() || (msg.citations?.[0]?.file
       ? `Answer from ${msg.citations[0].file}`
       : `Answer: ${msg.content.slice(0, 30)}...`);
+    const questionTitle = Array.from(title).slice(0, 200).join('');
 
     // Idempotent: prevent duplicate note creation on double-save
     const alreadySaved = notes.find(
-      (n) => n.is_saved_answer && (n.content === msg.content || n.title === questionTitle)
+      (n) => n.is_saved_answer && n.content === msg.content && n.title === questionTitle
     );
     if (alreadySaved) {
       return;
@@ -632,19 +633,19 @@ export function App({
       is_saved_answer: true,
       citations: msg.citations,
     });
-    setNotes((prev) => [note, ...prev]);
+    if (stillHere()) setNotes((prev) => [note, ...prev]);
   };
 
   const handleUpdateNote = async (noteId: string, title: string, content: string) => {
     if (!activeSubject) return;
     const updated = await api.updateNote(activeSubject.id, noteId, { title, content });
-    setNotes((prev) => prev.map((n) => (n.id === noteId ? updated : n)));
+    if (stillHere()) setNotes((prev) => prev.map((n) => (n.id === noteId ? updated : n)));
   };
 
   const handleDeleteNote = async (noteId: string) => {
     if (!activeSubject) return;
     await api.deleteNote(activeSubject.id, noteId);
-    setNotes((prev) => prev.filter((n) => n.id !== noteId));
+    if (stillHere()) setNotes((prev) => prev.filter((n) => n.id !== noteId));
   };
 
   // Subject CRUD for Dashboard

@@ -1,6 +1,6 @@
 import { EmptyStateIcon } from './EmptyStateIcon';
-import React, { useState, useEffect, useLayoutEffect, useRef, startTransition } from 'react';
-import { yieldToMain } from '../yieldToMain';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import { useNoteEditor } from '../useNoteEditor';
 import { api } from '../api';
 import {
   Subject,
@@ -31,7 +31,7 @@ import { BackendStatus } from './BackendStatus';
 import { CrossSourceCheck } from './CrossSourceCheck';
 import { crossSourceCheck } from '../answerTelemetry';
 import { CommandItem, matchShortcut, shortcutLabel } from '../commandPalette';
-import { toEditorHtml, noteToText, sanitizeNoteHtml, safeNoteUrl } from '../noteHtml';
+import { noteToText, sanitizeNoteHtml, safeNoteUrl } from '../noteHtml';
 
 // Dialogs load when first opened and are fetched in the background once the workspace is idle.
 const SourceModal = lazyView(() => import('./SourceModal').then((m) => m.SourceModal));
@@ -654,11 +654,13 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     }
   };
 
-  // Notes Modal
-  const [isCreateNoteOpen, setIsCreateNoteOpen] = useState(false);
-  const [editingNote, setEditingNote] = useState<Note | null>(null);
-  const [noteFormTitle, setNoteFormTitle] = useState('');
-  const [noteFormContent, setNoteFormContent] = useState('');
+  const editor = useNoteEditor({ create: onCreateNote, update: onUpdateNote, remove: onDeleteNote });
+  const isCreateNoteOpen = !!editor.view;
+  const editingNote = editor.view?.note;
+  const noteFormTitle = editor.view?.title ?? '';
+  const noteFormContent = editor.view?.html ?? '';
+  const noteSaveStatus = editor.view?.status ?? 'idle';
+  const backToNotebooks = () => { void editor.finish(onBackToDashboard); };
 
   // Focus trap refs
   const settingsModalRef = useModalFocus(isSettingsOpen, () => setIsSettingsOpen(false));
@@ -684,6 +686,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [savedNoteMsgId, setSavedNoteMsgId] = useState<string | null>(null);
   const [savingNoteMsgId, setSavingNoteMsgId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ id: string; text: string } | null>(null);
 
   // File replacement input ref
   const replaceFileInputRef = useRef<HTMLInputElement>(null);
@@ -836,118 +839,38 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   const toggleStudyPanel = () => (isContextCollapsed ? setContextCollapsed(false) : closeContextPanel());
   const openNoteEditor = (note: Note | null) => {
     withViewTransition(() => {
-      setEditingNote(note);
-      setNoteFormTitle(note?.title ?? 'New Note');
-      const html = toEditorHtml(note?.content ?? '');
-      noteInitialHtml.current = html;
-      setNoteFormContent(html);
-      noteSavedRef.current = { title: note?.title ?? 'New Note', content: html.trim() };
-      createdNoteRef.current = null; createInFlight.current = null;
-      setNoteEdits(0);
-      setNoteSaveStatus(note ? 'saved' : 'idle');
-      setNoteSession((n) => n + 1);
+      void editor.open(note);
       setNoteBlock('normal');
       setNoteMenu(null);
-      setIsCreateNoteOpen(true);
+      setReader(null);
+      setReaderExpanded(false);
       setContextView('notes');
       setContextCollapsed(false);
     });
   };
   const noteBodyRef = useRef<HTMLDivElement>(null);
-  const noteInitialHtml = useRef('');
-  const [noteSession, setNoteSession] = useState(0);
   const [noteMenu, setNoteMenu] = useState<null | 'block' | 'more'>(null);
   const [noteFormats, setNoteFormats] = useState({ bold: false, italic: false });
-  const noteSavedRef = useRef({ title: '', content: '' });
-  const [noteSaveStatus, setNoteSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [noteBlock, setNoteBlock] = useState('normal');
-  // Persist the open note (no Save button). A new note is created on the first save and the editor then keeps
-  // updating that same note, so the status line is honest for new and existing notes alike.
-  const createdNoteRef = useRef<Note | null>(null);
-  const createInFlight = useRef<Promise<Note | void> | null>(null);
-  const persistNote = async () => {
-    const title = noteFormTitle.trim() || 'New Note';
-    // Let the keystroke paint first, then sanitize what is about to be stored (the editor DOM is untrusted).
-    await yieldToMain();
-    // Read the live editor so a toolbar action is never lost to a state update that has not rendered yet.
-    const live = noteBodyRef.current;
-    const raw = live ? ((live.textContent ?? '').trim() || live.querySelector('hr,li,pre,img') ? live.innerHTML : '') : noteFormContent;
-    const content = sanitizeNoteHtml(raw).trim();
-    if (createInFlight.current) await createInFlight.current.catch(() => undefined);
-    const target = editingNote ?? createdNoteRef.current;
-    const saved = noteSavedRef.current;
-    if (title === saved.title && content === saved.content) {
-      setNoteSaveStatus(target || content || title !== 'New Note' ? 'saved' : 'idle');
-      return;
-    }
-    try {
-      if (target) {
-        noteSavedRef.current = { title, content };
-        await onUpdateNote(target.id, title, content);
-        setNoteSaveStatus('saved');
-      } else if (content || title !== 'New Note') {
-        noteSavedRef.current = { title, content };
-        const creating = onCreateNote(title, content);
-        createInFlight.current = creating;
-        const created = await creating;
-        createInFlight.current = null;
-        if (created) { createdNoteRef.current = created; setEditingNote(created); }
-        setNoteSaveStatus('saved');
-      } else {
-        setNoteSaveStatus('idle');
-      }
-    } catch {
-      createInFlight.current = null;
-      noteSavedRef.current = saved; // nothing was stored: the next edit retries
-      setNoteSaveStatus('idle');
-    }
-  };
-  const flushNote = async () => {
-    if (!isCreateNoteOpen) return;
-    await persistNote();
-    withViewTransition(() => {
-      setIsCreateNoteOpen(false);
-      setEditingNote(null);
-      setNoteSaveStatus('idle');
-    });
-  };
-  const closeNoteEditor = () => {
-    withViewTransition(() => {
-      setIsCreateNoteOpen(false);
-      setEditingNote(null);
-      setNoteSaveStatus('idle');
-    });
-  };
+  const flushNote = editor.finish;
   const flushRef = useRef(flushNote);
   flushRef.current = flushNote;
-  const persistRef = useRef(persistNote);
-  persistRef.current = persistNote;
-  // Debounced autosave. It runs on every edit (typing, title, toolbar action), not on state changes, so an action that
-  // leaves the HTML identical still settles the status line instead of leaving it on "Saving…".
-  const [noteEdits, setNoteEdits] = useState(0);
-  useEffect(() => {
-    if (!isCreateNoteOpen || noteEdits === 0) return;
-    const t = window.setTimeout(() => { void persistRef.current(); }, 500);
-    return () => window.clearTimeout(t);
-  }, [noteEdits, isCreateNoteOpen]);
 
-  // WYSIWYG canvas: the browser edits real HTML, the toolbar issues editing commands against the live selection.
+  // Populate only when mounting the canvas. Updating innerHTML on input would
+  // reset the browser selection and undo stack.
+  const canvasVisible = isCreateNoteOpen && contextView === 'notes' && !reader;
   useLayoutEffect(() => {
     const el = noteBodyRef.current;
-    if (!isCreateNoteOpen || !el) return;
-    el.innerHTML = noteInitialHtml.current;
+    if (!canvasVisible || !el) return;
+    el.innerHTML = sanitizeNoteHtml(noteFormContent);
     try { document.execCommand('defaultParagraphSeparator', false, 'p'); } catch { /* unsupported */ }
-  }, [isCreateNoteOpen, noteSession]);
+  }, [canvasVisible, editor.view?.session]);
   const noteIsBlank = (el: HTMLElement) => !(el.textContent ?? '').trim() && !el.querySelector('hr,li,pre,img');
   const noteInput = () => {
     const el = noteBodyRef.current;
     if (!el) return;
     const html = noteIsBlank(el) ? '' : el.innerHTML;
-    startTransition(() => {
-      setNoteFormContent(html);
-    });
-    setNoteSaveStatus('saving');
-    setNoteEdits((n) => n + 1);
+    editor.edit({ html });
     noteSyncFormats();
   };
   const noteExec = (cmd: string, value?: string) => {
@@ -1077,7 +1000,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
       { id: 'a-history', group: 'Actions', label: 'Conversation history', icon: 'history', keywords: 'sessions past chats', run: () => setHistoryOpen(true) },
       { id: 'a-sources-panel', group: 'Actions', label: isNavCollapsed ? 'Show sources panel' : 'Hide sources panel', icon: 'sources', keywords: 'sidebar rail', shortcut: 'B', run: toggleSourcesPanel },
       { id: 'a-study-panel', group: 'Actions', label: isContextCollapsed ? 'Show notes panel' : 'Hide notes panel', icon: 'notes', keywords: 'notes study evidence', shortcut: '\\', run: toggleStudyPanel },
-      { id: 'a-notebooks', group: 'Actions', label: 'Back to notebooks', icon: 'back', keywords: 'library home dashboard', run: onBackToDashboard },
+      { id: 'a-notebooks', group: 'Actions', label: 'Back to notebooks', icon: 'back', keywords: 'library home dashboard', run: backToNotebooks },
     );
     for (const c of conversations ?? []) {
       items.push({
@@ -1404,20 +1327,28 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   // --------------------------------------------------------------------------
   // ANSWER ACTIONS
   // --------------------------------------------------------------------------
-  const handleCopyAnswer = (text: string, msgId: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedMsgId(msgId);
-    setTimeout(() => setCopiedMsgId(null), 2500);
+  const handleCopyAnswer = async (text: string, msgId: string) => {
+    setActionError(null);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMsgId(msgId);
+      setTimeout(() => setCopiedMsgId(null), 2500);
+    } catch {
+      setActionError({ id: msgId, text: 'Could not copy this answer. Select the text and copy it manually.' });
+    }
   };
 
   const handleSaveToNote = async (msg: MessageItem) => {
     if (savingNoteMsgId === msg.id || savedNoteMsgId === msg.id) return;
+    setActionError(null);
     setSavingNoteMsgId(msg.id);
     try {
       await onSaveAnswerAsNote(msg);
       setSavedNoteMsgId(msg.id);
       openContext('notes');
       setTimeout(() => setSavedNoteMsgId(null), 2500);
+    } catch {
+      setActionError({ id: msg.id, text: 'Could not save this answer to notes. Please try again.' });
     } finally {
       setSavingNoteMsgId(null);
     }
@@ -1502,7 +1433,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
         <div className="workspace-header-left">
           <div className="workspace-brand">
             <button type="button" className="workspace-logo-btn workspace-back-btn"
-              onClick={onBackToDashboard} title="All notebooks" aria-label="Back to notebooks">
+              onClick={backToNotebooks} title="All notebooks" aria-label="Back to notebooks">
               <BrandLogo size={24} />
             </button>
           </div>
@@ -1981,12 +1912,13 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                 })()}
 
                                 {/* One quiet icon row, hugging the last line: Copy, Save, Sources, Retry, Remove */}
+                                {actionError?.id === msg.id && <p role="alert" className="form-error-banner">{actionError.text}</p>}
                                 <div className="answer-action-toolbar">
                                   <button type="button" className="answer-action-btn" onClick={() => handleCopyAnswer(stripCitationTags(msg.content || ''), msg.id)}
                                     aria-label="Copy" data-tooltip={copiedMsgId === msg.id ? 'Copied' : 'Copy'}>
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
                                   </button>
-                                  <button type="button" className="answer-action-btn" onClick={() => handleSaveToNote(msg)}
+                                  <button type="button" className="answer-action-btn" onClick={() => handleSaveToNote(msg)} disabled={!!savingNoteMsgId}
                                     data-tooltip={savedNoteMsgId === msg.id ? 'Saved to notes' : 'Save to notes'} aria-label="Save to note" data-testid={`save-note-btn-${msg.id}`}>
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /></svg>
                                   </button>
@@ -2177,7 +2109,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                       <svg className="note-crumb-sep" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
                       <span className="note-crumb-current" aria-current="page">Note</span>
                     </nav>
-                    <button type="button" ref={contextToggleRef} className="rail-icon-btn context-collapse-btn" onClick={() => { void flushNote(); closeContextPanel(); }}
+                    <button type="button" ref={contextToggleRef} className="rail-icon-btn context-collapse-btn" onClick={() => { void flushNote(closeContextPanel); }}
                       title="Hide study panel" aria-label="Collapse panel">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.75" aria-hidden="true">
                         <rect x="3" y="3" width="18" height="18" rx="3" /><path d="M15 3v18" />
@@ -2186,15 +2118,21 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                   </div>
                   <div className="note-title-row">
                     <input id="note-title-input" className="note-editor-title note-studio-title" type="text" placeholder="New Note" aria-label="Note title"
-                      value={noteFormTitle} onChange={(e) => { setNoteFormTitle(e.target.value); setNoteSaveStatus('saving'); setNoteEdits((n) => n + 1); }} onFocus={(e) => { if (e.currentTarget.value === 'New Note') e.currentTarget.select(); }} />
-                    {noteSaveStatus !== 'idle' && (
+                      maxLength={200} disabled={noteSaveStatus === 'deleting'} value={noteFormTitle} onChange={(e) => editor.edit({ title: e.target.value })} onFocus={(e) => { if (e.currentTarget.value === 'New Note') e.currentTarget.select(); }} />
+                    {noteSaveStatus !== 'idle' && noteSaveStatus !== 'error' && (
                       <span className="note-save-status" aria-live="polite" data-testid="note-save-status">
-                        {noteSaveStatus === 'saving' ? 'Saving…' : '✓ Saved'}
+                        {noteSaveStatus === 'saving' ? 'Saving…' : noteSaveStatus === 'deleting' ? 'Deleting…' : '✓ Saved'}
                       </span>
                     )}
-                    <NoteDeleteButton variant="editor" label={editingNote?.title ?? 'note'} onConfirm={() => { if (editingNote) onDeleteNote(editingNote.id); closeNoteEditor(); }}
+                    <NoteDeleteButton variant="editor" label={editingNote?.title ?? 'note'} onConfirm={() => { void editor.remove(); }}
                       skipConfirm={!editingNote && !sanitizeNoteHtml(noteFormContent).replace(/<[^>]*>/g, '').trim() && (noteFormTitle.trim() === '' || noteFormTitle === 'New Note')} />
                   </div>
+                  {editor.error && (
+                    <div className="note-save-error" role="alert">
+                      {editor.error}
+                      {editor.view?.dirty && <button type="button" onClick={() => void editor.save()}>Retry save</button>}
+                    </div>
+                  )}
                   <div className="note-toolbar" role="toolbar" aria-label="Formatting">
                     <button type="button" className="note-tool tip-start" aria-label="Undo" data-tooltip="Undo" onMouseDown={(e) => e.preventDefault()} onClick={() => noteHistory('undo')}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H6" /></svg></button>
                     <button type="button" className="note-tool tip-start" aria-label="Redo" data-tooltip="Redo" onMouseDown={(e) => e.preventDefault()} onClick={() => noteHistory('redo')}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M15 14l5-5-5-5" /><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5v0A5.5 5.5 0 0 0 9.5 20H18" /></svg></button>
@@ -2241,7 +2179,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                     <div className="note-citations-chips">
                       {editingNote.citations.map((c, cIdx) => (
                         <button key={cIdx} type="button" className="citation-chip note-citation-chip"
-                          onClick={() => { void flushNote(); handleSelectCitation(c, editingNote.id); }}
+                          onClick={() => { void flushNote(() => handleSelectCitation(c, editingNote.id)); }}
                           title={`${c.file} (Page ${c.page})`}>
                           <span className="citation-chip-num">{cIdx + 1}</span>
                           <span className="citation-chip-name">{c.file}</span>
@@ -2250,7 +2188,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                       ))}
                     </div>
                   )}
-                  <div id="note-content-input" ref={noteBodyRef} className="note-editor-body note-studio-canvas" contentEditable suppressContentEditableWarning
+                  <div id="note-content-input" ref={noteBodyRef} className="note-editor-body note-studio-canvas" contentEditable={noteSaveStatus !== 'deleting'} suppressContentEditableWarning
                     role="textbox" aria-multiline="true" aria-label="Note body" data-placeholder="Write your study notes, formulas, or key takeaways..."
                     data-empty={noteFormContent === '' ? 'true' : 'false'} spellCheck
                     onInput={noteInput}
@@ -2346,7 +2284,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                           <span className="note-date">
                             {new Date(n.updated_at).toLocaleDateString()}
                           </span>
-                          <NoteDeleteButton variant="list" label={n.title} onConfirm={() => onDeleteNote(n.id)} />
+                          <NoteDeleteButton variant="list" label={n.title} onConfirm={() => { void onDeleteNote(n.id).catch(() => alert('Could not delete this note. Please try again.')); }} />
                         </div>
                       </li>
                     ))}

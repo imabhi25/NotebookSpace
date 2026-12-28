@@ -90,6 +90,17 @@ def test_wrong_notebook_cannot_edit_or_delete_a_note(nb):
     assert note["title"] == "SYNTHETIC note"
 
 
+def test_autosave_allows_title_only_notes_and_clearing_the_body(nb):
+    base = f"/subjects/{nb['sid']}/notes"
+    created = client.post(base, json={"title": "Lecture notes", "content": ""}, headers=nb["h"])
+    assert created.status_code == 200
+    assert created.json()["content"] == ""
+    url = f"{base}/{nb['note']}"
+    assert client.put(url, json={"content": ""}, headers=nb["h"]).status_code == 200
+    assert client.get(url, headers=nb["h"]).json()["content"] == ""
+    assert client.put(url, json={"title": "  "}, headers=nb["h"]).status_code == 422
+
+
 # --- Retry only replaces an assistant turn of the same conversation -------------------------
 
 def test_retry_never_deletes_a_user_message(nb):

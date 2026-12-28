@@ -4393,3 +4393,18 @@ body .source-row-menu.notebook-overflow-menu .menu-item-danger:hover { backgroun
 /* Note Studio fills the study panel on every layout. Content-height here cut the Text style and ••• menus off at the
    body's bottom edge on phones (an empty note is short), hiding Heading 2/3. */
 .workspace-layout .context-slot aside.workspace-context-panel .right-panel-body:has(.studio-note) { flex: 1 1 auto; min-height: 0; }
+
+.studio-note .note-save-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 0;
+  font-size: 13px;
+  color: var(--color-danger-text, #a42620);
+}
+.studio-note .note-save-error button {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+}
