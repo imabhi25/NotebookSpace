@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { api } from './api';
-import { takePrefetched } from './prefetch';
+import { api, ApiError, API_BASE_URL } from './api';
+import { takePrefetched, clearPrefetchCache } from './prefetch';
 import {
   Subject,
   Source,
@@ -26,10 +26,6 @@ import { Composer } from './components/Composer';
 import { AssistantMessage } from './components/AssistantMessage';
 import { SourcePanel } from './components/SourcePanel';
 import { useKeyboardInset } from './viewport';
-
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
-).replace(/\/+$/, '');
 
 export interface ChatMessage {
   id: string;
@@ -130,32 +126,18 @@ export function App({
   // --------------------------------------------------------------------------
   const [currentUser, setCurrentUser] = useState<User | null>(null);
 
-  useEffect(() => {
-    api.ensureSession()
-      .then((user) => {
-        if (user) {
-          setCurrentUser(user);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  const ensureAuthenticated = async (): Promise<boolean> => {
-    if (currentUser) return true;
-    try {
-      const user = await api.ensureSession();
-      setCurrentUser(user);
-      return true;
-    } catch {
-      return false;
-    }
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const retryLoad = () => {
+    setLoadError(null);
+    setLoadAttempt((n) => n + 1);
   };
 
   // --------------------------------------------------------------------------
   // NOTEBOOKS / SUBJECTS STATE
   // --------------------------------------------------------------------------
   const [subjects, setSubjects] = useState<Subject[]>([]);
-  const [subjectsLoading, setSubjectsLoading] = useState(false);
+  const [subjectsLoading, setSubjectsLoading] = useState(true);
 
   // Active Subject Notebook state
   const [activeSubject, setActiveSubject] = useState<Subject | null>(null);
@@ -172,84 +154,88 @@ export function App({
   const chatAbortRef = useRef<AbortController | null>(null);
   const lastSendTimeRef = useRef<number>(0);
 
-  // Fetch subjects whenever not in demo mode
-  useEffect(() => {
-    if (route.view !== 'demo') {
-      fetchSubjects();
-    }
-  }, [route.view, currentUser]);
+  // Only the current route can publish a response. In particular, a slow notebook
+  // must never render its messages or redirect a newer one back to the library.
+  const routeRef = useRef(route);
+  React.useLayoutEffect(() => { routeRef.current = route; }, [route]);
+  const stillHere = () => routeRef.current === route;
+  const conversationRequest = useRef(0);
 
-  const fetchSubjects = async () => {
+  useEffect(() => {
+    if (route.view === 'demo') return;
+    let cancelled = false;
+    setLoadError(null);
+    setActiveSubject(null);
     setSubjectsLoading(true);
-    try {
-      const authed = await ensureAuthenticated();
-      if (!authed) return;
-      const data = await api.getSubjects(true);
-      setSubjects(data);
-    } catch {
-      // ignore
-    } finally {
-      setSubjectsLoading(false);
-    }
-  };
+    setMessages([]);
+    setActiveConversationId(null);
+    setHistoryLoading(false);
+    setChatLoading(false);
 
-  // Load active subject when route is workspace
-  useEffect(() => {
-    if (route.view === 'workspace' && route.subjectId) {
-      loadSubjectData(route.subjectId);
-    }
-  }, [route.view, route.subjectId, currentUser]);
+    const load = async () => {
+      if (!currentUser) {
+        const user = await api.ensureSession();
+        if (!cancelled) setCurrentUser(user);
+        return; // The user change starts a single data load.
+      }
+      const id = route.subjectId;
+      if (route.view !== 'workspace' || !id) {
+        const data = await api.getSubjects(true);
+        if (!cancelled) setSubjects(data);
+        return;
+      }
 
-  const loadSubjectData = async (subjectId: string) => {
-    try {
-      const authed = await ensureAuthenticated();
-      if (!authed) return;
-
-      const warmed = await takePrefetched(subjectId);
+      const warmed = await takePrefetched(id);
+      if (cancelled) return;
       const [subj, srcs, convs, nts, sqs] = warmed
         ? [warmed.subject, warmed.sources, warmed.conversations, warmed.notes, warmed.starterQuestions] as const
         : await Promise.all([
-            api.getSubject(subjectId),
-            api.getSources(subjectId),
-            api.getConversations(subjectId),
-            api.getNotes(subjectId),
-            api.getStarterQuestions(subjectId),
+            api.getSubject(id), api.getSources(id), api.getConversations(id), api.getNotes(id),
+            api.getStarterQuestions(id).catch(() => []),
           ]);
-
+      if (cancelled) return;
+      const first = convs[0] ?? await api.createConversation(id, 'New Conversation');
+      if (cancelled) return;
       setActiveSubject(subj);
       setSources(srcs);
-      setConversations(convs);
+      setConversations(convs.length ? convs : [first]);
       setNotes(nts);
       setStarterQuestions(sqs);
-
-      // Default: select all ready sources
-      const readyIds = srcs.filter((s) => s.status === 'ready').map((s) => s.id);
-      setSelectedSourceIds(readyIds);
-
-      // Set active conversation
-      if (convs.length > 0) {
-        const firstConvId = convs[0].id;
-        setActiveConversationId(firstConvId);
+      setSelectedSourceIds(srcs.filter((s) => s.status === 'ready').map((s) => s.id));
+      setActiveConversationId(first.id);
+      if (convs.length) {
+        const request = ++conversationRequest.current;
         setHistoryLoading(true);
         try {
-          const msgs = warmed?.firstMessages ?? await api.getMessages(subjectId, firstConvId);
-          setMessages(applyStoppedFilter(firstConvId, msgs));
+          const msgs = warmed?.firstMessages ?? await api.getMessages(id, first.id);
+          if (!cancelled && request === conversationRequest.current) {
+            setMessages(applyStoppedFilter(first.id, msgs));
+          }
+        } catch (err) {
+          if (request === conversationRequest.current) throw err;
         } finally {
-          setHistoryLoading(false);
+          if (!cancelled && request === conversationRequest.current) setHistoryLoading(false);
         }
-      } else {
-        // Auto-create initial conversation
-        const newConv = await api.createConversation(subjectId, 'New Conversation');
-        setConversations([newConv]);
-        setActiveConversationId(newConv.id);
-        setMessages([]);
-        setHistoryLoading(false);
       }
-    } catch {
-      // If subject not found or unauthorized, return to dashboard
-      navigateTo('notebooks');
-    }
-  };
+    };
+
+    void load().catch((err) => {
+      if (cancelled) return;
+      setLoadError(err instanceof ApiError && err.status === 404
+        ? 'This notebook is unavailable in this workspace.'
+        : err instanceof ApiError && err.status === 429
+          ? err.message
+          : 'Could not load your notebooks. Check your connection and try again.');
+    }).finally(() => {
+      if (!cancelled && currentUser) setSubjectsLoading(false);
+    });
+    return () => {
+      cancelled = true;
+      conversationRequest.current++;
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+    };
+  }, [route, currentUser, loadAttempt]);
 
   const applyStoppedFilter = (convId: string, msgs: MessageItem[]): MessageItem[] => {
     try {
@@ -280,15 +266,20 @@ export function App({
   // Switch conversation
   const handleSelectConversation = async (convId: string) => {
     if (!activeSubject) return;
+    const request = ++conversationRequest.current;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setChatLoading(false);
+    setMessages([]);
     setActiveConversationId(convId);
     setHistoryLoading(true);
     try {
       const msgs = await api.getMessages(activeSubject.id, convId);
-      setMessages(applyStoppedFilter(convId, msgs));
+      if (request === conversationRequest.current) setMessages(applyStoppedFilter(convId, msgs));
     } catch {
-      setMessages([]);
+      if (request === conversationRequest.current) setLoadError('Could not load this conversation. Please try again.');
     } finally {
-      setHistoryLoading(false);
+      if (request === conversationRequest.current) setHistoryLoading(false);
     }
   };
 
@@ -297,6 +288,12 @@ export function App({
     if (!activeSubject) return;
     try {
       const conv = await api.createConversation(activeSubject.id, 'New Conversation');
+      if (!stillHere()) return;
+      conversationRequest.current++;
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+      setChatLoading(false);
+      setHistoryLoading(false);
       setConversations((prev) => [conv, ...prev]);
       setActiveConversationId(conv.id);
       setMessages([]);
@@ -755,39 +752,21 @@ export function App({
 
   const handleDeleteSubject = async (subjId: string) => {
     await api.deleteSubject(subjId);
-    setSubjects((prev) => {
-      const next = prev.filter((s) => s.id !== subjId);
-      if (activeSubject?.id === subjId) {
-        if (next.length > 0) {
-          const first = next.find((s) => !s.is_archived) || next[0];
-          navigateTo('workspace', first.id);
-          loadSubjectData(first.id);
-        } else {
-          setActiveSubject(null);
-          setSources([]);
-          setConversations([]);
-          setMessages([]);
-          navigateTo('notebooks');
-        }
-      }
-      return next;
-    });
+    clearPrefetchCache();
+    setSubjects((prev) => prev.filter((s) => s.id !== subjId));
+    if (stillHere() && route.subjectId === subjId) navigateTo('notebooks');
   };
 
   const handleResetWorkspace = async () => {
     try {
-      await api.logout();
+      const session = await api.resetGuestSession();
+      clearPrefetchCache();
+      setCurrentUser(session.user);
+      setSubjects([]);
+      navigateTo('notebooks');
     } catch {
-      // ignore
+      alert('Could not start a new workspace. Your current workspace is still available.');
     }
-    const res = await api.createGuestSession();
-    setCurrentUser(res.user);
-    setActiveSubject(null);
-    setSources([]);
-    setConversations([]);
-    setMessages([]);
-    navigateTo('notebooks');
-    fetchSubjects();
   };
 
   // --------------------------------------------------------------------------
@@ -848,10 +827,7 @@ export function App({
     setDemoSelectedCitation({ messageId, file: citation.file, page: citation.page });
     setDemoPassageLoading(true);
     try {
-      const res = await fetch(
-        `${API_BASE_URL}/passages?file=${encodeURIComponent(citation.file)}&page=${citation.page}`
-      );
-      const data = res.ok ? await res.json() : [];
+      const data = await api.getPassages(citation.file, citation.page);
       if (reqId !== demoPassageReqId.current) return;
       setDemoPassages(data);
     } catch {
@@ -1187,6 +1163,8 @@ export function App({
           subjects={subjects}
           workspaceMode={route.view === 'workspace'}
           loading={subjectsLoading}
+          loadError={loadError}
+          onRetryLoad={retryLoad}
           activeSubjectId={activeSubject?.id}
           currentUser={currentUser}
           onOpenSubject={(id) => navigateTo('workspace', id)}
@@ -1200,9 +1178,16 @@ export function App({
           isMobileSidebarOpen={isMobileNotebooksOpen}
           onSetMobileSidebarOpen={setIsMobileNotebooksOpen}
         >
-          {route.view === 'workspace' && activeSubject ? (
+          {route.view === 'workspace' && loadError ? (
+            <div className="dashboard-empty-state" role="alert">
+              <p>{loadError}</p>
+              <button className="btn btn-primary" type="button" onClick={retryLoad}>Try again</button>
+              <button className="btn btn-secondary" type="button" onClick={() => navigateTo('notebooks')}>Back to notebooks</button>
+            </div>
+          ) : route.view === 'workspace' && activeSubject && activeSubject.id === route.subjectId ? (
             /* Selected Notebook Workspace View */
             <SubjectWorkspaceView
+              key={activeSubject.id}
               subject={activeSubject}
               sources={sources}
               conversations={conversations}
@@ -1240,7 +1225,7 @@ export function App({
               onStopGeneration={handleStopGeneration}
               onResetWorkspace={handleResetWorkspace}
             />
-          ) : route.view === 'workspace' && subjectsLoading ? (
+          ) : route.view === 'workspace' ? (
             <WorkspaceSkeleton />
           ) : null}
         </DashboardView>

@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { api } from './api';
+import { api, setToken } from './api';
 
 describe('getSourceDetail', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => { vi.unstubAllGlobals(); setToken(null); });
   const stub = () => {
+    setToken('guest');
     const fetchMock = vi.fn(async (..._args: unknown[]) => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
     vi.stubGlobal('fetch', fetchMock);
     return fetchMock;

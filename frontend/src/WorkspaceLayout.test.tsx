@@ -85,6 +85,10 @@ describe('Workspace navigation and progressive disclosure', () => {
     vi.spyOn(api, 'getSubject').mockResolvedValue(subject);
     vi.spyOn(api, 'getSources').mockResolvedValue([source]);
     vi.spyOn(api, 'getConversations').mockResolvedValue([]);
+    vi.spyOn(api, 'createConversation').mockResolvedValue({
+      id: 'chat', subject_id: subject.id, user_id: 'guest', title: 'New Conversation',
+      created_at: '2026-10-12', updated_at: '2026-10-12',
+    });
     vi.spyOn(api, 'getNotes').mockResolvedValue([]);
     vi.spyOn(api, 'getStarterQuestions').mockResolvedValue([]);
     render(<App />);

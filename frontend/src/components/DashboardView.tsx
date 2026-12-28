@@ -13,6 +13,8 @@ import { BrandLogo } from './BrandLogo';
 export interface DashboardViewProps {
   subjects: Subject[];
   loading: boolean;
+  loadError?: string | null;
+  onRetryLoad?: () => void;
   activeSubjectId?: string;
   currentUser?: User | null;
   onOpenSubject: (subjectId: string) => void;
@@ -32,6 +34,8 @@ export interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   subjects,
   loading,
+  loadError,
+  onRetryLoad,
   activeSubjectId,
   currentUser,
   onOpenSubject,
@@ -811,7 +815,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 />
               </div>
 
-              {loading ? (
+              {loadError ? (
+                <div className="dashboard-empty-state" role="alert">
+                  <p>{loadError}</p>
+                  <button type="button" className="btn btn-primary" onClick={onRetryLoad}>Try again</button>
+                </div>
+              ) : loading ? (
                 <div className="notebook-grid" role="status" aria-busy="true">
                   <span className="sr-only">Loading notebooks...</span>
                   {[0, 1, 2].map((i) => (
