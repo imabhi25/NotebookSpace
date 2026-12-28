@@ -425,38 +425,23 @@ def build_tutorial_02(out_path: Path):
     c.save()
 
 
-def make_sample_docs():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+COURSE_DOCUMENTS = {
+    "syllabus.pdf": build_syllabus,
+    "assignment_1.pdf": build_assignment_1,
+    "announcement_update.pdf": build_announcement,
+    "assignment_2.pdf": build_assignment_2,
+    "exam_guide.pdf": build_exam_guide,
+    "lecture_schedule.pdf": build_lecture_schedule,
+}
 
-    syllabus_path = OUTPUT_DIR / "syllabus.pdf"
-    assignment1_path = OUTPUT_DIR / "assignment_1.pdf"
-    announcement_path = OUTPUT_DIR / "announcement_update.pdf"
-    assignment2_path = OUTPUT_DIR / "assignment_2.pdf"
-    exam_guide_path = OUTPUT_DIR / "exam_guide.pdf"
-    lecture_schedule_path = OUTPUT_DIR / "lecture_schedule.pdf"
-    tutorial2_path = OUTPUT_DIR / "tutorial_02_arrays.pdf"
 
-    print(f"Generating synthetic sample documents in {OUTPUT_DIR}...")
-    build_syllabus(syllabus_path)
-    print(f"Generated {syllabus_path.name}")
-
-    build_assignment_1(assignment1_path)
-    print(f"Generated {assignment1_path.name}")
-
-    build_announcement(announcement_path)
-    print(f"Generated {announcement_path.name}")
-
-    build_assignment_2(assignment2_path)
-    print(f"Generated {assignment2_path.name}")
-
-    build_exam_guide(exam_guide_path)
-    print(f"Generated {exam_guide_path.name}")
-
-    build_lecture_schedule(lecture_schedule_path)
-    print(f"Generated {lecture_schedule_path.name}")
-
-    build_tutorial_02(tutorial2_path)
-    print(f"Generated {tutorial2_path.name}")
+def make_sample_docs(output_dir: Path | None = None):
+    target = output_dir or OUTPUT_DIR
+    target.mkdir(parents=True, exist_ok=True)
+    print(f"Generating synthetic sample documents in {target}...")
+    for name, build in {**COURSE_DOCUMENTS, "tutorial_02_arrays.pdf": build_tutorial_02}.items():
+        build(target / name)
+        print(f"Generated {name}")
 
     print("All sample documents successfully generated.")
 

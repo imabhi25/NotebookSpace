@@ -24,7 +24,7 @@ def seed_demo_database(docs_dir: Path | None = None) -> list[tuple[str, int]]:
     pdf_files = sorted(list(target_dir.glob("*.pdf")))
     if not pdf_files:
         print(f"No PDFs found in {target_dir}. Generating synthetic sample documents...")
-        make_sample_docs()
+        make_sample_docs(target_dir)
         pdf_files = sorted(list(target_dir.glob("*.pdf")))
 
     if not pdf_files:

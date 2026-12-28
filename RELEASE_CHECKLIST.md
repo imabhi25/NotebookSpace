@@ -18,7 +18,7 @@
   - Build from `frontend/` with Node.js 24, `npm ci` and `npm run build`. Publish `dist/`.
   - On Vercel, `frontend/vercel.json` sets security headers and routes `/api/*` to Render before the single-page app fallback.
   - Netlify uses `netlify.toml` for the build. Vite copies `frontend/public/_redirects` to `dist/_redirects` with the API rule first.
-  - Deploy the API first so that sample replacement, note retries and bulk conversation deletion are available to the new client.
+  - Deploy the API first so the new client can retry note and chat requests, stop or remove one turn, replace the sample and read public passages separately.
 
 ---
 
@@ -155,7 +155,8 @@ These findings describe the original release review. Recheck the evaluation repo
 - **Demo Upload Guardrail**: `POST https://<service-name>.onrender.com/upload` returns HTTP 403 Forbidden.
 - **Demo Rate Limiting**: Exceeding 10 questions/minute from an IP returns HTTP 429 Too Many Requests.
 - **Frontend Verification**:
-  - Document sidebar lists 6 synthetic documents with chunk counts.
+  - With demo mode enabled and an empty shared collection, the sidebar lists six synthetic course documents with 22 pages in total. If shared documents are already stored, only that collection appears.
+  - Demo citation requests specify `demo=true`. A same-named private notebook source must stay separate.
   - Upload PDF button is disabled with "Upload disabled in the public demo".
   - Asking questions queries the backend and displays interactive citations.
   - Conflict questions trigger conflict banner and claims comparison.

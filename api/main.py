@@ -34,6 +34,8 @@ from api.auth import (
     verify_password,
 )
 from db.connection import transaction
+from db import demo_corpus
+from db.demo_corpus import is_demo_mode
 from db.notebook_store import (
     NoteRemovedError,
     TurnChangedError,
@@ -173,14 +175,6 @@ async def _read_upload_capped(file: UploadFile, max_bytes: int) -> bytes | None:
 
 # Demo mode in-memory rate limiter tracking timestamps per IP
 ask_rate_limit_history: dict[str, list[float]] = defaultdict(list)
-
-
-def is_demo_mode() -> bool:
-    if os.getenv("DEMO_MODE", "").lower() in ("true", "1", "yes"):
-        return True
-    if os.getenv("ENVIRONMENT", "").lower() == "production" and os.getenv("ALLOW_DEMO_UPLOADS", "").lower() not in ("true", "1"):
-        return True
-    return False
 
 
 def is_demo_login_allowed() -> bool:
@@ -612,6 +606,7 @@ class DocumentItem(BaseModel):
     file_name: str
     upload_date: str | None = None
     chunk_count: int
+    page_count: int | None = None
 
 
 class PassageItem(BaseModel):
@@ -713,7 +708,8 @@ def health_check():
 @app.get("/documents", response_model=List[DocumentItem])
 def get_documents_endpoint():
     """List stored documents, their upload dates, and chunk counts."""
-    return get_all_documents()
+    stored = get_all_documents()
+    return demo_corpus.documents() if not stored and is_demo_mode() else stored
 
 
 @app.get("/passages", response_model=List[PassageItem])
@@ -722,6 +718,7 @@ def get_passages_endpoint(
     page: int = Query(..., ge=1, description="Page number"),
     subject_id: Optional[str] = Query(None, description="Optional subject ID to scope passages"),
     source_id: Optional[str] = Query(None, description="Optional source ID to scope passages"),
+    demo: bool = Query(False, description="Read the public demo collection only"),
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
     """Return chunks for a file and page that the caller is allowed to read.
@@ -729,13 +726,17 @@ def get_passages_endpoint(
     A signed-in caller sees their own sources (optionally scoped to subject_id or source_id),
     or the shared demo documents. No credentials, someone else's source and an unknown name all answer the same 404.
     """
+    if demo and (subject_id is not None or source_id is not None):
+        raise HTTPException(status_code=404, detail="Not found.")
     passages = get_passages_for_page(
         file_name=file,
         page_number=page,
-        user_id=current_user["id"],
+        user_id=None if demo else current_user["id"],
         subject_id=subject_id,
         source_id=source_id,
     )
+    if not passages and not subject_id and not source_id and is_demo_mode() and not get_all_documents():
+        passages = demo_corpus.passages(file, page)
     if not passages:
         raise HTTPException(status_code=404, detail="Not found.")
     return passages

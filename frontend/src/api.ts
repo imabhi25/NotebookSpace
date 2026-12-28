@@ -601,6 +601,7 @@ export const api = {
   async getPassages(file: string, page: number, subjectId?: string, sourceId?: string): Promise<PassageItem[]> {
     // Passages are served only to a signed-in session. A refusal reads as "nothing to show".
     let url = `/passages?file=${encodeURIComponent(file)}&page=${page}`;
+    if (!subjectId && !sourceId) url += '&demo=true';
     if (subjectId) url += `&subject_id=${encodeURIComponent(subjectId)}`;
     if (sourceId) url += `&source_id=${encodeURIComponent(sourceId)}`;
     try {

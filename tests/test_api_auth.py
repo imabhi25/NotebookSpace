@@ -404,6 +404,56 @@ def test_public_demo_search_and_ask_do_not_expose_notebook_sources(world):
     assert name not in [d["file_name"] for d in client.get("/documents").json()]
 
 
+def test_public_passages_never_mix_in_a_guests_own_files(world):
+    # A visitor can have a private file with the same name as a demo document.
+    url = "/passages"
+    params = {"file": world["ids"]["source_name"], "page": 1}
+    headers = world["headers"]
+    assert CANARY in client.get(url, params=params, headers=headers).text
+    demo = {**params, "demo": True}
+    assert client.get(url, params=demo, headers=headers).status_code == 404
+    assert client.get(url, params={**demo, "subject_id": world["ids"]["subject_id"]}, headers=headers).status_code == 404
+
+
+def test_empty_demo_serves_the_same_synthetic_pages_for_listing_search_ask_and_reading(world, monkeypatch):
+    from unittest.mock import MagicMock
+
+    # Emulate an empty shared corpus without touching existing database rows.
+    monkeypatch.setenv("DEMO_MODE", "true")
+    monkeypatch.setattr("api.main.get_all_documents", lambda: [])
+    monkeypatch.setattr("api.main.get_passages_for_page", lambda **kwargs: [])
+    empty = MagicMock()
+    empty.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchall.return_value = []
+    monkeypatch.setattr("db.retrieval.get_connection", lambda *_: empty)
+    monkeypatch.setattr("db.store.get_all_documents", lambda *_: [])
+    docs = client.get("/documents").json()
+    assert len(docs) == 6 and sum(d["page_count"] for d in docs) == 22
+    assert all(d["chunk_count"] > 0 for d in docs)
+    payload = {"question": "Where is the lecture room and when does class meet?", "k": 5}
+    hits = client.post("/search", json=payload).json()["results"]
+    assert len(hits) == 5 and any("Turing Hall Room 101" in hit["text"] for hit in hits)
+    answer = client.post("/ask", json=payload).json()
+    assert [h["text"] for h in answer["retrieved"]] == [h["text"] for h in hits]
+    hit = hits[0]
+    page = {"file": hit["file_name"], "page": hit["page_number"], "demo": True}
+    assert client.get("/passages", params=page).status_code == 404
+    read = client.get("/passages", params=page, headers=world["headers"])
+    assert hit["text"] in [row["text"] for row in read.json()]
+    scoped = {**page, "source_id": world["ids"]["source_id"]}
+    assert client.get("/passages", params=scoped, headers=world["headers"]).status_code == 404
+    stored = [{"file_name": "configured.pdf", "chunk_count": 3}]
+    with monkeypatch.context() as configured:
+        configured.setattr("api.main.get_all_documents", lambda: stored)
+        configured.setattr("db.store.get_all_documents", lambda *_: stored)
+        assert [d["file_name"] for d in client.get("/documents").json()] == ["configured.pdf"]
+        assert client.post("/search", json=payload).json()["results"] == []
+        assert client.get("/passages", params=page, headers=world["headers"]).status_code == 404
+    monkeypatch.delenv("DEMO_MODE")
+    assert client.get("/documents").json() == []
+    assert client.post("/search", json=payload).json()["results"] == []
+    assert client.get("/passages", params=page, headers=world["headers"]).status_code == 404
+
+
 # --------------------------------------------------------------------------------------
 # Settings validation
 # --------------------------------------------------------------------------------------

@@ -198,6 +198,7 @@ describe('API client and the 404-for-no-access rule', () => {
     expect(passages).toEqual([]);
     const url = Object.keys(seen).find((u) => u.includes('/passages?file=SYNTHETIC%20note&page=1'));
     expect(url).toBeDefined();
+    expect(url).toContain('&demo=true');
     expect(seen[url as string]).toBe('Bearer stale-token');
   });
 });
