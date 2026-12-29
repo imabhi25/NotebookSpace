@@ -195,6 +195,7 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     // without interrupting long document uploads or generated answers.
     const bounded = !options.method || options.method === 'GET' || !needsSession
       || options.method === 'DELETE' || endpoint.endsWith('/messages/clear')
+      || (options.method === 'PUT' && /\/sources\/[^/?]+$/.test(endpoint))
       || endpoint.startsWith('/subjects/sample') || /\/(?:conversations|notes)(?:\/[^/?]+)?(?:\?.*)?$/.test(endpoint);
     const signal = options.signal ?? (bounded ? AbortSignal.timeout?.(90_000) : undefined);
     return fetch(url, { ...options, headers, signal });
@@ -495,28 +496,31 @@ export const api = {
     return apiFetch<Source>(`/subjects/${subjectId}/sources/${sourceId}${query}`);
   },
 
-  async renameSource(subjectId: string, sourceId: string, title: string): Promise<Source> {
+  async renameSource(subjectId: string, sourceId: string, title: string, expectedUpdatedAt: string): Promise<Source> {
     return apiFetch<Source>(`/subjects/${subjectId}/sources/${sourceId}`, {
       method: 'PUT',
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, expected_updated_at: expectedUpdatedAt }),
     });
   },
 
-  async deleteSource(subjectId: string, sourceId: string): Promise<void> {
-    await apiFetch(`/subjects/${subjectId}/sources/${sourceId}`, { method: 'DELETE' });
+  async deleteSource(subjectId: string, sourceId: string, expectedUpdatedAt: string): Promise<void> {
+    const query = new URLSearchParams({ expected_updated_at: expectedUpdatedAt });
+    await apiFetch(`/subjects/${subjectId}/sources/${sourceId}?${query}`, { method: 'DELETE' });
   },
 
-  async retrySource(subjectId: string, sourceId: string): Promise<Source> {
-    return apiFetch<Source>(`/subjects/${subjectId}/sources/${sourceId}/retry`, {
+  async retrySource(subjectId: string, sourceId: string, expectedUpdatedAt: string): Promise<Source> {
+    const query = new URLSearchParams({ expected_updated_at: expectedUpdatedAt });
+    return apiFetch<Source>(`/subjects/${subjectId}/sources/${sourceId}/retry?${query}`, {
       method: 'POST',
     });
   },
 
-  async replaceSource(subjectId: string, sourceId: string, file: File): Promise<Source> {
+  async replaceSource(subjectId: string, sourceId: string, file: File, expectedUpdatedAt: string): Promise<Source> {
     const formData = new FormData();
     formData.append('file', file);
+    formData.append('expected_updated_at', expectedUpdatedAt);
     return apiFetch<Source>(`/subjects/${subjectId}/sources/${sourceId}/replace`, {
-      method: 'POST',
+      method: 'PUT',
       body: formData,
     });
   },

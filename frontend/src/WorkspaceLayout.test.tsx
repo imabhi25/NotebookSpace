@@ -231,6 +231,34 @@ describe('Workspace navigation and progressive disclosure', () => {
     return within(screen.getByRole('dialog', { name: 'Manage session' }));
   };
 
+  it('refreshes only the stale source and requires a new removal confirmation with its latest revision', async () => {
+    mockNotebook();
+    const current = { ...source, title: 'Revised lecture', updated_at: '2026-11-16', version: 2 };
+    const other = { ...source, id: 'other', title: 'Handout' };
+    vi.mocked(api.getSources).mockResolvedValueOnce([source, other]).mockResolvedValue([current, other]);
+    const remove = vi.spyOn(api, 'deleteSource').mockRejectedValueOnce(new ApiError(409, 'Source changed'))
+      .mockResolvedValue(undefined);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const notice = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    render(<App />);
+    const options = (title: string) => screen.findByRole('button', { name: 'Options for ' + title });
+    const erase = async (title: string) => {
+      fireEvent.click(await options(title));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Remove' }));
+    };
+    await erase(source.title);
+    await options(current.title);
+    expect(notice).toHaveBeenCalledWith('Source changed');
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledWith(subject.id, source.id, source.updated_at);
+    expect(screen.getByRole('checkbox', { name: 'Select Revised lecture' })).toBeChecked();
+    await erase(current.title);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Options for Revised lecture' })).toBeNull());
+    expect(remove).toHaveBeenLastCalledWith(subject.id, current.id, current.updated_at);
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(await options(other.title)).toBeVisible();
+  });
+
   it('keeps a failed session rename editable and preserves the message count on retry', async () => {
     mockNotebook();
     vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Review')]);

@@ -19,6 +19,7 @@ On two 30-question sets from an OpenStax textbook, the hybrid retriever found th
 
 - **Notebooks per subject.** Each subject keeps its own sources, conversations, source selection and notes. Guests can open a pre-seeded sample notebook in one click.
 - **Multi-format ingestion.** PDF upload (with scanned-page detection), `.txt`, `.md`, pasted text, and public web pages fetched server-side with SSRF protection.
+- **Source replacement.** The current file stays readable and searchable while the replacement is prepared. If the new file cannot be read or saved, the current version stays intact. Changes in another tab require a fresh review before replacing, renaming or removing a source.
 - **Source-scoped retrieval.** Only checked sources are searched; questions outside them get an honest "not in your sources" answer instead of a guess.
 - **Grounded answers with citations.** Inline citation chips like `[syllabus.pdf p.2]` open the source with the passage highlighted. When two sources disagree (e.g. a syllabus vs. a later announcement), both are cited and the conflict is flagged.
 - **Retrieval inspector.** A 2D PCA plot of the query against chunk embeddings, ranked passages with raw vs. boosted scores, and a slider to tune the hybrid (semantic + keyword) weighting.
@@ -121,7 +122,7 @@ python tests/verify_guest_journey.py
 python tests/verify_remaining_flows.py
 ```
 
-The second walkthrough checks the read-only public demo, mobile session management, Stop after a reply has already been saved, source replacement, browser navigation and recovery after a lost session creation response.
+The second walkthrough checks the read-only public demo, mobile session management, Stop after a reply has already been saved, recovery after an unreadable replacement file, a successful source replacement, browser navigation and recovery after a lost session creation response.
 
 Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to use an existing browser, or `NOTEBOOKSPACE_SCREENSHOTS_DIR` to save screenshots. The separate API journey checks generated answers and requires a live key. Run it with `LLM_PROVIDER=gemini PYTHONPATH=. python tests/verify_e2e_journey.py`.
 
@@ -129,7 +130,7 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest) | 414 passing |
+| Frontend tests (Vitest) | 417 passing |
 | Backend tests (Pytest, PostgreSQL 16 with pgvector) | 377 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |

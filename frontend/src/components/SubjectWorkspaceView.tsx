@@ -3,7 +3,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useNoteEditor, type NoteActions } from '../useNoteEditor';
 import { noteDraftKey } from '../noteDraft';
 import { downloadFile, exportAllNotes, notebookMarkdown, unsavedMarkdown } from '../exportNotes';
-import { api, NoteConflict } from '../api';
+import { api, ApiError, NoteConflict } from '../api';
 import { settingsForDepth } from '../answerDepth';
 import {
   Subject,
@@ -207,12 +207,12 @@ interface SubjectWorkspaceViewProps {
   onUploadFiles: (files: File[]) => Promise<void>;
   onPasteText: (title: string, text: string) => Promise<void>;
   onAddUrl: (url: string, title?: string) => Promise<void>;
-  onRenameSource: (sourceId: string, title: string) => Promise<void>;
+  onRenameSource: (source: Source, title: string) => Promise<void>;
   /** Renames the open notebook (click-to-edit title in the header). */
   onRenameSubject?: (name: string) => Promise<void>;
-  onDeleteSource: (sourceId: string) => Promise<void>;
-  onRetrySource: (sourceId: string) => Promise<void>;
-  onReplaceSource: (sourceId: string, file: File) => Promise<void>;
+  onDeleteSource: (source: Source) => Promise<void>;
+  onRetrySource: (source: Source) => Promise<void>;
+  onReplaceSource: (source: Source, file: File) => Promise<void>;
   onSendMessage: (question: string, options?: { is_retry?: boolean; retry_message_id?: string }) => Promise<void>;
   onDeleteMessage?: (messageId: string) => Promise<void> | void;
   onUpdateSettings: (settings: SubjectSettings) => Promise<void>;
@@ -791,7 +791,8 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
 
   // File replacement input ref
   const replaceFileInputRef = useRef<HTMLInputElement>(null);
-  const [replacingSourceId, setReplacingSourceId] = useState<string | null>(null);
+  const replacementTarget = useRef<Source | null>(null);
+  const [replacingSources, setReplacingSources] = useState<string[]>([]);
 
   const threadBottomRef = useRef<HTMLDivElement>(null);
 
@@ -894,21 +895,27 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   };
 
   // Replace source file trigger
-  const handleTriggerReplace = (sourceId: string) => {
-    setReplacingSourceId(sourceId);
+  const handleTriggerReplace = (source: Source) => {
+    // A different tab can change this source while the file chooser is open.
+    replacementTarget.current = source;
     replaceFileInputRef.current?.click();
   };
 
   const handleReplaceFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0] && replacingSourceId) {
-      try {
-        await onReplaceSource(replacingSourceId, e.target.files[0]);
-      } catch (err: any) {
-        alert(err.message || 'Could not replace this source.');
-      } finally {
-        setReplacingSourceId(null);
-        e.target.value = '';
-      }
+    const file = e.target.files?.[0];
+    const target = replacementTarget.current;
+    replacementTarget.current = null;
+    e.target.value = '';
+    if (!file || !target) return;
+    setReplacingSources(prev => [...prev, target.id]);
+    try {
+      await onReplaceSource(target, file);
+    } catch (err: any) {
+      const detail = err.message || 'Could not replace this source.';
+      alert(err instanceof ApiError && [400, 422].includes(err.status)
+        ? detail + ' The original source is unchanged.' : detail);
+    } finally {
+      setReplacingSources(prev => prev.filter(id => id !== target.id));
     }
   };
 
@@ -1796,15 +1803,16 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                             source={s}
                             displayTitle={displayTitleFor(s)}
                             isSelected={selectedSourceIds.includes(s.id)}
+                            replacing={replacingSources.includes(s.id)}
                             onToggle={() => handleToggleSource(s.id)}
                             onView={() => handleOpenSourceViewer(s)}
                             onRead={() => openSourceInReader(s)}
                             onRename={() => { setRenamingSource(s); setNewSourceTitle(s.title); }}
-                            onRetry={() => { void onRetrySource(s.id).catch((err) => alert(err.message || 'Could not retry this source.')); }}
-                            onReplace={() => handleTriggerReplace(s.id)}
+                            onRetry={() => { void onRetrySource(s).catch((err) => alert(err.message || 'Could not retry this source.')); }}
+                            onReplace={() => handleTriggerReplace(s)}
                             onRemove={() => {
                               if (window.confirm(`Remove source "${s.title}" from this notebook?`)) {
-                                void onDeleteSource(s.id).catch((err) => alert(err.message || 'Could not delete this source.'));
+                                void onDeleteSource(s).catch((err) => alert(err.message || 'Could not delete this source.'));
                               }
                             }}
                           />
@@ -2563,9 +2571,10 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                 e.preventDefault();
                 if (newSourceTitle.trim()) {
                   try {
-                    await onRenameSource(renamingSource.id, newSourceTitle.trim());
+                    await onRenameSource(renamingSource, newSourceTitle.trim());
                     setRenamingSource(null);
                   } catch (err: any) {
+                    if (err instanceof ApiError && [404, 409].includes(err.status)) setRenamingSource(null);
                     alert(err.message || 'Could not rename this source.');
                   }
                 }

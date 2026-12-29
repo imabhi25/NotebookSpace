@@ -199,6 +199,27 @@ describe('Sources panel', () => {
     expect(onSelect).toHaveBeenCalledWith('c2');
   });
 
+  it('keeps the revision from when the file picker opened and leaves the source selected during upload', async () => {
+    const old = src('a', 'Guide.pdf');
+    const newer = { ...old, updated_at: '2026-10-13', version: 2 };
+    let finish!: () => void;
+    const onReplaceSource = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    const view = (s: Source) => React.cloneElement(workspace([s], ['a']), { onReplaceSource });
+    const { container, rerender } = render(view(old));
+    const options = () => screen.getByRole('button', { name: 'Options for Guide.pdf' });
+    fireEvent.click(options());
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Replace' }));
+    rerender(view(newer));
+    const file = new File(['Current notes'], 'week2.txt');
+    fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [file] } });
+    expect(onReplaceSource).toHaveBeenCalledWith(old, file);
+    expect(options()).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: 'Select Guide.pdf' })).toBeChecked();
+    expect(screen.getByText('Replacing…')).toBeVisible();
+    finish();
+    await waitFor(() => expect(options()).toBeEnabled());
+  });
+
   it('rows have one always-present menu button and checkbox, and no separate action icons', () => {
     const onDeleteSource = vi.fn(done);
     vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -216,7 +237,7 @@ describe('Sources panel', () => {
     const menu = screen.getByRole('menu', { name: 'Options for Syllabus.pdf' });
     expect(within(menu).getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Read', 'View', 'Rename', 'Replace', 'Remove']);
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Remove' }));
-    expect(onDeleteSource).toHaveBeenCalledWith('a');
+    expect(onDeleteSource).toHaveBeenCalledWith(src('a', 'Syllabus.pdf'));
     expect(screen.queryByRole('menu')).toBeNull();
 
     fireEvent.click(within(panel()).getByRole('button', { name: 'Options for Notes' }));
