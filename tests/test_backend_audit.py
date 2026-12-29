@@ -555,6 +555,50 @@ def test_clear_is_scoped_atomic_and_independent_of_question_limits(nb):
     assert client.post(url, json={"question": "Still available?"}, headers=nb["h"]).status_code == 200
 
 
+def test_stale_session_mutations_leave_new_messages_and_titles_intact(nb):
+    url = f"/subjects/{nb['sid']}/conversations/{nb['conv']}"
+    headers = nb["h"]
+    reviewed = client.get(url, headers=headers).json()
+    guard = {"expected_updated_at": reviewed["updated_at"]}
+    assert client.post(url + "/messages", json={"question": "Newer question"}, headers=headers).is_success
+    newer = client.get(url, headers=headers).json()
+    assert newer["updated_at"] != reviewed["updated_at"]
+    assert client.delete(url, params=guard, headers=headers).status_code == 409
+    assert client.put(url, json={"title": "Stale title", **guard}, headers=headers).status_code == 409
+    assert client.get(url, headers=headers).json() == newer
+    assert len(client.get(url + "/messages", headers=headers).json()) == 2
+    foreign = url.replace(nb["sid"], nb["other_sid"])
+    assert client.delete(foreign, params=guard, headers=headers).status_code == 404
+    guard = {"expected_updated_at": newer["updated_at"]}
+    assert client.put(url, json={"title": "Reviewed", **guard}, headers=headers).is_success
+    assert client.delete(url, params=guard, headers=headers).status_code == 409
+    current = client.get(url, headers=headers).json()
+    assert current["title"] == "Reviewed"
+    assert client.delete(url, params={"expected_updated_at": current["updated_at"]}, headers=headers).is_success
+
+
+def test_clear_requires_the_exact_reviewed_history_even_after_a_same_size_retry(nb):
+    from db.notebook_store import save_message
+
+    url = f"/subjects/{nb['sid']}/conversations/{nb['conv']}/messages"
+    h = nb["h"]
+    base = {"user_id": client.get("/auth/me", headers=h).json()["id"], "conversation_id": nb["conv"]}
+    q = save_message(**base, role="user", content="Question")
+    a = save_message(**base, role="assistant", content="Answer", reply_to_id=q["id"])
+    stale = {"expected_message_ids": [q["id"], a["id"]]}
+    updated = save_message(**base, role="assistant", content="New answer", reply_to_id=q["id"], replace_message_id=a["id"])
+    current = {"expected_message_ids": [q["id"], updated["id"]]}
+    clear = url + "/clear"
+    assert client.post(clear, json={}, headers=h).status_code == 422
+    assert client.post(clear, json=stale, headers=h).status_code == 409
+    assert client.post(clear, json={"expected_message_ids": []}, headers=h).status_code == 409
+    assert client.post(clear.replace(nb["sid"], nb["other_sid"]), json=current, headers=h).status_code == 404
+    assert [m["id"] for m in client.get(url, headers=h).json()] == current["expected_message_ids"]
+    assert client.post(clear, json=current, headers=h).json() == {"deleted": 2}
+    assert client.get(url, headers=h).json() == []
+    assert client.post(clear, json={"expected_message_ids": []}, headers=h).json() == {"deleted": 0}
+
+
 def test_failed_or_late_replacement_cannot_destroy_a_turn(nb):
     from db.notebook_store import TurnChangedError, save_message
 

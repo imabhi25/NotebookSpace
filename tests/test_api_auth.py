@@ -53,6 +53,7 @@ OWNER_ROUTES = {
     ("GET", "/subjects/{subject_id}/retrieval-map"),
     ("DELETE", "/subjects/{subject_id}/conversations/{conversation_id}/messages/{message_id}"),
     ("DELETE", "/subjects/{subject_id}/conversations/{conversation_id}/messages"),
+    ("POST", "/subjects/{subject_id}/conversations/{conversation_id}/messages/clear"),
     ("DELETE", "/subjects/{subject_id}/conversations/{conversation_id}/turns/{request_id}"),
     ("POST", "/subjects/sample"),
     ("GET", "/subjects/{subject_id}/sources"),
@@ -100,6 +101,7 @@ REQUESTS = {
     ("POST", "/subjects/{subject_id}/conversations"): {"json": {"title": "SYNTHETIC intruder chat"}},
     ("PUT", "/subjects/{subject_id}/conversations/{conversation_id}"): {"json": {"title": "SYNTHETIC renamed by intruder"}},
     ("POST", "/subjects/{subject_id}/conversations/{conversation_id}/messages"): {"json": {"question": "What is the marker?", "selected_source_ids": []}},
+    ("POST", "/subjects/{subject_id}/conversations/{conversation_id}/messages/clear"): {"json": {"expected_message_ids": []}},
     ("POST", "/subjects/{subject_id}/notes"): {"json": {"title": "SYNTHETIC intruder note", "content": "SYNTHETIC text."}},
     ("PUT", "/subjects/{subject_id}/notes/{note_id}"): {"json": {"title": "SYNTHETIC renamed by intruder"}},
 }

@@ -1251,14 +1251,18 @@ def update_conversation_title(
     conversation_id: str | UUID,
     title: str,
     db_url: str | None = None,
+    *,
+    expected_updated_at: datetime | None = None,
 ) -> dict[str, Any] | None:
     with get_connection(db_url) as conn:
         with conn.transaction():
+            if expected_updated_at is not None:
+                _lock_conversation(conn, user_id, conversation_id, expected_updated_at)
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     UPDATE conversations
-                    SET title = %s, updated_at = CURRENT_TIMESTAMP
+                    SET title = %s, updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
                     WHERE id = %s AND user_id = %s
                     RETURNING id, subject_id, user_id, title, created_at, updated_at;
                     """,
@@ -1282,9 +1286,13 @@ def delete_conversation(
     user_id: str | UUID,
     conversation_id: str | UUID,
     db_url: str | None = None,
+    *,
+    expected_updated_at: datetime | None = None,
 ) -> bool:
     with get_connection(db_url) as conn:
         with conn.transaction():
+            if expected_updated_at is not None:
+                _lock_conversation(conn, user_id, conversation_id, expected_updated_at)
             with conn.cursor() as cur:
                 cur.execute(
                     "DELETE FROM conversations WHERE id = %s AND user_id = %s RETURNING subject_id;",
@@ -1300,14 +1308,18 @@ def _question_title(text: str) -> str:
     return text[:40] + ("..." if len(text) > 40 else "")
 
 
-def _lock_conversation(conn, user_id: str | UUID, conversation_id: str | UUID) -> str | None:
+def _lock_conversation(
+    conn, user_id: str | UUID, conversation_id: str | UUID, expected_updated_at: datetime | None = None,
+) -> str | None:
     # Serialize short writes before assigning a timestamp or looking up the
     # next message. Two tabs must agree on which question an answer follows.
     # Generation and retrieval happen outside these transactions.
     row = conn.execute(
-        "SELECT title FROM conversations WHERE id = %s AND user_id = %s FOR NO KEY UPDATE",
+        "SELECT title, updated_at FROM conversations WHERE id = %s AND user_id = %s FOR NO KEY UPDATE",
         (str(conversation_id), str(user_id)),
     ).fetchone()
+    if row and expected_updated_at is not None and row[1] != expected_updated_at:
+        raise TurnChangedError
     return row[0] if row else None
 
 
@@ -1329,7 +1341,8 @@ def _touch_conversation(
         if not removed_question or not first or removed_question[:2] < first[:2]:
             title = _question_title(first[2]) if first else "New Conversation"
     cur.execute(
-        "UPDATE conversations SET updated_at = clock_timestamp(), title = %s WHERE id = %s RETURNING subject_id",
+        """UPDATE conversations SET updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond'),
+                  title = %s WHERE id = %s RETURNING subject_id""",
         (title, str(conversation_id)),
     )
     _touch_subject(cur, cur.fetchone()[0])
@@ -1385,6 +1398,7 @@ def change_requested_turn(
 def clear_conversation_messages(
     user_id: str | UUID, subject_id: str | UUID, conversation_id: str | UUID,
     message_ids: list[str] | None = None, db_url: str | None = None,
+    *, expected_message_ids: list[UUID] | None = None,
 ) -> int:
     """Remove a turn or clear a single owned chat, leaving the conversation itself intact."""
     with get_connection(db_url) as conn, conn.transaction(), conn.cursor() as cur:
@@ -1404,8 +1418,14 @@ def clear_conversation_messages(
         count = cur.rowcount
         if message_ids is not None and count != len(set(message_ids)):
             raise TurnChangedError
+        # Compare the actual rows within the write transaction. A regenerated
+        # answer can change the visible history without changing its length.
+        # A mismatch rolls the entire deletion back, including unseen turns.
+        removed_rows = cur.fetchall()
+        if expected_message_ids is not None and {r[1] for r in removed_rows} != set(expected_message_ids):
+            raise TurnChangedError
         if count:
-            removed = min((row for row in cur if row[2] is not None), default=None)
+            removed = min((row for row in removed_rows if row[2] is not None), default=None)
             _touch_conversation(cur, conversation_id, title, removed_question=removed)
         return count
 

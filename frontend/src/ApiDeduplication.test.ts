@@ -28,14 +28,30 @@ describe('In-flight request deduplication', () => {
 
   it('bounds session writes but lets the composer control a generated answer', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => jsonResponse(200, {}));
+    const stamp = '2026-10-01T00:00:00.123456+00:00';
     await api.createConversation('subject');
-    await api.renameConversation('subject', 'chat', 'Lecture');
-    await api.deleteConversation('subject', 'chat');
+    await api.renameConversation('subject', 'chat', 'Lecture', stamp);
+    await api.deleteConversation('subject', 'chat', stamp);
+    expect(JSON.parse(String(fetch.mock.calls[1][1]?.body))).toEqual({ title: 'Lecture', expected_updated_at: stamp });
+    expect(decodeURIComponent(String(fetch.mock.calls[2][0]))).toContain('expected_updated_at=' + stamp);
     const controller = new AbortController();
     await api.sendMessage('subject', 'chat', 'Question', [], controller.signal);
     expect(fetch).toHaveBeenCalledTimes(4);
     for (const [, options] of fetch.mock.calls.slice(0, 3)) expect(options?.signal).toBeTruthy();
     expect(fetch.mock.calls[3][1]?.signal).toBe(controller.signal);
+  });
+
+  it('only clears the reviewed rows and never treats an empty turn as a full clear', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => jsonResponse(200, {}));
+    await api.deleteMessages('subject', 'chat', []);
+    expect(fetch).not.toHaveBeenCalled();
+    await api.clearHistory('subject', 'chat', ['one', 'two']);
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, options] = fetch.mock.calls[0];
+    expect(String(url)).toMatch(/\/messages\/clear$/);
+    expect(options?.method).toBe('POST');
+    expect(options?.signal).toBeTruthy();
+    expect(JSON.parse(String(options?.body))).toEqual({ expected_message_ids: ['one', 'two'] });
   });
 
   it('sends full-precision note revisions and bounds every autosave and delete', async () => {

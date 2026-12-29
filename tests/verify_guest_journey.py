@@ -311,7 +311,7 @@ def check_history_recovery(page: Page) -> None:
     expect(composer).to_be_disabled()
     page.unroute(messages)
     button(page, "Retry conversation").click()
-    expect(page.get_by_test_id("answer-view")).to_be_visible()
+    expect(page.get_by_test_id("answer-view")).to_have_count(2)
     expect(composer).to_have_value(question)
     expect(body).to_have_text(draft)
     composer.fill("")
@@ -322,6 +322,39 @@ def check_history_recovery(page: Page) -> None:
     button(page, "Notes").click()
     expect(page.get_by_text(draft, exact=True)).to_be_visible()
     print("Conversation retry kept the selected chat, unsent question and offline note.")
+
+
+def check_concurrent_clear(page: Page) -> None:
+    """A confirmation open in this tab must not erase a newer question."""
+    peer = page.context.new_page()
+    errors = []
+    peer.on("pageerror", lambda error: errors.append(str(error)))
+    peer.goto(page.url)
+    expect(peer.get_by_test_id("answer-view")).to_have_count(1)
+    button(page, "Notebook actions").click()
+    page.get_by_role("menuitem", name=re.compile("Delete chat history")).click()
+    question = "Which room is the lab in?"
+    peer.get_by_role("textbox", name="Ask a question about your course materials").fill(question)
+    with expect_write(peer, "/messages") as sent:
+        button(peer, "Ask Question").click()
+    assert sent.value.ok
+    expect(peer.get_by_test_id("answer-view")).to_have_count(2)
+    alerts = []
+
+    def accept(dialog):
+        alerts.append(dialog.message)
+        dialog.accept()
+
+    page.once("dialog", accept)
+    with expect_write(page, "/messages/clear") as stale:
+        button(page, "Delete history").click()
+    assert stale.value.status == 409
+    expect(page.get_by_role("heading", name=question)).to_be_visible()
+    expect(page.get_by_test_id("answer-view")).to_have_count(2)
+    assert len(alerts) == 1 and "Nothing was deleted" in alerts[0]
+    peer.close()
+    assert not errors, errors
+    print("Stale clear preserved the newer turn and refreshed the chat.")
 
 
 def check_chat(page: Page) -> str:
@@ -371,12 +404,13 @@ def check_chat(page: Page) -> str:
     page.reload()
     expect(page.get_by_test_id("answer-view")).to_have_count(1)
     expect(page.get_by_role("heading", name=question)).to_have_count(1)
+    check_concurrent_clear(page)
     check_history_recovery(page)
     button(page, "Notebook actions").click()
     page.get_by_role("menuitem", name=re.compile("Delete chat history")).click()
-    with expect_write(page, "/messages", "DELETE") as clear:
+    with expect_write(page, "/messages/clear") as clear:
         button(page, "Delete history").click()
-    assert clear.value.ok and clear.value.json()["deleted"] == 2
+    assert clear.value.ok and clear.value.json()["deleted"] == 4
     page.reload()
     expect(page.get_by_test_id("select-all-sources")).to_be_checked()
     expect(page.get_by_test_id("chat-history-loading")).to_have_count(0)

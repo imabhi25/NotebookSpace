@@ -258,7 +258,7 @@ describe('Workspace navigation and progressive disclosure', () => {
     expect(input).toHaveValue(' ' + name + ' ');
     fireEvent.click(save);
     await waitFor(() => expect(input).not.toBeInTheDocument());
-    expect(rename).toHaveBeenLastCalledWith(subject.id, 'chat', name);
+    expect(rename).toHaveBeenLastCalledWith(subject.id, 'chat', name, '2026-10-12');
     expect(screen.getByRole('button', { name: 'Conversation history' })).toHaveFocus();
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
     expect(screen.getByRole('button', { name })).toHaveTextContent('1 message');
@@ -295,11 +295,59 @@ describe('Workspace navigation and progressive disclosure', () => {
     fireEvent.click(button);
     await waitFor(() => expect(button).not.toBeInTheDocument());
     expect(sessionStorage.getItem(key)).toBeNull();
-    expect(remove).toHaveBeenLastCalledWith(subject.id, 'other');
+    expect(remove).toHaveBeenLastCalledWith(subject.id, 'other', '2026-10-12');
     expect(read).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
     expect(screen.queryByRole('button', { name: 'Other' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Current' })).toHaveAttribute('aria-current', 'true');
+  });
+
+  it('blocks a stale session confirmation, refreshes the chat and keeps the unsent question', async () => {
+    mockNotebook();
+    const original = session('chat', 'Original');
+    const newer = { ...original, title: 'Updated', updated_at: '2026-10-13' };
+    vi.mocked(api.getConversations).mockResolvedValueOnce([original]).mockResolvedValue([newer]);
+    vi.spyOn(api, 'getMessages').mockResolvedValueOnce([message])
+      .mockResolvedValue([{ ...message, id: 'latest', content: 'Newer response from another tab' }]);
+    const remove = vi.spyOn(api, 'deleteConversation').mockRejectedValue(new ApiError(409, 'Conflict'));
+    render(<App />);
+    await screen.findByTestId('answer-view');
+    const input = screen.getByRole('textbox', { name: /Ask a question/ });
+    fireEvent.change(input, { target: { value: 'Keep my unsent question' } });
+    fireEvent.click(manageSession('Original').getByRole('button', { name: 'Delete session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('This session changed');
+    expect(remove).toHaveBeenCalledWith(subject.id, 'chat', original.updated_at);
+    expect(screen.queryByRole('button', { name: 'Delete session' })).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await screen.findByText('Newer response from another tab');
+    expect(input).toHaveValue('Keep my unsent question');
+    expect(manageSession('Updated').getByRole('textbox', { name: 'Session name' })).toHaveValue('Updated');
+  });
+
+  it('reloads a changed history before a fresh clear and includes only the reviewed message IDs', async () => {
+    mockNotebook();
+    vi.mocked(api.getConversations).mockResolvedValue([session('chat', 'Latest')]);
+    vi.spyOn(api, 'getMessages').mockResolvedValueOnce([message])
+      .mockResolvedValue([{ ...message, id: 'regenerated', content: 'Regenerated elsewhere' }]);
+    const warn = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const clear = vi.spyOn(api, 'clearHistory').mockRejectedValueOnce(new ApiError(409, 'Conflict'))
+      .mockResolvedValue(undefined);
+    render(<App />);
+    await screen.findByTestId('answer-view');
+    const confirm = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Notebook actions' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Delete chat history/ }));
+      fireEvent.click(screen.getByRole('button', { name: 'Delete history' }));
+    };
+    confirm();
+    await screen.findByText('Regenerated elsewhere');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Nothing was deleted'));
+    expect(clear).toHaveBeenCalledOnce();
+    expect(clear).toHaveBeenCalledWith(subject.id, 'chat', [message.id]);
+    confirm();
+    await screen.findByTestId('starter-state');
+    expect(clear).toHaveBeenLastCalledWith(subject.id, 'chat', ['regenerated']);
   });
 
   it('switches to the most recent surviving session without unmounting the note editor', async () => {
@@ -355,6 +403,7 @@ describe('Workspace navigation and progressive disclosure', () => {
     const second = { ...question, id: 'q2', content: 'Second question' };
     vi.spyOn(api, 'getMessages').mockResolvedValue([question, message, second, { ...message, id: 'a2' }]);
     vi.spyOn(api, 'deleteMessages').mockResolvedValue(undefined);
+    const clear = vi.spyOn(api, 'clearHistory').mockResolvedValue(undefined);
     render(<App />);
     await screen.findAllByTestId('answer-view');
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
@@ -370,6 +419,7 @@ describe('Workspace navigation and progressive disclosure', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: /Delete chat history/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Delete history' }));
     await screen.findByTestId('starter-state');
+    expect(clear).toHaveBeenCalledWith(subject.id, 'chat', ['q2', 'a2']);
     fireEvent.click(screen.getByRole('button', { name: 'Conversation history' }));
     expect(screen.getByRole('button', { name: empty })).not.toHaveTextContent('messages');
   });
@@ -457,7 +507,7 @@ describe('Workspace navigation and progressive disclosure', () => {
     mockNotebook();
     const send = vi.spyOn(api, 'sendMessage').mockRejectedValue(new Error('Disconnected'));
     const remove = vi.spyOn(api, 'deleteRequestedTurn').mockResolvedValue(undefined);
-    const clear = vi.spyOn(api, 'deleteMessages').mockResolvedValue(undefined);
+    const clear = vi.spyOn(api, 'clearHistory').mockResolvedValue(undefined);
     render(<App />);
     await sendFromComposer('Disconnected turn');
     fireEvent.click(await screen.findByRole('button', { name: 'Remove turn' }));

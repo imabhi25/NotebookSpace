@@ -451,10 +451,37 @@ function NotebookApp({
     }
   };
 
-  // Rename conversation
-  const handleRenameConversation = async (convId: string, title: string) => {
+  // Refresh only the affected session. After a local write, leave its old
+  // revision in place if the server already has more messages than we saw.
+  // On conflict reload the active history without replacing the workspace
+  // or discarding an unsent question or an open note.
+  const refreshSession = async (convId: string, expectedCount?: number) => {
     if (!activeSubject) return;
-    const updated = await api.renameConversation(activeSubject.id, convId, title);
+    const request = conversationRequest.current;
+    const list = await api.getConversations(activeSubject.id).catch(() => null);
+    if (!stillHere() || request !== conversationRequest.current) return;
+    const current = list?.find(c => c.id === convId);
+    const previous = conversations.find(c => c.id === convId)?.updated_at;
+    if (current && current.updated_at !== previous
+      && (expectedCount === undefined || expectedCount === current.message_count)) {
+      // An older list request can finish after a successful local rename.
+      setConversations(prev => prev.map(c => c.id === convId && c.updated_at === previous ? current : c));
+    }
+    if (expectedCount === undefined && activeConversationId === convId) {
+      await loadHistory(activeSubject.id, convId);
+    }
+  };
+
+  // Rename conversation
+  const handleRenameConversation = async (convId: string, title: string, revision: string) => {
+    if (!activeSubject) return;
+    let updated: Conversation;
+    try {
+      updated = await api.renameConversation(activeSubject.id, convId, title, revision);
+    } catch (err) {
+      if (stillHere() && err instanceof ApiError && err.status === 409) await refreshSession(convId);
+      throw err;
+    }
     if (!stillHere()) return;
     // The rename endpoint omits message_count. Keep the current session metadata.
     setConversations(prev => prev.map(c => c.id === convId
@@ -462,12 +489,13 @@ function NotebookApp({
   };
 
   // Delete conversation
-  const handleDeleteConversation = async (convId: string) => {
+  const handleDeleteConversation = async (convId: string, revision: string) => {
     if (!activeSubject) return;
     const request = conversationRequest.current;
     try {
-      await api.deleteConversation(activeSubject.id, convId);
+      await api.deleteConversation(activeSubject.id, convId, revision);
     } catch (err) {
+      if (stillHere() && err instanceof ApiError && err.status === 409) await refreshSession(convId);
       // A 404 could be a lost success response or a missing endpoint. Only
       // discard the session's draft if the server confirms the session is gone.
       if (!(err instanceof ApiError && err.status === 404)) throw err;
@@ -795,6 +823,7 @@ function NotebookApp({
               return m;
             });
           });
+          void refreshSession(activeConversationId, messages.length + 1);
         }).catch(() => {
           // An aborted POST may never have reached the API. Keep the local
           // placeholder so it can still be removed or retried by request ID.
@@ -809,9 +838,11 @@ function NotebookApp({
     const request = ++conversationRequest.current;
     setHistoryLoading(true);
     try {
-      const stored = ids?.filter((id) => !/^(temp|stopped|error)-/.test(id));
+      const stored = (ids ?? messages.map(m => m.id)).filter(id => !/^(temp|stopped|error)-/.test(id));
       const pending = ids && messages.find((m) => ids.includes(m.id) && m.id.startsWith('temp-'));
-      if (pending?.request_id) {
+      if (!ids) {
+        await api.clearHistory(activeSubject.id, activeConversationId, stored);
+      } else if (pending?.request_id) {
         await api.deleteRequestedTurn(activeSubject.id, activeConversationId, pending.request_id);
       } else {
         await api.deleteMessages(activeSubject.id, activeConversationId, stored);
@@ -827,12 +858,21 @@ function NotebookApp({
         const title = rename ? (next ? questionTitle(next) : 'New Conversation') : c.title;
         return { ...c, title, message_count: count };
       }));
-      if (request === conversationRequest.current) setMessages(remaining);
+      if (request === conversationRequest.current) {
+        setMessages(remaining);
+        void refreshSession(activeConversationId, count);
+      }
       if (!ids || messages.some((m) => ids.includes(m.id) && m.abstain_reason === 'stopped')) {
         try { localStorage.removeItem(`notebookspace_stopped_${activeConversationId}`); } catch { /* optional */ }
       }
-    } catch {
-      if (request === conversationRequest.current) alert('Could not delete these messages. Please try again.');
+    } catch (err) {
+      if (!stillHere() || request !== conversationRequest.current) return;
+      if (err instanceof ApiError && err.status === 409) {
+        alert('This chat changed. Nothing was deleted. Review the latest messages before trying again.');
+        await refreshSession(activeConversationId);
+      } else {
+        alert('Could not delete these messages. Please try again.');
+      }
     } finally {
       if (request === conversationRequest.current) setHistoryLoading(false);
     }
