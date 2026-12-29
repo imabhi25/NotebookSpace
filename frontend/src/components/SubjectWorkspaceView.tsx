@@ -1,6 +1,7 @@
 import { EmptyStateIcon } from './EmptyStateIcon';
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useNoteEditor, type NoteActions } from '../useNoteEditor';
+import { noteDraftKey } from '../noteDraft';
 import { downloadFile, exportAllNotes, notebookMarkdown, unsavedMarkdown } from '../exportNotes';
 import { api, NoteConflict } from '../api';
 import { settingsForDepth } from '../answerDepth';
@@ -250,6 +251,7 @@ interface ReturnTarget {
 
 export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   subject,
+  currentUser,
   saveBeforeLeave,
   takeUnsavedWork,
   sources,
@@ -705,7 +707,10 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     setPendingSettings(null);
   };
 
-  const editor = useNoteEditor({ create: onCreateNote, update: onUpdateNote, remove: onDeleteNote });
+  const editor = useNoteEditor(
+    { create: onCreateNote, update: onUpdateNote, remove: onDeleteNote },
+    noteDraftKey(currentUser?.id, subject.id), notes,
+  );
   const isCreateNoteOpen = !!editor.view;
   const editingNote = editor.view?.note;
   const noteFormTitle = editor.view?.title ?? '';
@@ -723,10 +728,27 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
       }
     }
   };
-  const backToNotebooks = () => { void editor.finish(onBackToDashboard); };
+  const revealNote = () => {
+    setReader(null);
+    setReaderExpanded(false);
+    setContextView('notes');
+    setIsContextCollapsed(false);
+  };
+  // A failed save must offer an action even when the panel started closed on a phone.
+  useEffect(() => {
+    if (editor.error) revealNote();
+  }, [editor.error]);
+  const backToNotebooks = () => {
+    if (editor.error) revealNote();
+    void editor.finish(onBackToDashboard);
+  };
   useLayoutEffect(() => {
     if (!saveBeforeLeave || !editor.view) return;
-    saveBeforeLeave.current = editor.save;
+    saveBeforeLeave.current = async () => {
+      const saved = await editor.save();
+      if (!saved) revealNote();
+      return saved;
+    };
     return () => { saveBeforeLeave.current = null; };
   }, [saveBeforeLeave, editor.view, editor.save]);
 
@@ -2281,20 +2303,25 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                         {noteSaveStatus === 'saving' ? 'Saving…' : noteSaveStatus === 'deleting' ? 'Deleting…' : '✓ Saved'}
                       </span>
                     )}
-                    {!noteConflict && <NoteDeleteButton variant="editor" label={editingNote?.title ?? 'note'} onConfirm={() => { void editor.remove(); }}
+                    {!noteConflict && !editor.view?.recovered && <NoteDeleteButton variant="editor" label={editingNote?.title ?? 'note'} onConfirm={() => { void editor.remove(); }}
                       skipConfirm={!editingNote && !sanitizeNoteHtml(noteFormContent).replace(/<[^>]*>/g, '').trim() && (noteFormTitle.trim() === '' || noteFormTitle === 'New Note')} />}
                   </div>
                   {editor.error && (
                     <div className="note-save-error" role="alert">
-                      <span>{editor.error}</span>
+                      <span>{editor.error}{editor.view?.storageFailed && ' Keep this tab open. Your browser could not store a recovery copy.'}</span>
                       {noteConflict ? (
                         <div className="note-conflict-actions">
                           <button type="button" onClick={editor.saveCopy}>Save as copy</button>
-                          <button type="button" onClick={editor.discardConflict}>
+                          <button type="button" onClick={editor.discardDraft}>
                             {noteConflict.current ? 'Use saved version' : editor.view?.dirty ? 'Discard draft' : 'Back to notes'}
                           </button>
                         </div>
-                      ) : editor.view?.dirty && <button type="button" onClick={() => void editor.save()}>Retry save</button>}
+                      ) : editor.view?.dirty && (
+                        <div className="note-conflict-actions">
+                          <button type="button" onClick={() => void editor.save()}>Retry save</button>
+                          <button type="button" onClick={editor.discardDraft}>Discard draft</button>
+                        </div>
+                      )}
                     </div>
                   )}
                   <div className="note-toolbar" role="toolbar" aria-label="Formatting">

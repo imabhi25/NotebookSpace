@@ -596,9 +596,11 @@ export const api = {
   },
 
   // Notes
-  async getNotes(subjectId: string, search?: string): Promise<Note[]> {
-    const params = search ? `?search=${encodeURIComponent(search)}` : '';
-    return apiFetch<Note[]>(`/subjects/${subjectId}/notes${params}`);
+  async getNotes(subjectId: string, search?: string, pendingRequestId?: string): Promise<Note[]> {
+    const params = new URLSearchParams();
+    if (search) params.set('search', search);
+    if (pendingRequestId) params.set('pending_request_id', pendingRequestId);
+    return apiFetch<Note[]>(`/subjects/${subjectId}/notes${params.size ? '?' + params : ''}`);
   },
 
   async createNote(

@@ -22,8 +22,9 @@ On two 30-question sets from an OpenStax textbook, the hybrid retriever found th
 - **Source-scoped retrieval.** Only checked sources are searched; questions outside them get an honest "not in your sources" answer instead of a guess.
 - **Grounded answers with citations.** Inline citation chips like `[syllabus.pdf p.2]` open the source with the passage highlighted. When two sources disagree (e.g. a syllabus vs. a later announcement), both are cited and the conflict is flagged.
 - **Retrieval inspector.** A 2D PCA plot of the query against chunk embeddings, ranked passages with raw vs. boosted scores, and a slider to tune the hybrid (semantic + keyword) weighting.
-- **Note studio.** A rich-text editor in the side panel; one click saves an answer as a note with its citations. Note HTML is sanitized against XSS.
-- **Draft recovery.** If chat history fails to load, retry that conversation while keeping the editor open. If another tab resets the guest workspace, download the open unsaved note and question as Markdown before continuing. This download stays local.
+- **Note studio.** Write rich-text notes or save an answer with its citations. If another tab changes a note, choose **Save as copy** to keep both versions or **Use saved version** to review the newer one. A stale tab cannot delete that newer version. Markdown export includes both versions during a conflict.
+- **Draft recovery.** When browser storage is available, the tab keeps an unsaved note in session storage for that guest and notebook. Reload the same tab to recover it. Saving or discarding the draft clears the local copy. If storage is blocked, keep the tab open and use **Export notes** to download a Markdown backup.
+- **Workspace recovery.** If chat history fails to load, retry that conversation while keeping the editor open. If another tab resets the guest workspace, download the open unsaved note and question as Markdown before continuing. This download stays local.
 - **Chat history.** Open the clock icon and choose the menu beside a session to rename or delete it. Deleting a session removes its messages and unsent question from this tab. Notes, sources and other sessions stay intact. Deleting the last session opens a fresh one.
 - **Automatic titles.** Removing the first question moves the automatic title to the next question. Clearing history resets that title to “New Conversation”. NotebookSpace identifies automatic titles by matching the first 40 characters of the question and any trailing ellipsis.
 
@@ -98,7 +99,7 @@ CI=true pytest -q -rs          # use a migrated test database and fail on skippe
 node scripts/check-visual-tokens.cjs
 ```
 
-The Chromium guest journey covers sample creation, citations, dropped note and chat responses, offline Markdown export, browser Back, session recovery, mobile controls, source selection, failed chat switches, cross-tab reset and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
+The Chromium guest journey covers sample creation, citations, dropped note and chat responses, offline Markdown export, recovery after reload, two-tab note conflicts, browser Back, mobile controls, source selection, failed chat switches, cross-tab reset and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
 
 ```bash
 LLM_PROVIDER=fake uvicorn api.main:app --host 127.0.0.1 --port 8000
@@ -118,8 +119,8 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest) | 393 passing |
-| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 356 passing |
+| Frontend tests (Vitest) | 406 passing |
+| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 360 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
 | MDN HTTP Observatory | A+ |
@@ -135,5 +136,7 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 When demo mode is enabled and the shared collection is empty, `/demo` uses the six synthetic course documents from the benchmark. The server builds a read-only index in memory on the first search. This leaves private notebooks and the shared database unchanged. Stored shared documents take precedence.
 
 Notebook chat, `/ask` and `/search` accept 1 to 4,000 Unicode characters after trimming surrounding whitespace. Invalid requests return HTTP 422 with the field location, error type and message. In the public demo, Stop restores the pending question for editing and keeps prior answers. A request already sent to the provider may still finish.
+
+Note clients should send the full `updated_at` string as `expected_updated_at` in the PUT body or DELETE query. Keep the time zone and microseconds. A stale write returns HTTP 409 with the owner's `current_note`. A retry of an already applied edit returns that note without changing the timestamp. Older clients can omit the check. To reconcile an interrupted create, pass its `request_id` as `pending_request_id` when listing notes. Only a matching note in that notebook returns the ID.
 
 Roll out the API before the frontend so the server understands request IDs, stopping and deleting turns, public passage selection, and sample replacement.

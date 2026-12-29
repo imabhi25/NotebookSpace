@@ -1632,6 +1632,11 @@ def _note_from_row(row: Sequence[Any]) -> dict[str, Any]:
     }
 
 
+def note_id_for_request(subject_id: str | UUID, request_id: UUID) -> UUID:
+    """A replay belongs to exactly one note in the requesting notebook."""
+    return uuid5(UUID(str(subject_id)), f"note:{request_id}")
+
+
 def create_note(
     user_id: str | UUID,
     subject_id: str | UUID,
@@ -1644,7 +1649,7 @@ def create_note(
 ) -> dict[str, Any]:
     # Replaying a POST after a lost response must not duplicate the draft or
     # overwrite subsequent edits. Scope the idempotency key to this notebook.
-    note_id = uuid5(UUID(str(subject_id)), f"note:{request_id}") if request_id else uuid4()
+    note_id = note_id_for_request(subject_id, request_id) if request_id else uuid4()
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:

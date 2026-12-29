@@ -150,6 +150,18 @@ def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
     assert client.post(url, headers=nb["h"], json=data).json()["id"] != note_id
 
 
+def test_only_the_matching_note_acknowledges_a_pending_create_after_reload(nb):
+    path = f"/subjects/{nb['sid']}/notes"
+    data = {"title": "Same title", "content": "", "request_id": str(uuid.uuid4())}
+    pending = {"pending_request_id": data["request_id"]}
+    saved = client.post(path, headers=nb["h"], json=data).json()
+    client.post(path, headers=nb["h"], json={**data, "request_id": str(uuid.uuid4())})
+    rows = client.get(path, headers=nb["h"], params=pending).json()
+    assert [n for n in rows if "request_id" in n] == [{**saved, "request_id": data["request_id"]}]
+    assert not any("request_id" in n for n in client.get(path, headers=nb["h"]).json())
+    assert client.get(f"/subjects/{nb['other_sid']}/notes", headers=nb["h"], params=pending).json() == []
+
+
 def test_stale_note_writes_cannot_overwrite_or_delete_newer_edits(nb):
     h = nb["h"]
     path = f"/subjects/{nb['sid']}/notes/{nb['note']}"

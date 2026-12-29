@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { api, ApiError, apiErrorMessage, API_BASE_URL, NoteConflict, watchWorkspaceChange } from './api';
 import { downloadFile } from './exportNotes';
 import { newRequestId } from './requestId';
+import { clearNotebookDrafts, noteDraftKey, readNoteDraft } from './noteDraft';
 import { demoCitations, isDemoAnswer } from './demo';
 import { takePrefetched, clearPrefetchCache, invalidateNotebook } from './prefetch';
 import {
@@ -275,7 +276,9 @@ function NotebookApp({
     }
     conversationRequest.current++;
     chatAbortRef.current?.abort();
-    onWorkspaceChanged(takeUnsavedWork.current?.() ?? '');
+    const draft = takeUnsavedWork.current?.() ?? '';
+    clearNotebookDrafts(currentUser.id);
+    onWorkspaceChanged(draft);
   }), [route, currentUser, onWorkspaceChanged]);
 
   useEffect(() => {
@@ -304,12 +307,19 @@ function NotebookApp({
         return;
       }
 
+      const backup = readNoteDraft(noteDraftKey(currentUser.id, id));
+      // Reconcile a recovering editor with a fresh list, including a create
+      // that might have succeeded as the old document was unloading.
+      if (backup) invalidateNotebook(id);
       const warmed = await takePrefetched(id);
       if (cancelled) return;
       const [subj, srcs, convs, nts, sqs] = warmed
         ? [warmed.subject, warmed.sources, warmed.conversations, warmed.notes, warmed.starterQuestions] as const
         : await Promise.all([
-            api.getSubject(id), api.getSources(id), api.getConversations(id), api.getNotes(id),
+            api.getSubject(id), api.getSources(id), api.getConversations(id),
+            backup?.requestId && !backup.noteId
+              ? api.getNotes(id, undefined, backup.requestId)
+              : api.getNotes(id),
             api.getStarterQuestions(id).catch(() => []),
           ]);
       if (cancelled) return;
@@ -976,7 +986,10 @@ function NotebookApp({
       step = 2;
       show();
       const subj = await api.createSampleSubject(replaceId);
-      if (replaceId) invalidateNotebook(replaceId);
+      if (replaceId) {
+        invalidateNotebook(replaceId);
+        clearNotebookDrafts(currentUser?.id, replaceId);
+      }
       if (!live()) return;
       doneAt.push(Date.now());
       step = 3;
@@ -1015,6 +1028,7 @@ function NotebookApp({
 
   const handleDeleteSubject = async (subjId: string) => {
     await api.deleteSubject(subjId);
+    clearNotebookDrafts(currentUser?.id, subjId);
     clearPrefetchCache();
     setSubjects((prev) => prev.filter((s) => s.id !== subjId));
     if (stillHere() && route.subjectId === subjId) navigateTo('notebooks');
@@ -1023,6 +1037,7 @@ function NotebookApp({
   const handleResetWorkspace = async () => {
     try {
       const session = await api.resetGuestSession();
+      clearNotebookDrafts(currentUser?.id);
       clearPrefetchCache();
       setCurrentUser(session.user);
       setSubjects([]);

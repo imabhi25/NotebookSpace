@@ -67,6 +67,7 @@ from db.notebook_store import (
     get_subject_by_id,
     get_subjects_for_user,
     get_user_by_email,
+    note_id_for_request,
     save_message,
     search_scoped,
     source_allocation,
@@ -1951,12 +1952,22 @@ def get_retrieval_map_endpoint(
 def get_notes_endpoint(
     subject_id: str,
     search: Optional[str] = Query(None),
+    pending_request_id: UUID | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
     subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
     if not subj:
         raise HTTPException(status_code=404, detail="Subject not found.")
-    return get_notes_for_subject(user_id=current_user["id"], subject_id=subject_id, search=search)
+    notes = get_notes_for_subject(user_id=current_user["id"], subject_id=subject_id, search=search)
+    if pending_request_id:
+        # A page-hide create may have committed without its response reaching
+        # the browser. Only acknowledge a match already visible to this user.
+        expected_id = str(note_id_for_request(subject_id, pending_request_id))
+        for note in notes:
+            if note["id"] == expected_id:
+                note["request_id"] = str(pending_request_id)
+                break
+    return notes
 
 
 @app.post("/subjects/{subject_id}/notes")
