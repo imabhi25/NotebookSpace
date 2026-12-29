@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { ApiError } from '../api';
 import { useModalFocus } from '../useModalFocus';
 import { exceedsCharacterLimit } from '../characterLimit';
 import type { Conversation } from '../types';
@@ -123,6 +124,7 @@ export function SessionDialog({ session, hasDraft, onRename, onDelete, onClose }
   const [name, setName] = useState(session.title);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [stale, setStale] = useState(false);
   const [error, setError] = useState('');
   const close = () => { if (!busy) onClose(); };
   const ref = useModalFocus(true, close);
@@ -131,15 +133,20 @@ export function SessionDialog({ session, hasDraft, onRename, onDelete, onClose }
   const canRename = !!title && title !== session.title && !tooLong;
 
   const submit = async () => {
-    if (busy || (!confirm && !canRename)) return;
+    if (busy || stale || (!confirm && !canRename)) return;
     setBusy(true);
     setError('');
     try {
       if (confirm) await onDelete(session.id);
       else await onRename(session.id, title);
       onClose();
-    } catch {
-      setError(confirm ? 'Could not delete this session. Please try again.' : 'Could not rename this session. Please try again.');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setStale(true);
+        setError('This session changed. Close this dialog and review the latest version in Conversation history.');
+      } else {
+        setError(confirm ? 'Could not delete this session. Please try again.' : 'Could not rename this session. Please try again.');
+      }
       setBusy(false);
     }
   };
@@ -161,14 +168,14 @@ export function SessionDialog({ session, hasDraft, onRename, onDelete, onClose }
           ) : (
             <div className="form-group">
               <label htmlFor="session-name">Session name</label>
-              <input id="session-name" type="text" data-autofocus required value={name} disabled={busy}
+              <input id="session-name" type="text" data-autofocus required value={name} disabled={busy} readOnly={stale}
                 aria-invalid={tooLong} onChange={e => { setName(e.target.value); setError(''); }} />
               {tooLong && <span role="alert">Use 200 characters or fewer.</span>}
             </div>
           )}
           {error && <div role="alert" className="form-error-banner">{error}</div>}
           <div className="modal-actions">
-            {!confirm && (
+            {!confirm && !stale && (
               <button type="button" className="btn btn-danger session-delete" disabled={busy}
                 aria-label="Delete session" title="Delete session" onClick={() => { setError(''); setConfirm(true); }}>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -179,8 +186,8 @@ export function SessionDialog({ session, hasDraft, onRename, onDelete, onClose }
               </button>
             )}
             <div className="session-choices">
-              <button type="button" className="btn modal-cancel-btn" autoFocus={confirm} onClick={close} disabled={busy}>Cancel</button>
-              {confirm ? (
+              <button type="button" className="btn modal-cancel-btn" autoFocus={confirm} onClick={close} disabled={busy}>{stale ? 'Done' : 'Cancel'}</button>
+              {stale ? null : confirm ? (
                 <button type="submit" className="btn btn-danger" aria-describedby="session-delete-details" disabled={busy}>
                   {busy ? 'Deleting…' : 'Delete session'}
                 </button>

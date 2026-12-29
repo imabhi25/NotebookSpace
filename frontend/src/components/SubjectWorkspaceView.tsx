@@ -202,8 +202,8 @@ interface SubjectWorkspaceViewProps {
   onSelectConversation?: (convId: string) => void;
   onCreateConversation?: () => Promise<void>;
   creatingSession?: boolean;
-  onRenameConversation?: (convId: string, title: string) => Promise<void>;
-  onDeleteConversation?: (convId: string) => Promise<void>;
+  onRenameConversation?: (convId: string, title: string, revision: string) => Promise<void>;
+  onDeleteConversation?: (convId: string, revision: string) => Promise<void>;
   onUploadFiles: (files: File[]) => Promise<void>;
   onPasteText: (title: string, text: string) => Promise<void>;
   onAddUrl: (url: string, title?: string) => Promise<void>;
@@ -1599,7 +1599,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
               <div className="header-menu history-popover" role="dialog" aria-label="Conversation history">
                 <SessionsPopoverList conversations={conversations ?? []} activeConversationId={activeConversationId}
                   onNewSession={onCreateConversation ? () => { void onCreateConversation(); setHistoryOpen(false); } : undefined}
-                  managementDisabled={creatingSession || chatLoading || historyLoading}
+                  managementDisabled={creatingSession || chatLoading || historyLoading || historyError}
                   onManageSession={onRenameConversation && onDeleteConversation ? session => {
                     setHistoryOpen(false);
                     historyBtnRef.current?.focus();
@@ -2540,9 +2540,9 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
       {managedSession && onRenameConversation && onDeleteConversation && (
         <SessionDialog session={managedSession} onClose={() => setManagedSession(null)}
           hasDraft={!!readDraft(sessionDraftKey(managedSession.id)).trim()}
-          onRename={onRenameConversation}
+          onRename={(id, title) => onRenameConversation(id, title, managedSession.updated_at)}
           onDelete={async id => {
-            await onDeleteConversation(id);
+            await onDeleteConversation(id, managedSession.updated_at);
             writeDraft(sessionDraftKey(id), '');
           }} />
       )}

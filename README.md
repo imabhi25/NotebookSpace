@@ -111,7 +111,7 @@ python -m playwright install chromium
 python tests/run_browser_checks.py
 ```
 
-The first walkthrough covers sample creation, citations, dropped note and chat responses, offline Markdown export, recovery after reload, two-tab note conflicts, browser Back, mobile controls, source selection, failed chat switches, cross-tab reset and workspace isolation. To debug one walkthrough at a time, use the same test database and start these servers in separate terminals.
+The first walkthrough covers sample creation, citations, dropped note and chat responses, offline Markdown export, recovery after reload, two-tab note and chat conflicts, browser Back, mobile controls, source selection, failed chat switches, cross-tab reset and workspace isolation. To debug one walkthrough at a time, use the same test database and start these servers in separate terminals.
 
 ```bash
 LLM_PROVIDER=fake uvicorn api.main:app --host 127.0.0.1 --port 8000
@@ -129,8 +129,8 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest) | 411 passing |
-| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 363 passing |
+| Frontend tests (Vitest) | 414 passing |
+| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 367 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
 | MDN HTTP Observatory | A+ |

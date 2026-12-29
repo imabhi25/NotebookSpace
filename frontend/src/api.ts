@@ -194,7 +194,7 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     // Allow for an idle API host to start. Session dialogs need a retry path
     // without interrupting long document uploads or generated answers.
     const bounded = !options.method || options.method === 'GET' || !needsSession
-      || (options.method === 'DELETE' && /^\/subjects\/[^/?]+(?:\?.*)?$/.test(endpoint))
+      || options.method === 'DELETE' || endpoint.endsWith('/messages/clear')
       || endpoint.startsWith('/subjects/sample') || /\/(?:conversations|notes)(?:\/[^/?]+)?(?:\?.*)?$/.test(endpoint);
     const signal = options.signal ?? (bounded ? AbortSignal.timeout?.(90_000) : undefined);
     return fetch(url, { ...options, headers, signal });
@@ -533,15 +533,16 @@ export const api = {
     });
   },
 
-  async renameConversation(subjectId: string, conversationId: string, title: string): Promise<Conversation> {
+  async renameConversation(subjectId: string, conversationId: string, title: string, expectedUpdatedAt: string): Promise<Conversation> {
     return apiFetch<Conversation>(`/subjects/${subjectId}/conversations/${conversationId}`, {
       method: 'PUT',
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, expected_updated_at: expectedUpdatedAt }),
     });
   },
 
-  async deleteConversation(subjectId: string, conversationId: string): Promise<void> {
-    await apiFetch(`/subjects/${subjectId}/conversations/${conversationId}`, {
+  async deleteConversation(subjectId: string, conversationId: string, expectedUpdatedAt: string): Promise<void> {
+    const query = new URLSearchParams({ expected_updated_at: expectedUpdatedAt });
+    await apiFetch(`/subjects/${subjectId}/conversations/${conversationId}?${query}`, {
       method: 'DELETE',
     });
   },
@@ -591,11 +592,18 @@ export const api = {
     });
   },
 
-  async deleteMessages(subjectId: string, conversationId: string, ids?: string[]): Promise<void> {
-    if (ids && !ids.length) return;
+  async clearHistory(subjectId: string, conversationId: string, reviewedIds: string[]): Promise<void> {
+    await apiFetch(`/subjects/${subjectId}/conversations/${conversationId}/messages/clear`, {
+      method: 'POST',
+      body: JSON.stringify({ expected_message_ids: reviewedIds }),
+    });
+  },
+
+  async deleteMessages(subjectId: string, conversationId: string, ids: string[]): Promise<void> {
+    if (!ids.length) return;
     const query = new URLSearchParams();
-    ids?.forEach((id) => query.append('message_ids', id));
-    await apiFetch(`/subjects/${subjectId}/conversations/${conversationId}/messages${ids ? `?${query}` : ''}`, {
+    ids.forEach((id) => query.append('message_ids', id));
+    await apiFetch(`/subjects/${subjectId}/conversations/${conversationId}/messages?${query}`, {
       method: 'DELETE',
     });
   },

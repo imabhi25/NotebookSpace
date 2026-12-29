@@ -485,6 +485,7 @@ class ConversationCreateRequest(BaseModel):
 
 class ConversationRenameRequest(BaseModel):
     title: str = Field(..., max_length=200)
+    expected_updated_at: AwareDatetime | None = None
 
     @field_validator("title")
     @classmethod
@@ -496,6 +497,10 @@ class ConversationRenameRequest(BaseModel):
 
 
 QuestionText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+
+
+class ClearHistoryRequest(BaseModel):
+    expected_message_ids: list[UUID]
 
 
 class MessageSendRequest(BaseModel):
@@ -1751,6 +1756,7 @@ def rename_conversation_endpoint(
         user_id=current_user["id"],
         conversation_id=conversation_id,
         title=payload.title,
+        expected_updated_at=payload.expected_updated_at,
     )
     if not updated or updated["subject_id"] != subject_id:
         raise HTTPException(status_code=404, detail="Conversation not found.")
@@ -1762,11 +1768,14 @@ def delete_conversation_endpoint(
     subject_id: str,
     conversation_id: str,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
+    expected_updated_at: AwareDatetime | None = None,
 ):
     existing = get_conversation_by_id(user_id=current_user["id"], conversation_id=conversation_id)
     if not existing or existing["subject_id"] != subject_id:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    deleted = delete_conversation(user_id=current_user["id"], conversation_id=conversation_id)
+    deleted = delete_conversation(
+        user_id=current_user["id"], conversation_id=conversation_id, expected_updated_at=expected_updated_at,
+    )
     if not deleted:
         raise HTTPException(status_code=404, detail="Conversation not found.")
     return {"message": "Conversation successfully deleted."}
@@ -1845,6 +1854,25 @@ def delete_requested_turn(
     if not conv or conv["subject_id"] != subject_id:
         raise HTTPException(status_code=404, detail="Conversation not found.")
     return change_requested_turn(current_user["id"], subject_id, conversation_id, request_id, remove=True)
+
+
+@app.post("/subjects/{subject_id}/conversations/{conversation_id}/messages/clear")
+def clear_reviewed_history(
+    subject_id: str,
+    conversation_id: str,
+    payload: ClearHistoryRequest,
+    current_user: dict[str, Any] = Depends(get_current_user_or_404),
+):
+    # A separate route keeps an older server from silently ignoring the
+    # precondition and clearing messages the visitor has never seen.
+    conv = get_conversation_by_id(user_id=current_user["id"], conversation_id=conversation_id)
+    if not conv or conv["subject_id"] != subject_id:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    count = clear_conversation_messages(
+        user_id=current_user["id"], subject_id=subject_id, conversation_id=conversation_id,
+        expected_message_ids=payload.expected_message_ids,
+    )
+    return {"deleted": count}
 
 
 @app.delete("/subjects/{subject_id}/conversations/{conversation_id}/messages")
