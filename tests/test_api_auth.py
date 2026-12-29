@@ -65,6 +65,7 @@ OWNER_ROUTES = {
     ("DELETE", "/subjects/{subject_id}/sources/{source_id}"),
     ("POST", "/subjects/{subject_id}/sources/{source_id}/retry"),
     ("POST", "/subjects/{subject_id}/sources/{source_id}/replace"),
+    ("PUT", "/subjects/{subject_id}/sources/{source_id}/replace"),
     ("GET", "/subjects/{subject_id}/conversations"),
     ("POST", "/subjects/{subject_id}/conversations"),
     ("GET", "/subjects/{subject_id}/conversations/{conversation_id}"),
@@ -98,6 +99,9 @@ REQUESTS = {
     ("POST", "/subjects/{subject_id}/sources/url"): {"json": {"url": "https://example.com/"}},
     ("PUT", "/subjects/{subject_id}/sources/{source_id}"): {"json": {"title": "SYNTHETIC renamed by intruder"}},
     ("POST", "/subjects/{subject_id}/sources/{source_id}/replace"): {"files": TEXT_FILE},
+    ("PUT", "/subjects/{subject_id}/sources/{source_id}/replace"): {
+        "files": {**TEXT_FILE, "expected_updated_at": (None, "2026-10-01T00:00:00Z")},
+    },
     ("POST", "/subjects/{subject_id}/conversations"): {"json": {"title": "SYNTHETIC intruder chat"}},
     ("PUT", "/subjects/{subject_id}/conversations/{conversation_id}"): {"json": {"title": "SYNTHETIC renamed by intruder"}},
     ("POST", "/subjects/{subject_id}/conversations/{conversation_id}/messages"): {"json": {"question": "What is the marker?", "selected_source_ids": []}},

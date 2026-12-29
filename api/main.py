@@ -35,12 +35,12 @@ from api.auth import (
     hash_password,
     verify_password,
 )
-from db.connection import transaction
 from db import demo_corpus
 from db.demo_corpus import is_demo_mode
 from db.notebook_store import (
     NoteConflictError,
     NoteRemovedError,
+    SourceChangedError,
     TurnChangedError,
     change_requested_turn,
     clear_conversation_messages,
@@ -82,7 +82,7 @@ from db.notebook_store import (
 )
 from db.retrieval import search
 from db.store import get_all_documents, get_passages_for_page
-from ingestion.chunker import chunk_pages
+from ingestion.chunker import Chunk, chunk_pages
 from ingestion.embedder import embed_batch
 from ingestion.parsers import (
     SourceInputError,
@@ -119,6 +119,11 @@ async def _retry_unavailable_handler(request: Request, exc: RetryUnavailable) ->
 @app.exception_handler(TurnChangedError)
 async def _turn_changed_handler(request: Request, exc: TurnChangedError) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": "This conversation changed. Reload it and try again."})
+
+
+@app.exception_handler(SourceChangedError)
+async def _source_changed_handler(request: Request, exc: SourceChangedError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": "This source changed. Review the latest version before trying again."})
 
 
 @app.exception_handler(NoteRemovedError)
@@ -462,6 +467,7 @@ class SourceUrlRequest(BaseModel):
 
 class SourceRenameRequest(BaseModel):
     title: str = Field(..., max_length=200)
+    expected_updated_at: AwareDatetime | None = None
 
     @field_validator("title")
     @classmethod
@@ -1324,6 +1330,7 @@ def _parse_and_store_upload(
     content: bytes,
     ext: str,
     file_name: str,
+    processing_revision: str,
 ) -> None:
     with _INGEST_LOCK:
         pages = _parse_uploaded_pages(content, ext, file_name)
@@ -1333,6 +1340,7 @@ def _parse_and_store_upload(
             source_id=source_id,
             version=version,
             pages=pages,
+            processing_revision=processing_revision,
         )
 
 
@@ -1342,32 +1350,50 @@ def _process_and_store_source(
     source_id: str,
     version: int,
     pages: list[tuple[str, int, str]],
+    *,
+    processing_revision: str | None = None,
+    title: str | None = None,
 ) -> None:
     with _INGEST_LOCK:
-        chunks = chunk_pages(pages)
-        chunk_texts = [c.text for c in chunks]
-        embeddings = embed_batch(chunk_texts)
-        # Never publish only the chunks or only the matching source metadata.
-        with transaction():
-            store_source_chunks(
-                user_id=user_id,
-                subject_id=subject_id,
-                source_id=source_id,
-                source_version=version,
-                chunks=chunks,
-                embeddings=embeddings,
-            )
-            total_words = sum(c.word_count for c in chunks)
-            full_content = "\n\n".join(f"--- Page {p[1]} ---\n{p[2]}" for p in pages)
-            update_source_status(
-                source_id=source_id,
-                status="ready",
-                page_count=len(pages),
-                word_count=total_words,
-                raw_content=full_content,
-                version=version,
+        chunks, embeddings = _prepare_index(pages)
+        # Match the lock order of a removal or replacement. Do not hold this
+        # lock while reading a file, downloading a link or running the model.
+        with source_allocation(user_id, subject_id) as count:
+            if count is None:
+                raise SourceChangedError
+            _publish_source(
+                user_id, subject_id, source_id, version, pages, chunks, embeddings,
+                processing_revision=processing_revision, title=title,
             )
         invalidate_retrieval_map_cache(subject_id)
+
+
+def _prepare_index(pages: list[tuple[str, int, str]]) -> tuple[list[Chunk], list[list[float]]]:
+    chunks = chunk_pages(pages)
+    if not chunks:
+        raise SourceInputError("This source has no readable text.")
+    return chunks, embed_batch([c.text for c in chunks])
+
+
+def _publish_source(
+    user_id: str, subject_id: str, source_id: str, version: int,
+    pages: list[tuple[str, int, str]], chunks: list[Chunk], embeddings: list[list[float]],
+    *, file_name: str | None = None, file_hash: str | None = None,
+    source_type: str | None = None, title: str | None = None,
+    processing_revision: str | None = None,
+) -> None:
+    """Store the complete index and its matching source in the caller's transaction."""
+    store_source_chunks(
+        user_id=user_id, subject_id=subject_id, source_id=source_id, source_version=version,
+        chunks=chunks, embeddings=embeddings,
+    )
+    update_source_status(
+        source_id=source_id, status="ready", page_count=len(pages),
+        word_count=sum(c.word_count for c in chunks),
+        raw_content="\n\n".join(f"--- Page {p[1]} ---\n{p[2]}" for p in pages),
+        version=version, file_name=file_name, file_hash=file_hash, source_type=source_type, title=title,
+        processing_revision=processing_revision,
+    )
 
 
 def _stale_processing_minutes() -> int:
@@ -1461,9 +1487,16 @@ def _source_failure(exc: Exception) -> str:
     return "Could not process this source. Please try again or replace the file."
 
 
-def _finish_source(user_id: str, source_id: str, failure: Exception | None = None) -> dict[str, Any]:
+def _finish_source(
+    user_id: str, source_id: str, failure: Exception | None = None, *, processing_revision: str | None = None,
+) -> dict[str, Any]:
+    if isinstance(failure, SourceChangedError):
+        raise failure
     if failure:
-        update_source_status(source_id=source_id, status="failed", error_message=_source_failure(failure))
+        update_source_status(
+            source_id=source_id, status="failed", error_message=_source_failure(failure),
+            processing_revision=processing_revision,
+        )
     result = get_source_by_id(user_id=user_id, source_id=source_id)
     if not result:
         raise HTTPException(status_code=404, detail="Source not found.")
@@ -1500,9 +1533,9 @@ async def upload_source_endpoint(
             file_hash=hashlib.sha256(content).hexdigest(),
         )
         try:
-            _parse_and_store_upload(user_id, subject_id, src["id"], 1, content, ext, filename)
+            _parse_and_store_upload(user_id, subject_id, src["id"], 1, content, ext, filename, src["updated_at"])
         except Exception as exc:
-            return _finish_source(user_id, src["id"], exc)
+            return _finish_source(user_id, src["id"], exc, processing_revision=src["updated_at"])
         return _finish_source(user_id, src["id"])
 
     async with _INGEST_SLOT:
@@ -1524,9 +1557,12 @@ def paste_source_endpoint(
     )
     try:
         pages = parse_text_source(content=text, file_name=title)
-        _process_and_store_source(user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages)
+        _process_and_store_source(
+            user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages,
+            processing_revision=src["updated_at"],
+        )
     except Exception as exc:
-        return _finish_source(user_id, src["id"], exc)
+        return _finish_source(user_id, src["id"], exc, processing_revision=src["updated_at"])
     return _finish_source(user_id, src["id"])
 
 
@@ -1542,11 +1578,16 @@ def url_source_endpoint(
     src = _reserve_source(user_id, subject_id, placeholder, placeholder, "url", source_url=raw_url)
     try:
         resolved_title, pages = fetch_and_parse_url(url=raw_url, title=(payload.title or "").strip() or None)
-        update_source_title(user_id=user_id, source_id=src["id"], title=resolved_title)
-        _process_and_store_source(user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages)
+        _process_and_store_source(
+            user_id=user_id, subject_id=subject_id, source_id=src["id"], version=1, pages=pages,
+            processing_revision=src["updated_at"], title=resolved_title,
+        )
+    except SourceChangedError:
+        raise
     except Exception as exc:
         # A refused link must not leave a dead row or consume a source slot.
-        delete_source(user_id=user_id, source_id=src["id"])
+        if not delete_source(user_id=user_id, source_id=src["id"], processing_revision=src["updated_at"]):
+            raise SourceChangedError from exc
         raise HTTPException(status_code=400 if isinstance(exc, SourceInputError) else 503, detail=_source_failure(exc)) from exc
     return _finish_source(user_id, src["id"])
 
@@ -1572,6 +1613,18 @@ def get_source_detail_endpoint(
     return src
 
 
+def _reviewed_source(
+    user_id: str, subject_id: str, source_id: str, expected_updated_at: datetime | None,
+    *, include_text: bool = False,
+) -> dict[str, Any]:
+    src = get_source_by_id(user_id=user_id, source_id=source_id, include_raw_content=include_text)
+    if not src or src["subject_id"] != subject_id:
+        raise HTTPException(status_code=404, detail="Source not found.")
+    if expected_updated_at is not None and datetime.fromisoformat(src["updated_at"]) != expected_updated_at:
+        raise SourceChangedError
+    return src
+
+
 @app.put("/subjects/{subject_id}/sources/{source_id}")
 def rename_source_endpoint(
     subject_id: str,
@@ -1579,14 +1632,12 @@ def rename_source_endpoint(
     payload: SourceRenameRequest,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    existing = get_source_by_id(user_id=current_user["id"], source_id=source_id)
-    if not existing or existing["subject_id"] != subject_id:
-        raise HTTPException(status_code=404, detail="Source not found.")
-    updated = update_source_title(
-        user_id=current_user["id"],
-        source_id=source_id,
-        title=payload.title,
-    )
+    user_id = current_user["id"]
+    with source_allocation(user_id, subject_id):
+        current = _reviewed_source(user_id, subject_id, source_id, payload.expected_updated_at)
+        if current["status"] in {"processing", "uploading"}:
+            raise HTTPException(status_code=409, detail="This source is still processing. Please try again shortly.")
+        updated = update_source_title(user_id=user_id, source_id=source_id, title=payload.title)
     if not updated or updated["subject_id"] != subject_id:
         raise HTTPException(status_code=404, detail="Source not found.")
     invalidate_retrieval_map_cache(subject_id)
@@ -1598,11 +1649,12 @@ def delete_source_endpoint(
     subject_id: str,
     source_id: str,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
+    expected_updated_at: AwareDatetime | None = None,
 ):
-    existing = get_source_by_id(user_id=current_user["id"], source_id=source_id)
-    if not existing or existing["subject_id"] != subject_id:
-        raise HTTPException(status_code=404, detail="Source not found.")
-    deleted = delete_source(user_id=current_user["id"], source_id=source_id)
+    user_id = current_user["id"]
+    with source_allocation(user_id, subject_id):
+        _reviewed_source(user_id, subject_id, source_id, expected_updated_at)
+        deleted = delete_source(user_id=user_id, source_id=source_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Source not found.")
     invalidate_retrieval_map_cache(subject_id)
@@ -1611,10 +1663,11 @@ def delete_source_endpoint(
 
 def _source_for_change(
     user_id: str, subject_id: str, source_id: str, count: int | None, *, include_text: bool = False,
+    expected_updated_at: datetime | None = None,
 ) -> dict[str, Any]:
-    src = get_source_by_id(user_id=user_id, source_id=source_id, include_raw_content=include_text)
-    if count is None or not src or src["subject_id"] != subject_id:
+    if count is None:
         raise HTTPException(status_code=404, detail="Source not found.")
+    src = _reviewed_source(user_id, subject_id, source_id, expected_updated_at, include_text=include_text)
     if src["status"] in {"processing", "uploading"}:
         raise HTTPException(status_code=409, detail="This source is still processing. Please try again shortly.")
     if src["status"] == "failed":
@@ -1627,11 +1680,14 @@ def retry_source_endpoint(
     subject_id: str,
     source_id: str,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
+    expected_updated_at: AwareDatetime | None = None,
 ):
     user_id = current_user["id"]
     fail_stale_processing_sources(user_id=user_id, subject_id=subject_id, max_age_minutes=_stale_processing_minutes())
     with source_allocation(user_id, subject_id) as count:
-        src = _source_for_change(user_id, subject_id, source_id, count, include_text=True)
+        src = _source_for_change(
+            user_id, subject_id, source_id, count, include_text=True, expected_updated_at=expected_updated_at,
+        )
         is_url = src["source_type"] == "url" and bool(src.get("source_url"))
         if not is_url and (src["status"] != "failed" or not (src.get("raw_content") or "").strip()):
             raise HTTPException(
@@ -1642,7 +1698,7 @@ def retry_source_endpoint(
             user_id, subject_id, src["file_name"], src["file_hash"],
             source_url=src["source_url"], exclude_source_id=source_id,
         )
-        update_source_status(source_id=source_id, status="processing")
+        revision = update_source_status(source_id=source_id, status="processing")
 
     try:
         if is_url:
@@ -1652,14 +1708,69 @@ def retry_source_endpoint(
             pages = _pages_from_saved_content(src["raw_content"], name)
         _process_and_store_source(
             user_id=user_id, subject_id=subject_id, source_id=source_id,
-            version=src["version"] + int(is_url), pages=pages,
+            version=src["version"] + int(is_url), pages=pages, processing_revision=revision,
         )
     except Exception as exc:
-        return _finish_source(user_id, source_id, exc)
+        return _finish_source(user_id, source_id, exc, processing_revision=revision)
     return _finish_source(user_id, source_id)
 
 
-@app.post("/subjects/{subject_id}/sources/{source_id}/replace")
+@app.put("/subjects/{subject_id}/sources/{source_id}/replace")
+async def replace_reviewed_source(
+    subject_id: str,
+    source_id: str,
+    expected_updated_at: AwareDatetime = Form(...),
+    file: UploadFile = File(...),
+    current_user: dict[str, Any] = Depends(get_current_user_or_404),
+):
+    """Leave the original usable until a complete replacement can be committed."""
+    user_id = current_user["id"]
+    original = await run_in_threadpool(_reviewed_source, user_id, subject_id, source_id, expected_updated_at)
+    if original["status"] in {"processing", "uploading"}:
+        raise HTTPException(status_code=409, detail="This source is still processing. Please try again shortly.")
+    filename = file.filename or original["file_name"]
+    ext = Path(filename).suffix.lower()
+    if ext not in _FILE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=_UNSUPPORTED_FILE)
+    content = await _read_source_upload(file, ext)
+
+    def replace() -> dict[str, Any]:
+        file_hash = hashlib.sha256(content).hexdigest()
+        with _INGEST_LOCK:
+            try:
+                # Parsing and embedding can be slow. The notebook stays writable.
+                pages = _parse_uploaded_pages(content, ext, filename)
+                chunks, embeddings = _prepare_index(pages)
+                # Check the revision again after this work. All user changes to
+                # sources take the same notebook lock before publishing.
+                with source_allocation(user_id, subject_id) as count:
+                    src = _source_for_change(
+                        user_id, subject_id, source_id, count, expected_updated_at=expected_updated_at,
+                    )
+                    _check_unique_source(user_id, subject_id, filename, file_hash, exclude_source_id=source_id)
+                    _publish_source(
+                        user_id, subject_id, source_id, src["version"] + 1, pages, chunks, embeddings,
+                        file_name=filename, file_hash=file_hash, source_type=_upload_source_type(ext),
+                        title=filename if src["title"] == src["file_name"] else None,
+                    )
+                    result = _finish_source(user_id, source_id)
+            except (HTTPException, SourceChangedError):
+                raise
+            except SourceInputError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                logger.error("Source replacement failed (%s)", type(exc).__name__)
+                raise HTTPException(status_code=503, detail="Could not replace this source. Please try again.") from exc
+        invalidate_retrieval_map_cache(subject_id)
+        return result
+
+    async with _INGEST_SLOT:
+        return await run_in_threadpool(replace)
+
+
+# The earlier import API creates a failed file row on an unreadable upload.
+# Use a distinct method above so older servers cannot silently ignore the guard.
+@app.post("/subjects/{subject_id}/sources/{source_id}/replace", deprecated=True)
 async def replace_source_endpoint(
     subject_id: str,
     source_id: str,
@@ -1683,7 +1794,7 @@ async def replace_source_endpoint(
                 _check_unique_source(user_id, subject_id, filename, file_hash, exclude_source_id=source_id)
             # A replacement, even an unreadable one, must never retry a previous
             # URL or expose text and passages belonging to the old file.
-            update_source_status(
+            revision = update_source_status(
                 source_id=source_id, status="processing" if supported else "failed",
                 error_message=None if supported else _UNSUPPORTED_FILE,
                 source_type=_upload_source_type(ext) if supported else "doc",
@@ -1693,9 +1804,11 @@ async def replace_source_endpoint(
         invalidate_retrieval_map_cache(subject_id)
         if supported:
             try:
-                _parse_and_store_upload(user_id, subject_id, source_id, src["version"] + 1, content, ext, filename)
+                _parse_and_store_upload(
+                    user_id, subject_id, source_id, src["version"] + 1, content, ext, filename, revision,
+                )
             except Exception as exc:
-                return _finish_source(user_id, source_id, exc)
+                return _finish_source(user_id, source_id, exc, processing_revision=revision)
         return _finish_source(user_id, source_id)
 
     async with _INGEST_SLOT:
