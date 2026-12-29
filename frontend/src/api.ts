@@ -29,6 +29,15 @@ export class ApiError extends Error {
   }
 }
 
+export class NoteConflict extends ApiError {
+  constructor(public readonly current: Note | null) {
+    super(current ? 409 : 404, current
+      ? 'This note has changed since you opened it.'
+      : 'This note was deleted.');
+    this.name = 'NoteConflict';
+  }
+}
+
 export const getToken = (): string | null => {
   if (volatileToken !== undefined) return volatileToken;
   try {
@@ -185,7 +194,8 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     // Allow for an idle API host to start. Session dialogs need a retry path
     // without interrupting long document uploads or generated answers.
     const bounded = !options.method || options.method === 'GET' || !needsSession
-      || endpoint.startsWith('/subjects/sample') || /\/conversations(?:\/[^/]+)?$/.test(endpoint);
+      || (options.method === 'DELETE' && /^\/subjects\/[^/?]+(?:\?.*)?$/.test(endpoint))
+      || endpoint.startsWith('/subjects/sample') || /\/(?:conversations|notes)(?:\/[^/?]+)?(?:\?.*)?$/.test(endpoint);
     const signal = options.signal ?? (bounded ? AbortSignal.timeout?.(90_000) : undefined);
     return fetch(url, { ...options, headers, signal });
   };
@@ -214,11 +224,21 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
 
   if (!res.ok) {
     let errorDetail = `Request failed (${res.status})`;
+    let currentNote: Note | undefined;
     try {
       const errJson = await res.json();
       errorDetail = apiErrorMessage(errJson?.detail, errorDetail);
+      currentNote = errJson?.current_note;
     } catch {
       // ignore
+    }
+    if (options.method === 'PUT' || options.method === 'DELETE') {
+      const note = endpoint.match(/^\/subjects\/([^/]+)\/notes\/([^/?]+)(?:\?.*)?$/);
+      if (note && res.status === 404) throw new NoteConflict(null);
+      if (note && res.status === 409 && currentNote
+        && currentNote.subject_id === note[1] && currentNote.id === note[2]) {
+        throw new NoteConflict(currentNote);
+      }
     }
     throw new ApiError(res.status, errorDetail);
   }
@@ -389,8 +409,11 @@ export const api = {
     }
   },
 
-  async createSampleSubject(replaceId?: string): Promise<Subject> {
-    const query = replaceId ? `?replace_subject_id=${encodeURIComponent(replaceId)}` : '';
+  async createSampleSubject(replaceId?: string, expectedUpdatedAt?: string): Promise<Subject> {
+    const params = new URLSearchParams();
+    if (replaceId) params.set('replace_subject_id', replaceId);
+    if (replaceId && expectedUpdatedAt) params.set('expected_updated_at', expectedUpdatedAt);
+    const query = params.size ? '?' + params : '';
     return apiFetch<Subject>(`/subjects/sample${query}`, {
       method: 'POST',
     });
@@ -416,8 +439,9 @@ export const api = {
     });
   },
 
-  async deleteSubject(id: string): Promise<void> {
-    await apiFetch(`/subjects/${id}`, { method: 'DELETE' });
+  async deleteSubject(id: string, expectedUpdatedAt?: string): Promise<void> {
+    const query = expectedUpdatedAt ? '?expected_updated_at=' + encodeURIComponent(expectedUpdatedAt) : '';
+    await apiFetch(`/subjects/${id}${query}`, { method: 'DELETE' });
   },
 
   async archiveSubject(id: string): Promise<Subject> {
@@ -577,9 +601,11 @@ export const api = {
   },
 
   // Notes
-  async getNotes(subjectId: string, search?: string): Promise<Note[]> {
-    const params = search ? `?search=${encodeURIComponent(search)}` : '';
-    return apiFetch<Note[]>(`/subjects/${subjectId}/notes${params}`);
+  async getNotes(subjectId: string, search?: string, pendingRequestId?: string): Promise<Note[]> {
+    const params = new URLSearchParams();
+    if (search) params.set('search', search);
+    if (pendingRequestId) params.set('pending_request_id', pendingRequestId);
+    return apiFetch<Note[]>(`/subjects/${subjectId}/notes${params.size ? '?' + params : ''}`);
   },
 
   async createNote(
@@ -601,7 +627,7 @@ export const api = {
   async updateNote(
     subjectId: string,
     noteId: string,
-    data: { title?: string; content?: string }
+    data: { title?: string; content?: string; expected_updated_at: string }
   ): Promise<Note> {
     const body = JSON.stringify(data);
     return apiFetch<Note>(`/subjects/${subjectId}/notes/${noteId}`, {
@@ -609,8 +635,9 @@ export const api = {
     });
   },
 
-  async deleteNote(subjectId: string, noteId: string): Promise<void> {
-    await apiFetch(`/subjects/${subjectId}/notes/${noteId}`, { method: 'DELETE' });
+  async deleteNote(subjectId: string, noteId: string, expectedUpdatedAt: string): Promise<void> {
+    const params = new URLSearchParams({ expected_updated_at: expectedUpdatedAt });
+    await apiFetch(`/subjects/${subjectId}/notes/${noteId}?${params}`, { method: 'DELETE' });
   },
 
   // Passages & Ask

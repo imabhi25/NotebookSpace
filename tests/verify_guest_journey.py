@@ -76,6 +76,16 @@ def check_recovery(page: Page, sample_id: str) -> None:
     expect(page.get_by_test_id("answer-view")).to_be_visible()
     assert token == page.evaluate("localStorage.getItem('notebook_auth_token')")
 
+    # Leave a deletion confirmation and a sample menu open in other tabs.
+    delete_tab = page.context.new_page()
+    reset_tab = page.context.new_page()
+    errors = []
+    for tab in (delete_tab, reset_tab):
+        tab.on("pageerror", lambda error: errors.append(str(error)))
+        tab.goto(FRONTEND_URL)
+        tab.get_by_role("button", name=re.compile("^Options for ")).first.click()
+    delete_tab.get_by_role("menuitem", name="Delete…").click()
+
     # Lose a response *after* the real server has committed the note.
     committed = []
 
@@ -102,6 +112,24 @@ def check_recovery(page: Page, sample_id: str) -> None:
     page.reload()
     expect(page.get_by_text("Retry exercise", exact=True)).to_have_count(1)
 
+    # Neither stale tab may delete the newly committed work.
+    with expect_write(delete_tab, f"/subjects/{sample_id}", "DELETE") as stale_delete:
+        delete_tab.get_by_test_id("confirm-delete-subject-btn").click()
+    assert stale_delete.value.status == 409
+    expect(delete_tab.get_by_role("alert")).to_contain_text("Nothing was deleted")
+    button(delete_tab, "Review notebook").click()
+    expect(delete_tab.get_by_text("Retry exercise", exact=True)).to_be_visible()
+    delete_tab.close()
+    reset_tab.once("dialog", lambda dialog: dialog.accept())
+    with expect_write(reset_tab, "/subjects/sample") as stale_reset:
+        reset_tab.get_by_test_id(f"reset-sample-{sample_id}").click()
+    assert stale_reset.value.status == 409
+    expect(reset_tab.get_by_role("alert")).to_contain_text("sample changed")
+    expect(button(reset_tab, "Try again")).to_have_count(0)
+    reset_tab.close()
+    assert not errors, errors
+    print("Stale delete and reset preserved the newer note.")
+
     # Replace the seeded notebook without a destructive client-side delete.
     button(page, "Back to notebooks").click()
     page.get_by_role("button", name=re.compile("^Options for ")).first.click()
@@ -109,6 +137,7 @@ def check_recovery(page: Page, sample_id: str) -> None:
     with expect_write(page, "/subjects/sample") as reset:
         page.get_by_test_id(f"reset-sample-{sample_id}").click()
     assert parse_qs(urlsplit(reset.value.url).query)["replace_subject_id"] == [sample_id]
+    assert "expected_updated_at" in parse_qs(urlsplit(reset.value.url).query)
     assert reset.value.ok and reset.value.json()["id"] != sample_id
     expect(page.get_by_test_id("conflict-view")).to_contain_text("5 percent per day")
     expect(page.get_by_text("Retry exercise", exact=True)).to_have_count(0)
@@ -166,12 +195,16 @@ def check_edits(page: Page) -> None:
 
 
 def check_offline_note(page: Page) -> None:
-    """Back must not discard an edit, and a local export must still work."""
+    """Recover after Back and reload, even if the final keepalive request fails."""
     workspace_url = page.url
     text = "Keep my draft while the API is offline."
-    page.route("**/subjects/*/notes", lambda route: (
-        route.abort("failed") if route.request.method == "POST" else route.continue_()
-    ))
+    # Chromium can outlive page.route for an unload keepalive. Fail the
+    # request in this document only, restoring real fetch on reload.
+    page.evaluate("""() => {
+        const send = window.fetch;
+        window.fetch = (url, opts) => opts?.method === "POST" && String(url).endsWith("/notes")
+            ? Promise.reject(new TypeError("Offline test")) : send(url, opts);
+    }""")
     page.get_by_test_id("new-note-btn").click()
     page.get_by_role("textbox", name="Note title").fill("Offline lab plan")
     body = page.get_by_role("textbox", name="Note body")
@@ -187,14 +220,61 @@ def check_offline_note(page: Page) -> None:
     assert download.suggested_filename.endswith(".md")
     markdown = download.path().read_text(encoding="utf-8")
     assert "Offline lab plan" in markdown and text in markdown
-    page.unroute("**/subjects/*/notes")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.reload()
+    expect(page.get_by_role("alert")).to_contain_text("Recovered an unsaved draft")
+    expect(body).to_have_text(text)
+    expect(page.get_by_label("Note title")).to_have_value("Offline lab plan")
     with expect_write(page, "/notes") as saved:
         button(page, "Retry save").click()
     assert saved.value.ok
+    note = saved.value.json()
     button(page, "Notes").click()
     page.reload()
     expect(page.get_by_text(text, exact=True)).to_have_count(1)
-    print("Browser Back, offline Markdown export and note recovery passed.")
+    assert not page.evaluate("text => Object.values(sessionStorage).some(v => v.includes(text))", text)
+    print("Browser Back, offline Markdown export, reload and note recovery passed.")
+    check_note_conflict(page, note)
+
+
+def check_note_conflict(page: Page, note: dict) -> None:
+    """A second editor cannot silently replace edits from the first tab."""
+    peer = page.context.new_page()
+    errors = []
+    peer.on("pageerror", lambda error: errors.append(str(error)))
+    peer.goto(page.url)
+    path = "/notes/" + note["id"]
+    earlier = "Monday, 10 AM"
+    later = "Monday, 2 PM"
+    for tab in (page, peer):
+        tab.get_by_text(note["title"], exact=True).click()
+        expect(tab.get_by_role("textbox", name="Note body")).to_be_visible()
+    with expect_write(page, path, "PUT") as first:
+        page.get_by_role("textbox", name="Note body").fill(earlier)
+    assert first.value.ok
+    body = peer.get_by_role("textbox", name="Note body")
+    with expect_write(peer, path, "PUT") as second:
+        body.fill(later)
+    assert second.value.status == 409
+    expect(peer.get_by_role("alert")).to_contain_text("changed since")
+    peer.once("dialog", lambda dialog: dialog.accept())
+    peer.reload()
+    expect(body).to_have_text(later)
+    expect(button(peer, "Use saved version")).to_be_visible()
+    snapshot(peer, "guest_note_conflict")
+    with expect_write(peer, "/notes") as copied:
+        button(peer, "Save as copy").click()
+    assert copied.value.ok and copied.value.json()["id"] != note["id"]
+    button(peer, "Notes").click()
+    peer.reload()
+    for text in (earlier, later):
+        expect(peer.get_by_text(text, exact=True)).to_have_count(1)
+    peer.close()
+    assert not errors, errors
+    button(page, "Notes").click()
+    page.reload()
+    expect(page.get_by_text(note["title"] + " (copy)", exact=True)).to_be_visible()
+    print("Two-tab note conflict, reload and separate copy passed.")
 
 
 def check_history_recovery(page: Page) -> None:

@@ -130,7 +130,11 @@ def subject_creation(user_id: str | UUID) -> Iterator[int]:
 
 def _touch_subject(cur, subject_id: str | UUID) -> None:
     """Keep the library's Recent order in the same transaction as the actual edit."""
-    cur.execute("UPDATE subjects SET updated_at = clock_timestamp() WHERE id = %s", (str(subject_id),))
+    cur.execute(
+        """UPDATE subjects SET updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+           WHERE id = %s""",
+        (str(subject_id),),
+    )
 
 
 def create_subject(
@@ -317,7 +321,7 @@ def update_subject(
                         description = %s,
                         is_archived = %s,
                         settings = %s::jsonb,
-                        updated_at = CURRENT_TIMESTAMP
+                        updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
                     WHERE id = %s AND user_id = %s;
                     """,
                     (
@@ -369,13 +373,16 @@ def delete_subject(
     user_id: str | UUID,
     subject_id: str | UUID,
     db_url: str | None = None,
+    *,
+    expected_updated_at: datetime | None = None,
 ) -> bool:
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM subjects WHERE id = %s AND user_id = %s;",
-                    (str(subject_id), str(user_id)),
+                    """DELETE FROM subjects WHERE id = %s AND user_id = %s
+                       AND (%s::timestamptz IS NULL OR updated_at = %s)""",
+                    (str(subject_id), str(user_id), expected_updated_at, expected_updated_at),
                 )
                 return cur.rowcount > 0
 
@@ -957,7 +964,9 @@ def search_scoped(
                       AND s.subject_id = %s
                       AND s.id = ANY(%s::uuid[])
                       AND s.status = 'ready'
-                    ORDER BY c.page_number ASC, c.chunk_index ASC
+                      AND c.subject_id = s.subject_id AND c.user_id = sub.user_id
+                      AND c.embedding IS NOT NULL
+                    ORDER BY c.page_number ASC, c.chunk_index ASC, c.id
                     LIMIT %s;
                     """,
                     (
@@ -993,7 +1002,9 @@ def search_scoped(
                     else:
                         results_by_id[c_id]["matched_source"] = True
 
-            # 1. Semantic vector search (fetch up to max(k * 2, 8) candidates)
+            # Rank the selected rows by their computed score in both searches.
+            # A global HNSW distance scan can exhaust its candidate list on
+            # other notebooks or unchecked sources before applying the filters.
             cur.execute(
                 """
                 SELECT 
@@ -1014,7 +1025,9 @@ def search_scoped(
                   AND s.subject_id = %s
                   AND s.id = ANY(%s::uuid[])
                   AND s.status = 'ready'
-                ORDER BY c.embedding <=> %s::vector
+                  AND c.subject_id = s.subject_id AND c.user_id = sub.user_id
+                  AND c.embedding IS NOT NULL
+                ORDER BY similarity_score DESC, c.id
                 LIMIT %s;
                 """,
                 (
@@ -1022,7 +1035,6 @@ def search_scoped(
                     str(user_id),
                     str(subject_id),
                     selected_ids_str,
-                    query_vector,
                     max(k * 2, 8),
                 ),
             )
@@ -1072,11 +1084,13 @@ def search_scoped(
                     JOIN sources s ON c.source_id = s.id
                     JOIN subjects sub ON s.subject_id = sub.id
                     WHERE sub.user_id = %s
-                    AND s.subject_id = %s
-                    AND s.id = ANY(%s::uuid[])
-                    AND s.status = 'ready'
-                    AND (c.chunk_text ILIKE ANY(%s))
-                    ORDER BY c.embedding <=> %s::vector
+                      AND s.subject_id = %s
+                      AND s.id = ANY(%s::uuid[])
+                      AND s.status = 'ready'
+                      AND c.subject_id = s.subject_id AND c.user_id = sub.user_id
+                      AND c.embedding IS NOT NULL
+                      AND (c.chunk_text ILIKE ANY(%s))
+                    ORDER BY similarity_score DESC, c.id
                     LIMIT %s;
                     """,
                     (
@@ -1085,7 +1099,6 @@ def search_scoped(
                         str(subject_id),
                         selected_ids_str,
                         like_patterns,
-                        query_vector,
                         k * 2,
                     ),
                 )
@@ -1610,6 +1623,33 @@ class NoteRemovedError(Exception):
     """A replayed note creation raced a delete."""
 
 
+class NoteConflictError(Exception):
+    """The editor is based on an older revision of this user's note."""
+
+    def __init__(self, current_note: dict[str, Any]):
+        super().__init__("Note changed")
+        self.current_note = current_note
+
+
+def _note_from_row(row: Sequence[Any]) -> dict[str, Any]:
+    return {
+        "id": str(row[0]),
+        "subject_id": str(row[1]),
+        "user_id": str(row[2]),
+        "title": row[3],
+        "content": row[4],
+        "is_saved_answer": row[5],
+        "citations": row[6] if isinstance(row[6], list) else json.loads(row[6]),
+        "created_at": row[7].isoformat(),
+        "updated_at": row[8].isoformat(),
+    }
+
+
+def note_id_for_request(subject_id: str | UUID, request_id: UUID) -> UUID:
+    """A replay belongs to exactly one note in the requesting notebook."""
+    return uuid5(UUID(str(subject_id)), f"note:{request_id}")
+
+
 def create_note(
     user_id: str | UUID,
     subject_id: str | UUID,
@@ -1622,7 +1662,7 @@ def create_note(
 ) -> dict[str, Any]:
     # Replaying a POST after a lost response must not duplicate the draft or
     # overwrite subsequent edits. Scope the idempotency key to this notebook.
-    note_id = uuid5(UUID(str(subject_id)), f"note:{request_id}") if request_id else uuid4()
+    note_id = note_id_for_request(subject_id, request_id) if request_id else uuid4()
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
@@ -1657,17 +1697,7 @@ def create_note(
                     row = cur.fetchone()
                     if not row:
                         raise NoteRemovedError
-                return {
-                    "id": str(row[0]),
-                    "subject_id": str(row[1]),
-                    "user_id": str(row[2]),
-                    "title": row[3],
-                    "content": row[4],
-                    "is_saved_answer": row[5],
-                    "citations": row[6] if isinstance(row[6], list) else json.loads(row[6]),
-                    "created_at": row[7].isoformat(),
-                    "updated_at": row[8].isoformat(),
-                }
+                return _note_from_row(row)
 
 
 def get_notes_for_subject(
@@ -1693,20 +1723,7 @@ def get_notes_for_subject(
             cur.execute(query, tuple(params))
             rows = cur.fetchall()
 
-            return [
-                {
-                    "id": str(r[0]),
-                    "subject_id": str(r[1]),
-                    "user_id": str(r[2]),
-                    "title": r[3],
-                    "content": r[4],
-                    "is_saved_answer": r[5],
-                    "citations": r[6] if isinstance(r[6], list) else json.loads(r[6]),
-                    "created_at": r[7].isoformat(),
-                    "updated_at": r[8].isoformat(),
-                }
-                for r in rows
-            ]
+            return [_note_from_row(row) for row in rows]
 
 
 def get_note_by_id(
@@ -1725,19 +1742,20 @@ def get_note_by_id(
                 (str(note_id), str(user_id)),
             )
             row = cur.fetchone()
-            if not row:
-                return None
-            return {
-                "id": str(row[0]),
-                "subject_id": str(row[1]),
-                "user_id": str(row[2]),
-                "title": row[3],
-                "content": row[4],
-                "is_saved_answer": row[5],
-                "citations": row[6] if isinstance(row[6], list) else json.loads(row[6]),
-                "created_at": row[7].isoformat(),
-                "updated_at": row[8].isoformat(),
-            }
+            return _note_from_row(row) if row else None
+
+
+def _lock_note(cur, user_id: str | UUID, subject_id: str | UUID, note_id: str | UUID):
+    # Check ownership and lock the exact version in the same transaction as
+    # the mutation. Two tabs with one revision cannot both pass this check.
+    cur.execute(
+        """
+        SELECT id, subject_id, user_id, title, content, is_saved_answer, citations, created_at, updated_at
+        FROM notes WHERE id = %s AND user_id = %s AND subject_id = %s FOR UPDATE
+        """,
+        (str(note_id), str(user_id), str(subject_id)),
+    )
+    return cur.fetchone()
 
 
 def update_note(
@@ -1746,50 +1764,54 @@ def update_note(
     title: str | None = None,
     content: str | None = None,
     db_url: str | None = None,
+    *,
+    subject_id: str | UUID,
+    expected_updated_at: datetime | None = None,
 ) -> dict[str, Any] | None:
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    UPDATE notes
-                    SET title = COALESCE(%s, title), content = COALESCE(%s, content), updated_at = clock_timestamp()
-                    WHERE id = %s AND user_id = %s
-                    RETURNING id, subject_id, user_id, title, content, is_saved_answer, citations, created_at, updated_at;
-                    """,
-                    (title.strip() if title is not None else None, content.strip() if content is not None else None,
-                     str(note_id), str(user_id)),
-                )
-                row = cur.fetchone()
+                row = _lock_note(cur, user_id, subject_id, note_id)
                 if not row:
                     return None
+                title = title.strip() if title is not None else row[3]
+                content = content.strip() if content is not None else row[4]
+                # Acknowledging a lost response must not create a new revision
+                # or move the notebook up in Recent a second time.
+                if title == row[3] and content == row[4]:
+                    return _note_from_row(row)
+                if expected_updated_at is not None and expected_updated_at != row[8]:
+                    raise NoteConflictError(_note_from_row(row))
+                cur.execute(
+                    """
+                    UPDATE notes SET title = %s, content = %s,
+                        updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+                    WHERE id = %s
+                    RETURNING id, subject_id, user_id, title, content, is_saved_answer, citations, created_at, updated_at
+                    """,
+                    (title, content, row[0]),
+                )
+                updated = cur.fetchone()
                 _touch_subject(cur, row[1])
-                return {
-                    "id": str(row[0]),
-                    "subject_id": str(row[1]),
-                    "user_id": str(row[2]),
-                    "title": row[3],
-                    "content": row[4],
-                    "is_saved_answer": row[5],
-                    "citations": row[6] if isinstance(row[6], list) else json.loads(row[6]),
-                    "created_at": row[7].isoformat(),
-                    "updated_at": row[8].isoformat(),
-                }
+                return _note_from_row(updated)
 
 
 def delete_note(
     user_id: str | UUID,
     note_id: str | UUID,
     db_url: str | None = None,
+    *,
+    subject_id: str | UUID,
+    expected_updated_at: datetime | None = None,
 ) -> bool:
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM notes WHERE id = %s AND user_id = %s RETURNING subject_id;",
-                    (str(note_id), str(user_id)),
-                )
-                row = cur.fetchone()
-                if row:
-                    _touch_subject(cur, row[0])
-                return bool(row)
+                row = _lock_note(cur, user_id, subject_id, note_id)
+                if not row:
+                    return False
+                if expected_updated_at is not None and expected_updated_at != row[8]:
+                    raise NoteConflictError(_note_from_row(row))
+                cur.execute("DELETE FROM notes WHERE id = %s", (row[0],))
+                _touch_subject(cur, row[1])
+                return True

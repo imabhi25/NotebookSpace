@@ -3,7 +3,6 @@ import io
 import pytest
 from pathlib import Path
 from reportlab.pdfgen import canvas
-from db.store import delete_document
 from evaluation.run_retrieval_eval import evaluate_retrieval, is_source_match
 from ingestion.pipeline import ingest_pdf
 
@@ -75,10 +74,10 @@ def test_source_matching_helper():
     assert not is_source_match("other.pdf", 1, "syllabus.pdf", 1)
 
 
+@pytest.mark.usefixtures("isolated_demo_corpus")
 def test_evaluation_run_with_seeded_data(tmp_path: Path):
     """Test evaluate_retrieval on temporary test data and verify metrics reporting."""
     file_name = "eval_test_syllabus.pdf"
-    delete_document(file_name)
 
     buffer = io.BytesIO()
     c = canvas.Canvas(buffer)
@@ -124,5 +123,3 @@ def test_evaluation_run_with_seeded_data(tmp_path: Path):
     assert report["recall_at_3"] == 1.0
     assert report["recall_at_5"] == 1.0
     assert len(report["misses"]) == 0
-
-    delete_document(file_name)

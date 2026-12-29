@@ -134,6 +134,62 @@ def test_recent_notebooks_follow_real_edits_but_not_a_replayed_save(nb):
     check_write("DELETE", conversation)
 
 
+def test_delete_confirmation_only_removes_the_notebook_revision_that_was_reviewed(nb):
+    h = nb["h"]
+    path = f"/subjects/{nb['sid']}"
+    original = client.get(path, headers=h).json()
+    note = client.post(path + "/notes", headers=h, json={"title": "Other tab", "content": "New work"}).json()
+    stale = {"expected_updated_at": original["updated_at"]}
+    assert client.delete(path, headers=h, params=stale).status_code == 409
+    assert client.delete(path, headers=h, params={"expected_updated_at": "invalid"}).status_code == 422
+    assert note in client.get(path + "/notes", headers=h).json()
+    updated = client.get(path, headers=h).json()
+    revision = {"expected_updated_at": updated["updated_at"]}
+    assert client.delete(path, headers=h, params=revision).status_code == 200
+    assert client.delete(path, headers=h, params=revision).status_code == 404
+    assert client.get(f"/subjects/{nb['other_sid']}", headers=h).status_code == 200
+
+
+def test_nearer_unselected_chunks_cannot_crowd_out_public_or_selected_passages(nb, monkeypatch):
+    """Exercise pgvector with many closer matches that neither search may return."""
+    from db import retrieval
+    from db.connection import transaction
+    from db.notebook_store import search_scoped
+
+    vector = [1.0] + [0.0] * 383
+    monkeypatch.setattr(retrieval, "embed_text", lambda _: vector)
+    monkeypatch.setattr("ingestion.embedder.embed_text", lambda _: vector)
+    with transaction() as conn, conn.transaction(force_rollback=True):
+        # Make the approximate plan attractive even in a small test database.
+        # Its first few neighbors are all outside both eligible sets.
+        conn.execute("SET LOCAL jit = off")
+        conn.execute("SET LOCAL enable_sort = off")
+        conn.execute("SET LOCAL enable_seqscan = off")
+        conn.execute("SET LOCAL hnsw.ef_search = 3")
+        conn.execute("SET LOCAL hnsw.iterative_scan = off")
+        user = conn.execute("SELECT user_id FROM subjects WHERE id = %s", (nb["sid"],)).fetchone()[0]
+        other = conn.execute(
+            """INSERT INTO sources (user_id, subject_id, title, file_name, source_type)
+               VALUES (%s, %s, 'Omitted', 'omitted.txt', 'txt') RETURNING id""", (user, nb["sid"]),
+        ).fetchone()[0]
+        conn.execute(
+            """INSERT INTO chunks (user_id, subject_id, source_id, file_name, page_number, chunk_index, chunk_text, embedding)
+               SELECT %s, %s, %s, 'omitted.txt', 1, i, 'Omitted',
+                      (ARRAY[1::real, (i * 0.00001)::real] || array_fill(0::real, ARRAY[382]))::vector
+               FROM generate_series(1, 100) AS i""", (user, nb["sid"], other),
+        )
+        name = f"shared-{uuid.uuid4()}.pdf"
+        doc = conn.execute("INSERT INTO documents (file_name) VALUES (%s) RETURNING id", (name,)).fetchone()[0]
+        conn.execute(
+            """INSERT INTO chunks (document_id, file_name, page_number, chunk_index, chunk_text, embedding)
+               VALUES (%s, %s, 1, 0, 'Public', %s::vector)""", (doc, name, [1.0, 0.02] + [0.0] * 382),
+        )
+        shared = retrieval.search("unrelated", k=1)
+        selected = search_scoped("unrelated", user, nb["sid"], [nb["src"]], k=1)
+        assert [hit["file_name"] for hit in shared] == [name]
+        assert [hit["source_id"] for hit in selected] == [nb["src"]]
+
+
 def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
     url = f"/subjects/{nb['sid']}/notes"
     data = {"request_id": str(uuid.uuid4()), "title": "Same title", "content": "First"}
@@ -148,6 +204,79 @@ def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
     assert other["id"] != note_id and other["content"] == "First"
     data["request_id"] = str(uuid.uuid4())
     assert client.post(url, headers=nb["h"], json=data).json()["id"] != note_id
+
+
+def test_only_the_matching_note_acknowledges_a_pending_create_after_reload(nb):
+    path = f"/subjects/{nb['sid']}/notes"
+    data = {"title": "Same title", "content": "", "request_id": str(uuid.uuid4())}
+    pending = {"pending_request_id": data["request_id"]}
+    saved = client.post(path, headers=nb["h"], json=data).json()
+    client.post(path, headers=nb["h"], json={**data, "request_id": str(uuid.uuid4())})
+    rows = client.get(path, headers=nb["h"], params=pending).json()
+    assert [n for n in rows if "request_id" in n] == [{**saved, "request_id": data["request_id"]}]
+    assert not any("request_id" in n for n in client.get(path, headers=nb["h"]).json())
+    assert client.get(f"/subjects/{nb['other_sid']}/notes", headers=nb["h"], params=pending).json() == []
+
+
+def test_stale_note_writes_cannot_overwrite_or_delete_newer_edits(nb):
+    h = nb["h"]
+    path = f"/subjects/{nb['sid']}/notes/{nb['note']}"
+    original = client.get(path, headers=h).json()
+    version = {"expected_updated_at": original["updated_at"]}
+    changes = {**version, "content": "First tab"}
+    saved = client.put(path, json=changes, headers=h).json()
+    assert saved["updated_at"] > original["updated_at"]
+    # A retry after the response was lost must acknowledge the committed
+    # change without advancing the version again.
+    assert client.put(path, json=changes, headers=h).json() == saved
+    for stale in (
+        client.put(path, json={**version, "content": "Second tab"}, headers=h),
+        client.delete(path, params=version, headers=h),
+    ):
+        assert stale.status_code == 409
+        assert stale.json()["current_note"] == saved
+    assert client.get(path, headers=h).json() == saved
+    current = {"expected_updated_at": saved["updated_at"].replace("+00:00", "Z")}
+    assert client.delete(path, params=current, headers=h).status_code == 200
+    assert client.put(path, json=changes, headers=h).status_code == 404
+    assert client.delete(path, params=current, headers=h).status_code == 404
+
+
+def test_note_conflicts_are_scoped_and_require_a_valid_timestamp(nb):
+    path = f"/subjects/{nb['sid']}/notes/{nb['note']}"
+    other_path = f"/subjects/{nb['other_sid']}/notes/{nb['note']}"
+    for url, stamp, expected in (
+        (other_path, "2026-01-01T00:00:00Z", 404),
+        (path, "2026-01-01T00:00:00", 422),
+        (path, "invalid", 422),
+    ):
+        version = {"expected_updated_at": stamp}
+        for result in (
+            client.put(url, headers=nb["h"], json={**version, "title": "Unrelated"}),
+            client.delete(url, headers=nb["h"], params=version),
+        ):
+            assert result.status_code == expected
+            assert "current_note" not in result.json()
+    assert client.get(path, headers=nb["h"]).json()["title"] == "SYNTHETIC note"
+
+
+def test_concurrent_note_updates_accept_exactly_one_writer(nb):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = f"/subjects/{nb['sid']}/notes/{nb['note']}"
+    stamp = client.get(path, headers=nb["h"]).json()["updated_at"]
+    start = Barrier(2)
+
+    def write(text):
+        start.wait(timeout=10)
+        return client.put(path, headers=nb["h"], json={"expected_updated_at": stamp, "content": text})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(write, ["Concurrent A", "Concurrent B"]))
+    winner, loser = sorted(results, key=lambda response: response.status_code)
+    assert (winner.status_code, loser.status_code) == (200, 409)
+    assert loser.json()["current_note"] == winner.json() == client.get(path, headers=nb["h"]).json()
 
 
 def test_autosave_allows_title_only_notes_and_clearing_the_body(nb):

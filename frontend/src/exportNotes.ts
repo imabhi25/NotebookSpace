@@ -54,6 +54,7 @@ interface OpenNote {
   title: string;
   html: string;
   dirty: boolean;
+  conflict?: Error;
 }
 
 /** An offline export must include the local edit, even during a failed save. */
@@ -62,11 +63,13 @@ export function notebookMarkdown(
 ): string {
   const parts = ['# ' + name];
   const sections = notes.map((note) => {
-    if (draft?.dirty && draft.note?.id === note.id) return draftSection(draft);
+    if (draft?.dirty && !draft.conflict && draft.note?.id === note.id) return draftSection(draft);
     const content = looksLikeHtml(note.content) ? richTextMarkdown(note.content) : note.content;
     return '### ' + (note.title || 'Untitled note') + '\n\n' + content;
   });
-  if (draft?.dirty && !draft.note && (draft.html.trim() || (draft.title.trim() && draft.title.trim() !== 'New Note'))) {
+  if (draft?.conflict) {
+    sections.unshift(draftSection({ ...draft, title: (draft.title.trim() || 'New Note') + ' (local draft)' }));
+  } else if (draft?.dirty && !draft.note && (draft.html.trim() || (draft.title.trim() && draft.title.trim() !== 'New Note'))) {
     sections.unshift(draftSection(draft));
   }
   if (sections.length) parts.push('## Notes', ...sections);

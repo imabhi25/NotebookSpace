@@ -29,7 +29,9 @@ def search(
     # 1. Embed query
     query_vector = embed_text(question)
 
-    # 2. Query pgvector for cosine similarity
+    # Order the eligible documents by their computed score. A direct ORDER BY
+    # embedding <=> query can choose the global HNSW index, which filters out
+    # private rows only after it has already spent its candidate budget.
     with get_connection(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -45,10 +47,11 @@ def search(
                 JOIN documents d ON c.document_id = d.id
                 WHERE c.user_id IS NULL
                   AND c.source_id IS NULL
-                ORDER BY c.embedding <=> %s::vector
+                  AND c.embedding IS NOT NULL
+                ORDER BY similarity_score DESC, c.id
                 LIMIT %s;
                 """,
-                (query_vector, query_vector, k),
+                (query_vector, k),
             )
             rows = cur.fetchall()
 

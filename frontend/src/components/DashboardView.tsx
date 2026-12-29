@@ -1,5 +1,5 @@
 import { cancelPrefetch, schedulePrefetch } from '../prefetch';
-import { hasTemporarySession } from '../api';
+import { ApiError, hasTemporarySession } from '../api';
 import { BackendStatus } from './BackendStatus';
 import { useModalFocus } from '../useModalFocus';
 import { ReferenceIcon } from './ReferenceIcon';
@@ -23,8 +23,8 @@ export interface DashboardViewProps {
   onUpdateSubject: (subjectId: string, data: { name?: string; course_code?: string; description?: string }) => Promise<void>;
   onArchiveSubject: (subjectId: string) => Promise<void>;
   onRestoreSubject: (subjectId: string) => Promise<void>;
-  onDeleteSubject: (subjectId: string) => Promise<void>;
-  onCreateSampleSubject?: (replaceId?: string) => Promise<void>;
+  onDeleteSubject: (subjectId: string, expectedUpdatedAt: string) => Promise<void>;
+  onCreateSampleSubject?: (replace?: Pick<Subject, 'id' | 'updated_at'>) => Promise<void>;
   onResetWorkspace?: () => Promise<void>;
   isMobileSidebarOpen?: boolean;
   onSetMobileSidebarOpen?: (open: boolean) => void;
@@ -139,8 +139,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const createModalRef = useModalFocus(isCreateOpen, () => setIsCreateOpen(false));
   const [editingSubject, setEditingSubject] = useState<Subject | null>(null);
   const [deletingSubject, setDeletingSubject] = useState<Subject | null>(null);
+  const [deleteError, setDeleteError] = useState<{ changed: boolean; message: string } | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const closeDeleteDialog = () => { if (!submitting) setDeletingSubject(null); };
   const editModalRef = useModalFocus(!!editingSubject, () => setEditingSubject(null));
-  const deleteModalRef = useModalFocus(!!deletingSubject, () => setDeletingSubject(null));
+  const deleteModalRef = useModalFocus(!!deletingSubject, closeDeleteDialog);
   const resetModalRef = useModalFocus(isResetConfirmOpen, () => setIsResetConfirmOpen(false));
   const [archiveError, setArchiveError] = useState<{ subject: Subject; message: string } | null>(null);
   const [archiving, setArchiving] = useState<string | null>(null);
@@ -149,7 +152,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [formName, setFormName] = useState('');
   const [formCode, setFormCode] = useState('');
   const [formDesc, setFormDesc] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   // Close menus on outside click
@@ -167,7 +169,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       if (e.key === 'Escape') {
         if (isCreateOpen) setIsCreateOpen(false);
         if (editingSubject) setEditingSubject(null);
-        if (deletingSubject) setDeletingSubject(null);
         if (isResetConfirmOpen) setIsResetConfirmOpen(false);
         if (isSettingsOpen) setIsSettingsOpen(false);
         if (menuOpenSubjectId) setMenuOpenSubjectId(null);
@@ -175,7 +176,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isCreateOpen, editingSubject, deletingSubject, isResetConfirmOpen, isSettingsOpen, menuOpenSubjectId]);
+  }, [isCreateOpen, editingSubject, isResetConfirmOpen, isSettingsOpen, menuOpenSubjectId]);
 
   const openCreateModal = () => {
     setFormName('');
@@ -242,14 +243,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   const handleDeleteConfirm = async () => {
-    if (!deletingSubject) return;
+    if (!deletingSubject || submitting || deleteError?.changed) return;
     setSubmitting(true);
+    setDeleteError(null);
     try {
-      await onDeleteSubject(deletingSubject.id);
+      await onDeleteSubject(deletingSubject.id, deletingSubject.updated_at);
       setArchiveError((old) => old?.subject.id === deletingSubject.id ? null : old);
       setDeletingSubject(null);
-    } catch (err: any) {
-      alert(err.message || 'Failed to delete notebook.');
+    } catch (err) {
+      const changed = err instanceof ApiError && err.status === 409;
+      setDeleteError({ changed, message: changed
+        ? 'This notebook changed. Nothing was deleted. Review the latest version before trying again.'
+        : 'Could not delete this notebook. Check your connection and try again.' });
     } finally {
       setSubmitting(false);
     }
@@ -279,7 +284,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     if (!window.confirm('Reset the sample notebook? This replaces all its sources, chats and notes with a fresh copy.')) return;
     setResettingSampleId(s.id);
     try {
-      await onCreateSampleSubject(s.id);
+      await onCreateSampleSubject({ id: s.id, updated_at: s.updated_at });
     } catch (err: any) {
       alert(err?.message || 'Failed to reset the sample notebook.');
     } finally {
@@ -435,6 +440,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               e.stopPropagation();
                               setMenuOpenSubjectId(null);
                               e.currentTarget.closest('.notebook-item-actions')?.querySelector<HTMLButtonElement>('.notebook-menu-btn')?.focus();
+                              setDeleteError(null);
                               setDeletingSubject(s);
                             }}
                           >
@@ -1135,26 +1141,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
       {/* Delete Confirmation Modal */}
       {deletingSubject && (
-        <div className="modal-backdrop" onClick={() => setDeletingSubject(null)}>
+        <div className="modal-backdrop" onClick={closeDeleteDialog}>
           <div ref={deleteModalRef} className="modal-content modal-content-sm" role="dialog" aria-modal="true"
-            aria-labelledby="delete-notebook-title" onClick={(e) => e.stopPropagation()}>
+            aria-labelledby="delete-notebook-title" aria-busy={submitting} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h2 id="delete-notebook-title">Delete notebook?</h2>
+              <h2 id="delete-notebook-title">{deleteError?.changed ? 'Notebook changed' : 'Delete notebook?'}</h2>
               <button
                 type="button"
                 className="modal-close-btn"
-                onClick={() => setDeletingSubject(null)}
+                disabled={submitting} onClick={closeDeleteDialog}
                 aria-label="Close"
               >
                 &times;
               </button>
             </div>
-            <div className="modal-body-p">
+            {deleteError && <div className="form-error-banner" role="alert">{deleteError.message}</div>}
+            {!deleteError?.changed && <div className="modal-body-p">
               Are you sure you want to permanently delete <strong>{deletingSubject.name}</strong>?
               All associated documents, conversations, and notes will be permanently removed.
-            </div>
+            </div>}
             <div className="modal-actions">
-              <button
+              <button type="button" className="btn btn-secondary" disabled={submitting}
+                onClick={closeDeleteDialog}>{deleteError?.changed ? 'Back to notebooks' : 'Cancel'}</button>
+              {deleteError?.changed ? (
+                <button type="button" className="btn btn-primary" onClick={() => {
+                  setDeletingSubject(null);
+                  onOpenSubject(deletingSubject.id);
+                }}>Review notebook</button>
+              ) : <button
                 type="button"
                 className="btn btn-danger"
                 onClick={handleDeleteConfirm}
@@ -1162,7 +1176,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 data-testid="confirm-delete-subject-btn"
               >
                 {submitting ? 'Deleting...' : 'Delete Permanently'}
-              </button>
+              </button>}
             </div>
           </div>
         </div>

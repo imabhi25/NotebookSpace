@@ -136,6 +136,7 @@ export interface MessageItem {
 
 export interface Note {
   id: string;
+  request_id?: string;
   subject_id: string;
   user_id: string;
   title: string;

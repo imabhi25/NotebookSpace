@@ -260,7 +260,7 @@ def test_empty_custom_seed_directory_is_populated_in_place(tmp_path, monkeypatch
     assert set(COURSE_DOCUMENTS).issubset(names)
 
 
-def test_make_sample_docs_and_seed_demo(tmp_path: Path):
+def test_make_sample_docs_and_seed_demo(tmp_path: Path, isolated_demo_corpus):
     from tools.make_sample_docs import (
         HEADER_TEXT,
         build_syllabus,

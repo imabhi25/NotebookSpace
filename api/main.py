@@ -1,5 +1,6 @@
 import asyncio
 from collections import defaultdict
+from datetime import datetime
 import hashlib
 import io
 import logging
@@ -18,7 +19,7 @@ from fastapi.responses import JSONResponse
 import psycopg
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, field_validator
 
 from answering.answer import answer_question
 from answering.llm import LLMServiceError
@@ -38,6 +39,7 @@ from db.connection import transaction
 from db import demo_corpus
 from db.demo_corpus import is_demo_mode
 from db.notebook_store import (
+    NoteConflictError,
     NoteRemovedError,
     TurnChangedError,
     change_requested_turn,
@@ -66,6 +68,7 @@ from db.notebook_store import (
     get_subject_by_id,
     get_subjects_for_user,
     get_user_by_email,
+    note_id_for_request,
     save_message,
     search_scoped,
     source_allocation,
@@ -121,6 +124,14 @@ async def _turn_changed_handler(request: Request, exc: TurnChangedError) -> JSON
 @app.exception_handler(NoteRemovedError)
 async def _note_removed_handler(request: Request, exc: NoteRemovedError) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": "This note was deleted while it was being saved."})
+
+
+@app.exception_handler(NoteConflictError)
+async def _note_conflict_handler(request: Request, exc: NoteConflictError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={
+        "detail": "This note has changed since you opened it.",
+        "current_note": exc.current_note,
+    })
 
 
 @app.exception_handler(psycopg.errors.InvalidTextRepresentation)
@@ -524,6 +535,7 @@ class NoteCreateRequest(BaseModel):
 
 
 class NoteUpdateRequest(BaseModel):
+    expected_updated_at: AwareDatetime | None = None
     title: Optional[str] = Field(default=None, max_length=200)
     content: Optional[str] = Field(default=None, max_length=100000)
 
@@ -987,10 +999,15 @@ def update_subject_endpoint(
 @app.delete("/subjects/{subject_id}")
 def delete_subject_endpoint(
     subject_id: str,
+    expected_updated_at: AwareDatetime | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    deleted = delete_subject(user_id=current_user["id"], subject_id=subject_id)
+    deleted = delete_subject(
+        user_id=current_user["id"], subject_id=subject_id, expected_updated_at=expected_updated_at,
+    )
     if not deleted:
+        if expected_updated_at and get_subject_by_id(user_id=current_user["id"], subject_id=subject_id):
+            raise HTTPException(status_code=409, detail="This notebook changed. Review it before deleting it.")
         raise HTTPException(status_code=404, detail="Subject not found.")
     invalidate_retrieval_map_cache(subject_id)
     return {"message": "Subject successfully deleted."}
@@ -1092,6 +1109,7 @@ _SAMPLE_ANNOUNCEMENT = (
 @app.post("/subjects/sample")
 def create_sample_subject_endpoint(
     replace_subject_id: UUID | None = None,
+    expected_updated_at: AwareDatetime | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
     """Create both sample sources and the cited conversation in one transaction."""
@@ -1103,12 +1121,19 @@ def create_sample_subject_endpoint(
                 previous = get_subject_by_id(user_id=user_id, subject_id=replace_subject_id)
                 if not previous or previous["name"] != _SAMPLE_NAME or previous["course_code"] != "CS 401":
                     raise HTTPException(status_code=404, detail="Sample notebook not found.")
+                revision = datetime.fromisoformat(previous["updated_at"])
+                if expected_updated_at and expected_updated_at != revision:
+                    raise HTTPException(status_code=409, detail="This sample changed. Review it before resetting it.")
             _check_subject_limit(count - int(replace_subject_id is not None))
             result = _build_sample(current_user)
             if not result or result["source_count"] != 2:
                 raise RuntimeError("Sample sources incomplete")
-            if replace_subject_id and not delete_subject(user_id=user_id, subject_id=replace_subject_id):
-                raise HTTPException(status_code=409, detail="The sample changed. Refresh the notebook list.")
+            # Building the replacement can take seconds. Roll back the entire
+            # replacement if the original changed while we prepared it.
+            if replace_subject_id and not delete_subject(
+                user_id=user_id, subject_id=replace_subject_id, expected_updated_at=revision,
+            ):
+                raise HTTPException(status_code=409, detail="This sample changed. Review it before resetting it.")
     except HTTPException:
         raise
     except Exception as exc:
@@ -1941,12 +1966,22 @@ def get_retrieval_map_endpoint(
 def get_notes_endpoint(
     subject_id: str,
     search: Optional[str] = Query(None),
+    pending_request_id: UUID | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
     subj = get_subject_by_id(user_id=current_user["id"], subject_id=subject_id)
     if not subj:
         raise HTTPException(status_code=404, detail="Subject not found.")
-    return get_notes_for_subject(user_id=current_user["id"], subject_id=subject_id, search=search)
+    notes = get_notes_for_subject(user_id=current_user["id"], subject_id=subject_id, search=search)
+    if pending_request_id:
+        # A page-hide create may have committed without its response reaching
+        # the browser. Only acknowledge a match already visible to this user.
+        expected_id = str(note_id_for_request(subject_id, pending_request_id))
+        for note in notes:
+            if note["id"] == expected_id:
+                note["request_id"] = str(pending_request_id)
+                break
+    return notes
 
 
 @app.post("/subjects/{subject_id}/notes")
@@ -1989,16 +2024,15 @@ def update_note_endpoint(
     payload: NoteUpdateRequest,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    existing = get_note_by_id(user_id=current_user["id"], note_id=note_id)
-    if not existing or existing["subject_id"] != subject_id:
-        raise HTTPException(status_code=404, detail="Note not found.")
     updated = update_note(
         user_id=current_user["id"],
+        subject_id=subject_id,
         note_id=note_id,
         title=payload.title,
         content=payload.content,
+        expected_updated_at=payload.expected_updated_at,
     )
-    if not updated or updated["subject_id"] != subject_id:
+    if not updated:
         raise HTTPException(status_code=404, detail="Note not found.")
     return updated
 
@@ -2007,12 +2041,15 @@ def update_note_endpoint(
 def delete_note_endpoint(
     subject_id: str,
     note_id: str,
+    expected_updated_at: AwareDatetime | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    existing = get_note_by_id(user_id=current_user["id"], note_id=note_id)
-    if not existing or existing["subject_id"] != subject_id:
-        raise HTTPException(status_code=404, detail="Note not found.")
-    deleted = delete_note(user_id=current_user["id"], note_id=note_id)
+    deleted = delete_note(
+        user_id=current_user["id"],
+        subject_id=subject_id,
+        note_id=note_id,
+        expected_updated_at=expected_updated_at,
+    )
     if not deleted:
         raise HTTPException(status_code=404, detail="Note not found.")
     return {"message": "Note successfully deleted."}

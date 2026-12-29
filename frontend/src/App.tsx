@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { api, ApiError, apiErrorMessage, API_BASE_URL, watchWorkspaceChange } from './api';
+import { api, ApiError, apiErrorMessage, API_BASE_URL, NoteConflict, watchWorkspaceChange } from './api';
 import { downloadFile } from './exportNotes';
 import { newRequestId } from './requestId';
+import { clearNotebookDrafts, noteDraftKey, readNoteDraft } from './noteDraft';
 import { demoCitations, isDemoAnswer } from './demo';
 import { takePrefetched, clearPrefetchCache, invalidateNotebook } from './prefetch';
 import {
@@ -275,7 +276,9 @@ function NotebookApp({
     }
     conversationRequest.current++;
     chatAbortRef.current?.abort();
-    onWorkspaceChanged(takeUnsavedWork.current?.() ?? '');
+    const draft = takeUnsavedWork.current?.() ?? '';
+    clearNotebookDrafts(currentUser.id);
+    onWorkspaceChanged(draft);
   }), [route, currentUser, onWorkspaceChanged]);
 
   useEffect(() => {
@@ -304,12 +307,19 @@ function NotebookApp({
         return;
       }
 
+      const backup = readNoteDraft(noteDraftKey(currentUser.id, id));
+      // Reconcile a recovering editor with a fresh list, including a create
+      // that might have succeeded as the old document was unloading.
+      if (backup) invalidateNotebook(id);
       const warmed = await takePrefetched(id);
       if (cancelled) return;
       const [subj, srcs, convs, nts, sqs] = warmed
         ? [warmed.subject, warmed.sources, warmed.conversations, warmed.notes, warmed.starterQuestions] as const
         : await Promise.all([
-            api.getSubject(id), api.getSources(id), api.getConversations(id), api.getNotes(id),
+            api.getSubject(id), api.getSources(id), api.getConversations(id),
+            backup?.requestId && !backup.noteId
+              ? api.getNotes(id, undefined, backup.requestId)
+              : api.getNotes(id),
             api.getStarterQuestions(id).catch(() => []),
           ]);
       if (cancelled) return;
@@ -864,14 +874,18 @@ function NotebookApp({
   };
 
   // Notes
-  const handleCreateNote = async (title: string, content: string, requestId?: string): Promise<Note | void> => {
+  const handleCreateNote = async (
+    title: string, content: string, requestId?: string, source?: Pick<Note, 'is_saved_answer' | 'citations'>,
+  ): Promise<Note | void> => {
     if (!activeSubject) return;
-    let note = await api.createNote(activeSubject.id, { title, content, request_id: requestId });
-    // A previous save may have reached the server before the connection failed.
-    if (requestId && (note.title !== title || note.content !== content)) {
-      note = await api.updateNote(activeSubject.id, note.id, { title, content });
-    }
+    const note = await api.createNote(activeSubject.id, {
+      title, content, request_id: requestId,
+      is_saved_answer: source?.is_saved_answer, citations: source?.citations,
+    });
     if (stillHere()) setNotes((prev) => [note, ...prev.filter((n) => n.id !== note.id)]);
+    // A replayed create can return an existing note edited elsewhere since
+    // we lost the first response. Never overwrite that edit on a retry.
+    if (requestId && (note.title !== title || note.content !== content)) throw new NoteConflict(note);
     return note;
   };
 
@@ -902,15 +916,29 @@ function NotebookApp({
     if (stillHere()) setNotes((prev) => [note, ...prev.filter((n) => n.id !== note.id)]);
   };
 
-  const handleUpdateNote = async (noteId: string, title: string, content: string) => {
-    if (!activeSubject) return;
-    const updated = await api.updateNote(activeSubject.id, noteId, { title, content });
-    if (stillHere()) setNotes((prev) => prev.map((n) => (n.id === noteId ? updated : n)));
+  const syncNoteConflict = (noteId: string, error: unknown): never => {
+    if (stillHere() && error instanceof NoteConflict) {
+      const current = error.current;
+      setNotes((prev) => current
+        ? prev.map((n) => n.id === noteId ? current : n)
+        : prev.filter((n) => n.id !== noteId));
+    }
+    throw error;
   };
 
-  const handleDeleteNote = async (noteId: string) => {
+  const handleUpdateNote = async (noteId: string, title: string, content: string, expectedUpdatedAt: string) => {
     if (!activeSubject) return;
-    await api.deleteNote(activeSubject.id, noteId);
+    const updated = await api.updateNote(activeSubject.id, noteId, {
+      title, content, expected_updated_at: expectedUpdatedAt,
+    }).catch((error) => syncNoteConflict(noteId, error));
+    if (stillHere()) setNotes((prev) => prev.map((n) => (n.id === noteId ? updated : n)));
+    return updated;
+  };
+
+  const handleDeleteNote = async (noteId: string, expectedUpdatedAt: string) => {
+    if (!activeSubject) return;
+    await api.deleteNote(activeSubject.id, noteId, expectedUpdatedAt)
+      .catch((error) => syncNoteConflict(noteId, error));
     if (stillHere()) setNotes((prev) => prev.filter((n) => n.id !== noteId));
   };
 
@@ -925,7 +953,7 @@ function NotebookApp({
   // The sample notebook is three real stages; each is shown as it runs so a cold start reads as progress.
   const [sampleProgress, setSampleProgress] = useState<SampleProgressState | null>(null);
   const sampleRunRef = useRef<AbortController | null>(null);
-  const sampleReplaceId = useRef<string>();
+  const sampleTarget = useRef<Pick<Subject, 'id' | 'updated_at'>>();
   const dismissSampleProgress = () => {
     sampleRunRef.current?.abort();
     sampleRunRef.current = null;
@@ -938,17 +966,18 @@ function NotebookApp({
       sampleRunRef.current = null;
     };
   }, [route]);
-  const handleCreateSampleSubject = async (replaceId?: string) => {
+  const handleCreateSampleSubject = async (replace?: Pick<Subject, 'id' | 'updated_at'>) => {
     if (sampleRunRef.current) return;
-    sampleReplaceId.current = replaceId;
+    sampleTarget.current = replace;
+    const replaceId = replace?.id;
     const run = new AbortController();
     sampleRunRef.current = run;
     const live = () => sampleRunRef.current === run && stillHere();
     const startedAt = Date.now();
     const doneAt: number[] = [];
     let step = 1;
-    const show = (error: string | null = null) => {
-      if (live()) setSampleProgress({ step, error, startedAt, doneAt: [...doneAt] });
+    const show = (error: string | null = null, retryable = true) => {
+      if (live()) setSampleProgress({ step, error, retryable, startedAt, doneAt: [...doneAt] });
     };
     try {
       show();
@@ -957,8 +986,11 @@ function NotebookApp({
       doneAt.push(Date.now());
       step = 2;
       show();
-      const subj = await api.createSampleSubject(replaceId);
-      if (replaceId) invalidateNotebook(replaceId);
+      const subj = await api.createSampleSubject(replaceId, replace?.updated_at);
+      if (replaceId) {
+        invalidateNotebook(replaceId);
+        clearNotebookDrafts(currentUser?.id, replaceId);
+      }
       if (!live()) return;
       doneAt.push(Date.now());
       step = 3;
@@ -974,7 +1006,14 @@ function NotebookApp({
       setSampleProgress(null);
       navigateTo('workspace', subj.id);
     } catch (err: any) {
-      show(err?.message || 'The sample notebook could not be created.');
+      if (live() && replaceId && err instanceof ApiError && [404, 409].includes(err.status)) {
+        invalidateNotebook(replaceId);
+        retryLoad();
+        show(err.status === 409 ? 'This sample changed. Review it before resetting it.'
+          : 'This sample is no longer available. Check the refreshed notebook list.', false);
+      } else {
+        show(err?.message || 'The sample notebook could not be created.');
+      }
     } finally {
       if (sampleRunRef.current === run) sampleRunRef.current = null;
     }
@@ -995,8 +1034,21 @@ function NotebookApp({
     applySubjectUpdate(await api.restoreSubject(subjId), { is_archived: false });
   };
 
-  const handleDeleteSubject = async (subjId: string) => {
-    await api.deleteSubject(subjId);
+  const handleDeleteSubject = async (subjId: string, expectedUpdatedAt: string) => {
+    try {
+      await api.deleteSubject(subjId, expectedUpdatedAt);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        invalidateNotebook(subjId);
+        if (stillHere() && route.view === 'notebooks') retryLoad();
+      }
+      // A retry after a lost response may find the notebook already gone.
+      // Confirm it through the list before forgetting this tab's drafts.
+      if (!(error instanceof ApiError && error.status === 404)) throw error;
+      const notebooks = await api.getSubjects(true);
+      if (notebooks.some((n) => n.id === subjId)) throw error;
+    }
+    clearNotebookDrafts(currentUser?.id, subjId);
     clearPrefetchCache();
     setSubjects((prev) => prev.filter((s) => s.id !== subjId));
     if (stillHere() && route.subjectId === subjId) navigateTo('notebooks');
@@ -1005,6 +1057,7 @@ function NotebookApp({
   const handleResetWorkspace = async () => {
     try {
       const session = await api.resetGuestSession();
+      clearNotebookDrafts(currentUser?.id);
       clearPrefetchCache();
       setCurrentUser(session.user);
       setSubjects([]);
@@ -1534,7 +1587,7 @@ function NotebookApp({
       )}
       {sampleProgress && (
         <SampleProgress state={sampleProgress} onDismiss={dismissSampleProgress}
-          onRetry={() => { void handleCreateSampleSubject(sampleReplaceId.current); }} />
+          onRetry={() => { void handleCreateSampleSubject(sampleTarget.current); }} />
       )}
     </div>
   );
