@@ -150,6 +150,46 @@ def test_delete_confirmation_only_removes_the_notebook_revision_that_was_reviewe
     assert client.get(f"/subjects/{nb['other_sid']}", headers=h).status_code == 200
 
 
+def test_nearer_unselected_chunks_cannot_crowd_out_public_or_selected_passages(nb, monkeypatch):
+    """Exercise pgvector with many closer matches that neither search may return."""
+    from db import retrieval
+    from db.connection import transaction
+    from db.notebook_store import search_scoped
+
+    vector = [1.0] + [0.0] * 383
+    monkeypatch.setattr(retrieval, "embed_text", lambda _: vector)
+    monkeypatch.setattr("ingestion.embedder.embed_text", lambda _: vector)
+    with transaction() as conn, conn.transaction(force_rollback=True):
+        # Make the approximate plan attractive even in a small test database.
+        # Its first few neighbors are all outside both eligible sets.
+        conn.execute("SET LOCAL jit = off")
+        conn.execute("SET LOCAL enable_sort = off")
+        conn.execute("SET LOCAL enable_seqscan = off")
+        conn.execute("SET LOCAL hnsw.ef_search = 3")
+        conn.execute("SET LOCAL hnsw.iterative_scan = off")
+        user = conn.execute("SELECT user_id FROM subjects WHERE id = %s", (nb["sid"],)).fetchone()[0]
+        other = conn.execute(
+            """INSERT INTO sources (user_id, subject_id, title, file_name, source_type)
+               VALUES (%s, %s, 'Omitted', 'omitted.txt', 'txt') RETURNING id""", (user, nb["sid"]),
+        ).fetchone()[0]
+        conn.execute(
+            """INSERT INTO chunks (user_id, subject_id, source_id, file_name, page_number, chunk_index, chunk_text, embedding)
+               SELECT %s, %s, %s, 'omitted.txt', 1, i, 'Omitted',
+                      (ARRAY[1::real, (i * 0.00001)::real] || array_fill(0::real, ARRAY[382]))::vector
+               FROM generate_series(1, 100) AS i""", (user, nb["sid"], other),
+        )
+        name = f"shared-{uuid.uuid4()}.pdf"
+        doc = conn.execute("INSERT INTO documents (file_name) VALUES (%s) RETURNING id", (name,)).fetchone()[0]
+        conn.execute(
+            """INSERT INTO chunks (document_id, file_name, page_number, chunk_index, chunk_text, embedding)
+               VALUES (%s, %s, 1, 0, 'Public', %s::vector)""", (doc, name, [1.0, 0.02] + [0.0] * 382),
+        )
+        shared = retrieval.search("unrelated", k=1)
+        selected = search_scoped("unrelated", user, nb["sid"], [nb["src"]], k=1)
+        assert [hit["file_name"] for hit in shared] == [name]
+        assert [hit["source_id"] for hit in selected] == [nb["src"]]
+
+
 def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
     url = f"/subjects/{nb['sid']}/notes"
     data = {"request_id": str(uuid.uuid4()), "title": "Same title", "content": "First"}

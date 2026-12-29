@@ -2,14 +2,12 @@ import io
 import pytest
 from reportlab.pdfgen import canvas
 from db.retrieval import search
-from db.store import delete_document
 from ingestion.pipeline import ingest_pdf
 
 
 @pytest.fixture(scope="module")
-def seeded_syllabus():
+def seeded_syllabus(isolated_demo_corpus):
     file_name = "retrieval_test_syllabus.pdf"
-    delete_document(file_name)
 
     buffer = io.BytesIO()
     c = canvas.Canvas(buffer)
@@ -30,8 +28,7 @@ def seeded_syllabus():
     buffer.seek(0)
 
     ingest_pdf(buffer, file_name=file_name)
-    yield file_name
-    delete_document(file_name)
+    return file_name
 
 
 def test_search_retrieves_relevant_page(seeded_syllabus: str):

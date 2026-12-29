@@ -2,6 +2,19 @@ import os
 import pytest
 
 
+@pytest.fixture(scope="module")
+def isolated_demo_corpus():
+    """Seed only connection-local tables and discard them even on assertion failures."""
+    from db.connection import transaction
+
+    with transaction() as conn:
+        # Match the migrated column types and indexes without replacing real
+        # demo files or letting documents from another test affect rankings.
+        conn.execute("CREATE TEMP TABLE documents (LIKE documents INCLUDING ALL) ON COMMIT DROP")
+        conn.execute("CREATE TEMP TABLE chunks (LIKE chunks INCLUDING ALL) ON COMMIT DROP")
+        yield
+
+
 def pytest_sessionfinish(session, exitstatus):
     """
     CI must fail if database tests (or any tests) are skipped.

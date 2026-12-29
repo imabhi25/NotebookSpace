@@ -964,7 +964,9 @@ def search_scoped(
                       AND s.subject_id = %s
                       AND s.id = ANY(%s::uuid[])
                       AND s.status = 'ready'
-                    ORDER BY c.page_number ASC, c.chunk_index ASC
+                      AND c.subject_id = s.subject_id AND c.user_id = sub.user_id
+                      AND c.embedding IS NOT NULL
+                    ORDER BY c.page_number ASC, c.chunk_index ASC, c.id
                     LIMIT %s;
                     """,
                     (
@@ -1000,7 +1002,9 @@ def search_scoped(
                     else:
                         results_by_id[c_id]["matched_source"] = True
 
-            # 1. Semantic vector search (fetch up to max(k * 2, 8) candidates)
+            # Rank the selected rows by their computed score in both searches.
+            # A global HNSW distance scan can exhaust its candidate list on
+            # other notebooks or unchecked sources before applying the filters.
             cur.execute(
                 """
                 SELECT 
@@ -1021,7 +1025,9 @@ def search_scoped(
                   AND s.subject_id = %s
                   AND s.id = ANY(%s::uuid[])
                   AND s.status = 'ready'
-                ORDER BY c.embedding <=> %s::vector
+                  AND c.subject_id = s.subject_id AND c.user_id = sub.user_id
+                  AND c.embedding IS NOT NULL
+                ORDER BY similarity_score DESC, c.id
                 LIMIT %s;
                 """,
                 (
@@ -1029,7 +1035,6 @@ def search_scoped(
                     str(user_id),
                     str(subject_id),
                     selected_ids_str,
-                    query_vector,
                     max(k * 2, 8),
                 ),
             )
@@ -1079,11 +1084,13 @@ def search_scoped(
                     JOIN sources s ON c.source_id = s.id
                     JOIN subjects sub ON s.subject_id = sub.id
                     WHERE sub.user_id = %s
-                    AND s.subject_id = %s
-                    AND s.id = ANY(%s::uuid[])
-                    AND s.status = 'ready'
-                    AND (c.chunk_text ILIKE ANY(%s))
-                    ORDER BY c.embedding <=> %s::vector
+                      AND s.subject_id = %s
+                      AND s.id = ANY(%s::uuid[])
+                      AND s.status = 'ready'
+                      AND c.subject_id = s.subject_id AND c.user_id = sub.user_id
+                      AND c.embedding IS NOT NULL
+                      AND (c.chunk_text ILIKE ANY(%s))
+                    ORDER BY similarity_score DESC, c.id
                     LIMIT %s;
                     """,
                     (
@@ -1092,7 +1099,6 @@ def search_scoped(
                         str(subject_id),
                         selected_ids_str,
                         like_patterns,
-                        query_vector,
                         k * 2,
                     ),
                 )
