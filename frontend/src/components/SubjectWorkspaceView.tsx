@@ -1,8 +1,8 @@
 import { EmptyStateIcon } from './EmptyStateIcon';
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { useNoteEditor } from '../useNoteEditor';
+import { useNoteEditor, type NoteActions } from '../useNoteEditor';
 import { downloadFile, exportAllNotes, notebookMarkdown, unsavedMarkdown } from '../exportNotes';
-import { api } from '../api';
+import { api, NoteConflict } from '../api';
 import { settingsForDepth } from '../answerDepth';
 import {
   Subject,
@@ -215,10 +215,10 @@ interface SubjectWorkspaceViewProps {
   onSendMessage: (question: string, options?: { is_retry?: boolean; retry_message_id?: string }) => Promise<void>;
   onDeleteMessage?: (messageId: string) => Promise<void> | void;
   onUpdateSettings: (settings: SubjectSettings) => Promise<void>;
-  onCreateNote: (title: string, content: string, requestId?: string) => Promise<Note | void>;
+  onCreateNote: NoteActions['create'];
   onSaveAnswerAsNote: (msg: MessageItem) => Promise<void>;
-  onUpdateNote: (noteId: string, title: string, content: string) => Promise<void>;
-  onDeleteNote: (noteId: string) => Promise<void>;
+  onUpdateNote: NoteActions['update'];
+  onDeleteNote: NoteActions['remove'];
   messages: MessageItem[];
   chatLoading: boolean;
   historyLoading?: boolean;
@@ -711,6 +711,18 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
   const noteFormTitle = editor.view?.title ?? '';
   const noteFormContent = editor.view?.html ?? '';
   const noteSaveStatus = editor.view?.status ?? 'idle';
+  const noteConflict = editor.view?.conflict;
+  const deleteListedNote = async (note: Note) => {
+    try {
+      await onDeleteNote(note.id, note.updated_at);
+    } catch (error) {
+      if (error instanceof NoteConflict) {
+        alert(error.current ? 'This note changed. Review the latest version before deleting it.' : error.message);
+      } else {
+        alert('Could not delete this note. Please try again.');
+      }
+    }
+  };
   const backToNotebooks = () => { void editor.finish(onBackToDashboard); };
   useLayoutEffect(() => {
     if (!saveBeforeLeave || !editor.view) return;
@@ -2263,19 +2275,26 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                   </div>
                   <div className="note-title-row">
                     <input id="note-title-input" className="note-editor-title note-studio-title" type="text" placeholder="New Note" aria-label="Note title"
-                      maxLength={200} disabled={noteSaveStatus === 'deleting'} value={noteFormTitle} onChange={(e) => editor.edit({ title: e.target.value })} onFocus={(e) => { if (e.currentTarget.value === 'New Note') e.currentTarget.select(); }} />
+                      disabled={noteSaveStatus === 'deleting'} value={noteFormTitle} onChange={(e) => editor.edit({ title: Array.from(e.target.value).slice(0, 200).join('') })} onFocus={(e) => { if (e.currentTarget.value === 'New Note') e.currentTarget.select(); }} />
                     {noteSaveStatus !== 'idle' && noteSaveStatus !== 'error' && (
                       <span className="note-save-status" aria-live="polite" data-testid="note-save-status">
                         {noteSaveStatus === 'saving' ? 'Saving…' : noteSaveStatus === 'deleting' ? 'Deleting…' : '✓ Saved'}
                       </span>
                     )}
-                    <NoteDeleteButton variant="editor" label={editingNote?.title ?? 'note'} onConfirm={() => { void editor.remove(); }}
-                      skipConfirm={!editingNote && !sanitizeNoteHtml(noteFormContent).replace(/<[^>]*>/g, '').trim() && (noteFormTitle.trim() === '' || noteFormTitle === 'New Note')} />
+                    {!noteConflict && <NoteDeleteButton variant="editor" label={editingNote?.title ?? 'note'} onConfirm={() => { void editor.remove(); }}
+                      skipConfirm={!editingNote && !sanitizeNoteHtml(noteFormContent).replace(/<[^>]*>/g, '').trim() && (noteFormTitle.trim() === '' || noteFormTitle === 'New Note')} />}
                   </div>
                   {editor.error && (
                     <div className="note-save-error" role="alert">
-                      {editor.error}
-                      {editor.view?.dirty && <button type="button" onClick={() => void editor.save()}>Retry save</button>}
+                      <span>{editor.error}</span>
+                      {noteConflict ? (
+                        <div className="note-conflict-actions">
+                          <button type="button" onClick={editor.saveCopy}>Save as copy</button>
+                          <button type="button" onClick={editor.discardConflict}>
+                            {noteConflict.current ? 'Use saved version' : editor.view?.dirty ? 'Discard draft' : 'Back to notes'}
+                          </button>
+                        </div>
+                      ) : editor.view?.dirty && <button type="button" onClick={() => void editor.save()}>Retry save</button>}
                     </div>
                   )}
                   <div className="note-toolbar" role="toolbar" aria-label="Formatting">
@@ -2429,7 +2448,7 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                           <span className="note-date">
                             {new Date(n.updated_at).toLocaleDateString()}
                           </span>
-                          <NoteDeleteButton variant="list" label={n.title} onConfirm={() => { void onDeleteNote(n.id).catch(() => alert('Could not delete this note. Please try again.')); }} />
+                          <NoteDeleteButton variant="list" label={n.title} onConfirm={() => { void deleteListedNote(n); }} />
                         </div>
                       </li>
                     ))}

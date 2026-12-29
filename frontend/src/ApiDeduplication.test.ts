@@ -38,6 +38,22 @@ describe('In-flight request deduplication', () => {
     expect(fetch.mock.calls[3][1]?.signal).toBe(controller.signal);
   });
 
+  it('sends full-precision note revisions and bounds every autosave and delete', async () => {
+    const stamp = '2026-10-01T00:00:00.123456+00:00';
+    const current = { id: 'note', subject_id: 'subject', updated_at: stamp };
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(200, current))
+      .mockResolvedValueOnce(jsonResponse(409, { current_note: current }))
+      .mockResolvedValueOnce(jsonResponse(409, { current_note: current }));
+    await api.createNote('subject', { title: 'Plan', content: 'Study' });
+    await expect(api.updateNote('subject', 'note', { content: 'Read', expected_updated_at: stamp }))
+      .rejects.toMatchObject({ status: 409, current });
+    await expect(api.deleteNote('subject', 'note', stamp)).rejects.toMatchObject({ status: 409, current });
+    expect(JSON.parse(String(fetch.mock.calls[1][1]?.body)).expected_updated_at).toBe(stamp);
+    expect(new URL(String(fetch.mock.calls[2][0])).searchParams.get('expected_updated_at')).toBe(stamp);
+    for (const [, options] of fetch.mock.calls) expect(options?.signal).toBeTruthy();
+  });
+
   it('deduplicates concurrent GET /subjects requests into a single network call', async () => {
     const mockSubjects: Subject[] = [
       {

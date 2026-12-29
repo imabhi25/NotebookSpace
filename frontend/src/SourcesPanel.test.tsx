@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { SubjectWorkspaceView } from './components/SubjectWorkspaceView';
 import App from './App';
-import { api } from './api';
+import { api, NoteConflict } from './api';
 import { Conversation, Source, Subject } from './types';
 
 const subject: Subject = {
@@ -170,7 +170,7 @@ describe('Sources panel', () => {
 
   it('autosaves an existing note on a pause and on returning to Notes, with no Save button', async () => {
     const onUpdateNote = vi.fn(async () => {});
-    const note = { id: 'n1', title: 'Heaps', content: 'Min-heap', citations: [], created_at: '', updated_at: '' } as any;
+    const note = { id: 'n1', title: 'Heaps', content: 'Min-heap', citations: [], created_at: '', updated_at: '2026-10-01T00:00:00.123456+00:00' } as any;
     render(React.cloneElement(workspace([src('a', 'Syllabus.pdf')], ['a']), { onUpdateNote, notes: [note] }));
     fireEvent.click(within(study()).getByText('Heaps'));
     expect(within(study()).queryByRole('button', { name: 'Save' })).toBeNull();
@@ -178,11 +178,11 @@ describe('Sources panel', () => {
     const body = within(study()).getByRole('textbox', { name: 'Note body' });
     body.innerHTML = 'Min-heap basics';
     fireEvent.input(body);
-    await waitFor(() => expect(onUpdateNote).toHaveBeenCalledWith('n1', 'Heaps', 'Min-heap basics'), { timeout: 3000 });
+    await waitFor(() => expect(onUpdateNote).toHaveBeenCalledWith('n1', 'Heaps', 'Min-heap basics', note.updated_at), { timeout: 3000 });
     body.innerHTML = 'Min-heap basics, more';
     fireEvent.input(body);
     fireEvent.click(within(study()).getByRole('button', { name: 'Notes' }));
-    await waitFor(() => expect(onUpdateNote).toHaveBeenLastCalledWith('n1', 'Heaps', 'Min-heap basics, more'));
+    await waitFor(() => expect(onUpdateNote).toHaveBeenLastCalledWith('n1', 'Heaps', 'Min-heap basics, more', note.updated_at));
     await waitFor(() => expect(within(study()).queryByTestId('inline-note-editor')).toBeNull());
   });
 
@@ -333,12 +333,90 @@ describe('Sources panel', () => {
 
 describe('Note autosave', () => {
   const note = { id: 'n1', subject_id: subject.id, user_id: 'guest', title: 'Heaps', content: 'Initial',
-    is_saved_answer: false, citations: [], created_at: '', updated_at: '' };
+    is_saved_answer: false, citations: [], created_at: '', updated_at: '2026-10-01T00:00:00.123456+00:00' };
   const edit = (html: string) => {
     const body = screen.getByRole('textbox', { name: 'Note body' });
     body.innerHTML = html;
     fireEvent.input(body);
   };
+
+  it('keeps editing a conflicting draft locally, then saves a separate copy with its citations', async () => {
+    const original = { ...note, is_saved_answer: true, citations: [{ file: 'Week 1', page: 2 }] };
+    const current = { ...original, content: 'Remote', updated_at: '2026-10-02T00:00:00Z' };
+    const onUpdateNote = vi.fn().mockRejectedValue(new NoteConflict(current));
+    const onCreateNote = vi.fn().mockResolvedValue({ ...original, id: 'copy' });
+    const onBackToDashboard = vi.fn();
+    render(React.cloneElement(workspace([], []), { notes: [original], onUpdateNote, onCreateNote, onBackToDashboard }));
+    fireEvent.click(screen.getByText('Heaps'));
+    edit('Local');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('changed since');
+    expect(screen.queryByRole('button', { name: 'Delete note' })).toBeNull();
+    edit('Local revision');
+    fireEvent.change(screen.getByLabelText('Note title'), { target: { value: '📓'.repeat(201) } });
+    expect(screen.getByLabelText('Note title')).toHaveValue('📓'.repeat(200));
+    fireEvent.click(screen.getByRole('button', { name: 'Back to notebooks' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save as copy' }));
+    expect(await screen.findByText('✓ Saved')).toBeVisible();
+    expect(onBackToDashboard).not.toHaveBeenCalled();
+    expect(onUpdateNote).toHaveBeenCalledExactlyOnceWith(note.id, note.title, 'Local', note.updated_at);
+    expect(onCreateNote).toHaveBeenCalledExactlyOnceWith('📓'.repeat(193) + ' (copy)', 'Local revision',
+      expect.any(String), { is_saved_answer: true, citations: original.citations });
+  });
+
+  it('requires confirmation to replace unsaved edits and uses the new version for the next delete', async () => {
+    const current = { ...note, content: 'Newer body', updated_at: '2026-10-02T00:00:00Z' };
+    const onUpdateNote = vi.fn().mockRejectedValue(new NoteConflict(current));
+    const onDeleteNote = vi.fn().mockResolvedValue(undefined);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    render(React.cloneElement(workspace([], []), { notes: [note], onUpdateNote, onDeleteNote }));
+    fireEvent.click(screen.getByText('Heaps'));
+    edit('My changes');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Use saved version' }));
+    expect(screen.getByLabelText('Note body')).toHaveTextContent('My changes');
+    fireEvent.click(screen.getByRole('button', { name: 'Use saved version' }));
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText('Note body')).toHaveTextContent('Newer body');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete note' }));
+    fireEvent.click(screen.getByTestId('note-delete-confirm'));
+    await waitFor(() => expect(onDeleteNote).toHaveBeenCalledExactlyOnceWith(note.id, current.updated_at));
+  });
+
+  it('offers a copy after a remote delete and never recreates the original on its own', async () => {
+    const onUpdateNote = vi.fn().mockRejectedValue(new NoteConflict(null));
+    const onCreateNote = vi.fn();
+    render(React.cloneElement(workspace([], []), { notes: [note], onUpdateNote, onCreateNote }));
+    fireEvent.click(screen.getByText('Heaps'));
+    edit('My changes');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('deleted');
+    expect(screen.getByLabelText('Note body')).toHaveTextContent('My changes');
+    expect(screen.getByRole('button', { name: 'Save as copy' })).toBeVisible();
+    vi.spyOn(window, 'confirm').mockReturnValueOnce(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    expect(screen.queryByLabelText('Note body')).toBeNull();
+    expect(onCreateNote).not.toHaveBeenCalled();
+  });
+
+  it('retries a lost reply before sending later typing with the acknowledged version', async () => {
+    const saved = { ...note, content: 'First edit', updated_at: '2026-10-02T00:00:00Z' };
+    const onUpdateNote = vi.fn().mockRejectedValueOnce(new TypeError('Lost response'))
+      .mockResolvedValueOnce(saved).mockResolvedValueOnce({ ...saved, content: 'Later' });
+    render(React.cloneElement(workspace([], []), { notes: [note], onUpdateNote }));
+    fireEvent.click(screen.getByText('Heaps'));
+    edit('First edit');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be saved');
+    edit('Later');
+    fireEvent.click(screen.getByRole('button', { name: 'Notes' }));
+    await waitFor(() => expect(screen.queryByLabelText('Note body')).toBeNull());
+    expect(onUpdateNote.mock.calls).toEqual([
+      [note.id, note.title, 'First edit', note.updated_at],
+      [note.id, note.title, 'First edit', note.updated_at],
+      [note.id, note.title, 'Later', saved.updated_at],
+    ]);
+  });
 
   it('keeps an unsaved edit on screen if Back encounters a failed request', async () => {
     const path = '/subject/' + subject.id;
@@ -448,7 +526,7 @@ describe('Note autosave', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Back to notebooks' }));
     expect(onUpdateNote).not.toHaveBeenCalled();
     created(note);
-    await waitFor(() => expect(onUpdateNote).toHaveBeenCalledWith('n1', 'Revised title', 'Second version'));
+    await waitFor(() => expect(onUpdateNote).toHaveBeenCalledWith('n1', 'Revised title', 'Second version', note.updated_at));
     expect(onBackToDashboard).not.toHaveBeenCalled();
     expect(screen.getByTestId('note-save-status')).toHaveTextContent('Saving');
     updated();
@@ -471,7 +549,7 @@ describe('Note autosave', () => {
     expect(onUpdateNote).toHaveBeenCalledOnce();
     release();
     await waitFor(() => expect(screen.queryByTestId('inline-note-editor')).toBeNull());
-    expect(onUpdateNote).toHaveBeenLastCalledWith('n1', 'Heaps', 'Final');
+    expect(onUpdateNote).toHaveBeenLastCalledWith('n1', 'Heaps', 'Final', note.updated_at);
   });
 
   it('flushes pending changes on browser history navigation', async () => {
@@ -480,6 +558,6 @@ describe('Note autosave', () => {
     fireEvent.click(screen.getByText('Heaps'));
     edit('Last sentence');
     unmount();
-    await waitFor(() => expect(onUpdateNote).toHaveBeenCalledWith('n1', 'Heaps', 'Last sentence'));
+    await waitFor(() => expect(onUpdateNote).toHaveBeenCalledWith('n1', 'Heaps', 'Last sentence', note.updated_at));
   });
 });

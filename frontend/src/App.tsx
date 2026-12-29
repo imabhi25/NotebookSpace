@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { api, ApiError, apiErrorMessage, API_BASE_URL, watchWorkspaceChange } from './api';
+import { api, ApiError, apiErrorMessage, API_BASE_URL, NoteConflict, watchWorkspaceChange } from './api';
 import { downloadFile } from './exportNotes';
 import { newRequestId } from './requestId';
 import { demoCitations, isDemoAnswer } from './demo';
@@ -864,14 +864,18 @@ function NotebookApp({
   };
 
   // Notes
-  const handleCreateNote = async (title: string, content: string, requestId?: string): Promise<Note | void> => {
+  const handleCreateNote = async (
+    title: string, content: string, requestId?: string, source?: Pick<Note, 'is_saved_answer' | 'citations'>,
+  ): Promise<Note | void> => {
     if (!activeSubject) return;
-    let note = await api.createNote(activeSubject.id, { title, content, request_id: requestId });
-    // A previous save may have reached the server before the connection failed.
-    if (requestId && (note.title !== title || note.content !== content)) {
-      note = await api.updateNote(activeSubject.id, note.id, { title, content });
-    }
+    const note = await api.createNote(activeSubject.id, {
+      title, content, request_id: requestId,
+      is_saved_answer: source?.is_saved_answer, citations: source?.citations,
+    });
     if (stillHere()) setNotes((prev) => [note, ...prev.filter((n) => n.id !== note.id)]);
+    // A replayed create can return an existing note edited elsewhere since
+    // we lost the first response. Never overwrite that edit on a retry.
+    if (requestId && (note.title !== title || note.content !== content)) throw new NoteConflict(note);
     return note;
   };
 
@@ -902,15 +906,29 @@ function NotebookApp({
     if (stillHere()) setNotes((prev) => [note, ...prev.filter((n) => n.id !== note.id)]);
   };
 
-  const handleUpdateNote = async (noteId: string, title: string, content: string) => {
-    if (!activeSubject) return;
-    const updated = await api.updateNote(activeSubject.id, noteId, { title, content });
-    if (stillHere()) setNotes((prev) => prev.map((n) => (n.id === noteId ? updated : n)));
+  const syncNoteConflict = (noteId: string, error: unknown): never => {
+    if (stillHere() && error instanceof NoteConflict) {
+      const current = error.current;
+      setNotes((prev) => current
+        ? prev.map((n) => n.id === noteId ? current : n)
+        : prev.filter((n) => n.id !== noteId));
+    }
+    throw error;
   };
 
-  const handleDeleteNote = async (noteId: string) => {
+  const handleUpdateNote = async (noteId: string, title: string, content: string, expectedUpdatedAt: string) => {
     if (!activeSubject) return;
-    await api.deleteNote(activeSubject.id, noteId);
+    const updated = await api.updateNote(activeSubject.id, noteId, {
+      title, content, expected_updated_at: expectedUpdatedAt,
+    }).catch((error) => syncNoteConflict(noteId, error));
+    if (stillHere()) setNotes((prev) => prev.map((n) => (n.id === noteId ? updated : n)));
+    return updated;
+  };
+
+  const handleDeleteNote = async (noteId: string, expectedUpdatedAt: string) => {
+    if (!activeSubject) return;
+    await api.deleteNote(activeSubject.id, noteId, expectedUpdatedAt)
+      .catch((error) => syncNoteConflict(noteId, error));
     if (stillHere()) setNotes((prev) => prev.filter((n) => n.id !== noteId));
   };
 

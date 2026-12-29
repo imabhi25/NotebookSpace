@@ -150,6 +150,67 @@ def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
     assert client.post(url, headers=nb["h"], json=data).json()["id"] != note_id
 
 
+def test_stale_note_writes_cannot_overwrite_or_delete_newer_edits(nb):
+    h = nb["h"]
+    path = f"/subjects/{nb['sid']}/notes/{nb['note']}"
+    original = client.get(path, headers=h).json()
+    version = {"expected_updated_at": original["updated_at"]}
+    changes = {**version, "content": "First tab"}
+    saved = client.put(path, json=changes, headers=h).json()
+    assert saved["updated_at"] > original["updated_at"]
+    # A retry after the response was lost must acknowledge the committed
+    # change without advancing the version again.
+    assert client.put(path, json=changes, headers=h).json() == saved
+    for stale in (
+        client.put(path, json={**version, "content": "Second tab"}, headers=h),
+        client.delete(path, params=version, headers=h),
+    ):
+        assert stale.status_code == 409
+        assert stale.json()["current_note"] == saved
+    assert client.get(path, headers=h).json() == saved
+    current = {"expected_updated_at": saved["updated_at"].replace("+00:00", "Z")}
+    assert client.delete(path, params=current, headers=h).status_code == 200
+    assert client.put(path, json=changes, headers=h).status_code == 404
+    assert client.delete(path, params=current, headers=h).status_code == 404
+
+
+def test_note_conflicts_are_scoped_and_require_a_valid_timestamp(nb):
+    path = f"/subjects/{nb['sid']}/notes/{nb['note']}"
+    other_path = f"/subjects/{nb['other_sid']}/notes/{nb['note']}"
+    for url, stamp, expected in (
+        (other_path, "2026-01-01T00:00:00Z", 404),
+        (path, "2026-01-01T00:00:00", 422),
+        (path, "invalid", 422),
+    ):
+        version = {"expected_updated_at": stamp}
+        for result in (
+            client.put(url, headers=nb["h"], json={**version, "title": "Unrelated"}),
+            client.delete(url, headers=nb["h"], params=version),
+        ):
+            assert result.status_code == expected
+            assert "current_note" not in result.json()
+    assert client.get(path, headers=nb["h"]).json()["title"] == "SYNTHETIC note"
+
+
+def test_concurrent_note_updates_accept_exactly_one_writer(nb):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = f"/subjects/{nb['sid']}/notes/{nb['note']}"
+    stamp = client.get(path, headers=nb["h"]).json()["updated_at"]
+    start = Barrier(2)
+
+    def write(text):
+        start.wait(timeout=10)
+        return client.put(path, headers=nb["h"], json={"expected_updated_at": stamp, "content": text})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(write, ["Concurrent A", "Concurrent B"]))
+    winner, loser = sorted(results, key=lambda response: response.status_code)
+    assert (winner.status_code, loser.status_code) == (200, 409)
+    assert loser.json()["current_note"] == winner.json() == client.get(path, headers=nb["h"]).json()
+
+
 def test_autosave_allows_title_only_notes_and_clearing_the_body(nb):
     base = f"/subjects/{nb['sid']}/notes"
     created = client.post(base, json={"title": "Lecture notes", "content": ""}, headers=nb["h"])

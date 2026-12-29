@@ -4451,3 +4451,13 @@ body .source-row-menu.notebook-overflow-menu .menu-item-danger:hover { backgroun
   font-weight: 600;
   text-decoration: underline;
 }
+.studio-note .note-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  color: var(--color-text-primary);
+}
+.studio-note .note-conflict-actions button {
+  min-height: var(--size-32);
+  text-underline-offset: var(--space-1);
+}

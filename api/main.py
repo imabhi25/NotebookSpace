@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 import psycopg
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, field_validator
 
 from answering.answer import answer_question
 from answering.llm import LLMServiceError
@@ -38,6 +38,7 @@ from db.connection import transaction
 from db import demo_corpus
 from db.demo_corpus import is_demo_mode
 from db.notebook_store import (
+    NoteConflictError,
     NoteRemovedError,
     TurnChangedError,
     change_requested_turn,
@@ -121,6 +122,14 @@ async def _turn_changed_handler(request: Request, exc: TurnChangedError) -> JSON
 @app.exception_handler(NoteRemovedError)
 async def _note_removed_handler(request: Request, exc: NoteRemovedError) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": "This note was deleted while it was being saved."})
+
+
+@app.exception_handler(NoteConflictError)
+async def _note_conflict_handler(request: Request, exc: NoteConflictError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={
+        "detail": "This note has changed since you opened it.",
+        "current_note": exc.current_note,
+    })
 
 
 @app.exception_handler(psycopg.errors.InvalidTextRepresentation)
@@ -524,6 +533,7 @@ class NoteCreateRequest(BaseModel):
 
 
 class NoteUpdateRequest(BaseModel):
+    expected_updated_at: AwareDatetime | None = None
     title: Optional[str] = Field(default=None, max_length=200)
     content: Optional[str] = Field(default=None, max_length=100000)
 
@@ -1989,16 +1999,15 @@ def update_note_endpoint(
     payload: NoteUpdateRequest,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    existing = get_note_by_id(user_id=current_user["id"], note_id=note_id)
-    if not existing or existing["subject_id"] != subject_id:
-        raise HTTPException(status_code=404, detail="Note not found.")
     updated = update_note(
         user_id=current_user["id"],
+        subject_id=subject_id,
         note_id=note_id,
         title=payload.title,
         content=payload.content,
+        expected_updated_at=payload.expected_updated_at,
     )
-    if not updated or updated["subject_id"] != subject_id:
+    if not updated:
         raise HTTPException(status_code=404, detail="Note not found.")
     return updated
 
@@ -2007,12 +2016,15 @@ def update_note_endpoint(
 def delete_note_endpoint(
     subject_id: str,
     note_id: str,
+    expected_updated_at: AwareDatetime | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    existing = get_note_by_id(user_id=current_user["id"], note_id=note_id)
-    if not existing or existing["subject_id"] != subject_id:
-        raise HTTPException(status_code=404, detail="Note not found.")
-    deleted = delete_note(user_id=current_user["id"], note_id=note_id)
+    deleted = delete_note(
+        user_id=current_user["id"],
+        subject_id=subject_id,
+        note_id=note_id,
+        expected_updated_at=expected_updated_at,
+    )
     if not deleted:
         raise HTTPException(status_code=404, detail="Note not found.")
     return {"message": "Note successfully deleted."}
