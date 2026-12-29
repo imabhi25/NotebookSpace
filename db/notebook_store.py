@@ -612,7 +612,7 @@ def update_source_title(
                 cur.execute(
                     """
                     UPDATE sources
-                    SET title = %s, updated_at = CURRENT_TIMESTAMP
+                    SET title = %s, updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
                     WHERE id = %s AND user_id = %s
                     RETURNING id, subject_id, user_id, title, file_name, source_type, status, version, updated_at;
                     """,
@@ -635,6 +635,10 @@ def update_source_title(
                 }
 
 
+class SourceChangedError(Exception):
+    """An interrupted import no longer owns the source it started processing."""
+
+
 def update_source_status(
     source_id: str | UUID,
     status: str,
@@ -648,11 +652,16 @@ def update_source_status(
     source_type: str | None = None,
     title: str | None = None,
     db_url: str | None = None,
-) -> None:
+    *,
+    processing_revision: str | None = None,
+) -> str:
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
-                updates = ["status = %s", "error_message = %s", "updated_at = CURRENT_TIMESTAMP"]
+                updates = [
+                    "status = %s", "error_message = %s",
+                    "updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')",
+                ]
                 params: list[Any] = [status, error_message]
 
                 if page_count is not None:
@@ -683,11 +692,17 @@ def update_source_status(
                         updates.append("source_url = NULL")
 
                 params.append(str(source_id))
-                query = f"UPDATE sources SET {', '.join(updates)} WHERE id = %s RETURNING subject_id;"
+                query = f"UPDATE sources SET {', '.join(updates)} WHERE id = %s"
+                if processing_revision is not None:
+                    query += " AND status = 'processing' AND updated_at = %s::timestamptz"
+                    params.append(processing_revision)
+                query += " RETURNING subject_id, updated_at"
                 cur.execute(query, tuple(params))
                 row = cur.fetchone()
-                if row and status == "ready":
-                    _touch_subject(cur, row[0])
+                if not row:
+                    raise SourceChangedError
+                _touch_subject(cur, row[0])
+                return row[1].isoformat()
 
 
 def fail_stale_processing_sources(
@@ -708,6 +723,7 @@ def fail_stale_processing_sources(
                     """
                     UPDATE sources
                     SET status = 'failed',
+                        updated_at = clock_timestamp(),
                         error_message = 'Processing was interrupted before it finished. Retry to process this source again.'
                     WHERE subject_id = %s AND user_id = %s AND status = 'processing'
                       AND updated_at < CURRENT_TIMESTAMP - make_interval(mins => %s);
@@ -721,14 +737,18 @@ def delete_source(
     user_id: str | UUID,
     source_id: str | UUID,
     db_url: str | None = None,
+    *,
+    processing_revision: str | None = None,
 ) -> bool:
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
                 # Chunks cascade delete automatically
                 cur.execute(
-                    "DELETE FROM sources WHERE id = %s AND user_id = %s RETURNING subject_id;",
-                    (str(source_id), str(user_id)),
+                    """DELETE FROM sources WHERE id = %s AND user_id = %s
+                       AND (%s::timestamptz IS NULL OR (status = 'processing' AND updated_at = %s::timestamptz))
+                       RETURNING subject_id""",
+                    (str(source_id), str(user_id), processing_revision, processing_revision),
                 )
                 row = cur.fetchone()
                 if row:

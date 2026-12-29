@@ -130,7 +130,7 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 | Check | Result |
 | --- | --- |
 | Frontend tests (Vitest) | 414 passing |
-| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 367 passing |
+| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 377 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
 | MDN HTTP Observatory | A+ |
@@ -149,4 +149,8 @@ Notebook chat, `/ask` and `/search` accept 1 to 4,000 Unicode characters after t
 
 Note clients should send the full `updated_at` string as `expected_updated_at` in the PUT body or DELETE query. Keep the time zone and microseconds. A stale write returns HTTP 409 with the owner's `current_note`. A retry of an already applied edit returns that note without changing the timestamp. Older clients can omit the check. To reconcile an interrupted create, pass its `request_id` as `pending_request_id` when listing notes. Only a matching note in that notebook returns the ID.
 
-Roll out the API before the frontend so the server understands request IDs, stopping and deleting turns, public passage selection, and sample replacement.
+Use the same full revision for session and source renames (PUT body), deletion (DELETE query), and source retries (POST query). To clear a chat, POST the reviewed message IDs as `expected_message_ids` to the conversation's `/messages/clear` route. A conflict leaves the entire chat intact.
+
+To replace a source, PUT the multipart fields `file` and `expected_updated_at` to the source's `/replace` route. The original stays available until the complete file and search index can be saved together. The older POST method keeps its legacy failure behavior. Never retry a rejected PUT as a POST.
+
+Roll out the API before the frontend so the server understands guarded writes and replacements. Reload open tabs after deployment.

@@ -555,6 +555,110 @@ def test_clear_is_scoped_atomic_and_independent_of_question_limits(nb):
     assert client.post(url, json={"question": "Still available?"}, headers=nb["h"]).status_code == 200
 
 
+@pytest.mark.parametrize("failure", ["blank", "unsupported", "embedding", "database"])
+def test_replacement_failure_preserves_ready_source_and_passages(nb, monkeypatch, failure):
+    from api import main
+
+    url = f"/subjects/{nb['sid']}/sources/{nb['src']}"
+    before = client.get(url, headers=nb["h"]).json()
+    assert before["status"] == "ready" and before["passages"]
+    file = ("lecture.txt", b"New material on graphs.")
+    if failure == "blank":
+        file = ("empty.txt", b"  \n")
+    elif failure == "unsupported":
+        file = ("notes.csv", b"abc")
+    else:
+        def fail(*args, **kwargs):
+            raise RuntimeError("private processing detail")
+        monkeypatch.setattr(main, "embed_batch" if failure == "embedding" else "update_source_status", fail)
+    response = client.put(url + "/replace", data={"expected_updated_at": before["updated_at"]},
+                          files={"file": file}, headers=nb["h"])
+    assert response.status_code in (400, 422, 503)
+    assert "private processing detail" not in response.text
+    assert client.get(url, headers=nb["h"]).json() == before
+
+
+def test_source_review_guards_rename_removal_retry_and_replacement(nb):
+    url = f"/subjects/{nb['sid']}/sources/{nb['src']}"
+    h = nb["h"]
+    before = client.get(url, headers=h).json()
+    guard = {"expected_updated_at": before["updated_at"]}
+    assert client.put(url, headers=h, json={"title": "My notes", **guard}).is_success
+    file = {"file": ("new.md", b"Updated guide to graph algorithms.")}
+    assert client.put(url + "/replace", data=guard, files=file, headers=h).status_code == 409
+    assert client.put(url, json={"title": "Outdated", **guard}, headers=h).status_code == 409
+    assert client.post(url + "/retry", params=guard, headers=h).status_code == 409
+    assert client.delete(url, params=guard, headers=h).status_code == 409
+    renamed = client.get(url, headers=h).json()
+    assert renamed["title"] == "My notes" and renamed["passages"][0]["id"] == before["passages"][0]["id"]
+    reviewed = {"expected_updated_at": renamed["updated_at"]}
+    assert client.put(url + "/replace", files=file, headers=h).status_code == 422
+    assert client.put(url + "/replace", files=file, data=reviewed, headers=h).is_success
+    after = client.get(url, headers=h).json()
+    assert after["version"] == before["version"] + 1 and after["id"] == before["id"]
+    assert after["title"] == "My notes" and after["file_name"] == "new.md"
+    assert after["source_type"] == "markdown" and after["source_url"] is None
+    assert "graph algorithms" in after["raw_content"] and "graph algorithms" in after["passages"][0]["text"]
+    assert client.delete(url, params=reviewed, headers=h).status_code == 409
+    assert client.delete(url, params={"expected_updated_at": after["updated_at"]}, headers=h).is_success
+
+
+def test_change_during_embedding_cancels_replacement_without_holding_the_notebook_lock(nb, monkeypatch):
+    from api import main
+
+    url = f"/subjects/{nb['sid']}/sources/{nb['src']}"
+    h = nb["h"]
+    before = client.get(url, headers=h).json()
+    embed = main.embed_batch
+
+    def concurrent_rename(texts):
+        assert client.put(url, json={"title": "Changed in another tab"}, headers=h).is_success
+        return embed(texts)
+
+    monkeypatch.setattr(main, "embed_batch", concurrent_rename)
+    response = client.put(url + "/replace", headers=h, data={"expected_updated_at": before["updated_at"]},
+                          files={"file": ("new.txt", b"Replacement lecture on graphs.")})
+    assert response.status_code == 409
+    current = client.get(url, headers=h).json()
+    assert current["title"] == "Changed in another tab"
+    assert current["raw_content"] == before["raw_content"] and current["version"] == before["version"]
+
+
+@pytest.mark.parametrize("old_fetch_succeeds", [True, False])
+def test_late_url_import_cannot_overwrite_or_remove_its_replacement(nb, monkeypatch, old_fetch_succeeds):
+    from api import main
+
+    base, h = f"/subjects/{nb['sid']}/sources", nb["h"]
+    stored = []
+
+    def late_fetch(url, title):
+        # Let the interruption timeout release this slot, then replace the
+        # expired URL before its original network request comes back.
+        with get_connection() as conn, conn.transaction():
+            source_id = str(conn.execute(
+                """UPDATE sources SET updated_at = clock_timestamp() - interval '1 day'
+                   WHERE subject_id = %s AND source_url = %s RETURNING id""",
+                (nb["sid"], url),
+            ).fetchone()[0])
+        failed = next(s for s in client.get(base, headers=h).json() if s["id"] == source_id)
+        assert failed["status"] == "failed"
+        path = f"{base}/{source_id}"
+        response = client.put(path + "/replace", headers=h, data={"expected_updated_at": failed["updated_at"]},
+                              files={"file": ("current.txt", b"Current material about networks.")})
+        assert response.is_success
+        stored.append((path, client.get(path, headers=h).json()))
+        if old_fetch_succeeds:
+            return "Old name", [("old.txt", 1, "Stale material from the previous URL.")]
+        raise main.SourceInputError("The old request timed out.")
+
+    monkeypatch.setattr(main, "fetch_and_parse_url", late_fetch)
+    response = client.post(base + "/url", headers=h, json={"url": "https://example.org/lecture"})
+    assert len(stored) == 1
+    path, replaced = stored[0]
+    assert client.get(path, headers=h).json() == replaced
+    assert response.status_code == 409
+
+
 def test_stale_session_mutations_leave_new_messages_and_titles_intact(nb):
     url = f"/subjects/{nb['sid']}/conversations/{nb['conv']}"
     headers = nb["h"]
