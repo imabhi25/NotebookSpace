@@ -84,6 +84,8 @@ npm ci
 npm run dev
 ```
 
+To preview the production build locally, run `npm run build` and `npm run preview` in `frontend`. The default build sends `/api` requests to the preview server, which forwards them to the local API on port 8000.
+
 To run the backend in Docker instead:
 
 ```bash
@@ -100,14 +102,21 @@ CI=true pytest -q -rs          # use a migrated test database and fail on skippe
 node scripts/check-visual-tokens.cjs
 ```
 
-The Chromium guest journey covers sample creation, citations, dropped note and chat responses, offline Markdown export, recovery after reload, two-tab note conflicts, browser Back, mobile controls, source selection, failed chat switches, cross-tab reset and workspace isolation. Run the API with `LLM_PROVIDER=fake` and use a disposable local database. Start the two servers in separate terminals, then run the checks from the repository root.
+GitHub Actions runs both Chromium walkthroughs against the built app. To run the same checks from the repository root, export `DATABASE_URL` for a disposable, migrated local database. The runner starts the API with a fake answer provider and real embeddings, serves the preview and stops both servers when finished. Leave ports 8000 and 4173 free. If Chromium is already installed, set `CHROMIUM_EXECUTABLE_PATH` to its executable and skip the browser download.
+
+```bash
+python -m pip install playwright==1.66.1
+python -m playwright install chromium
+(cd frontend && npm ci && VITE_API_BASE_URL=/api npm run build)
+python tests/run_browser_checks.py
+```
+
+The first walkthrough covers sample creation, citations, dropped note and chat responses, offline Markdown export, recovery after reload, two-tab note conflicts, browser Back, mobile controls, source selection, failed chat switches, cross-tab reset and workspace isolation. To debug one walkthrough at a time, use the same test database and start these servers in separate terminals.
 
 ```bash
 LLM_PROVIDER=fake uvicorn api.main:app --host 127.0.0.1 --port 8000
 (cd frontend && VITE_API_BASE_URL=http://127.0.0.1:8000 npm run dev -- --host 127.0.0.1 --port 5173 --strictPort)
 
-python -m pip install playwright
-python -m playwright install chromium
 python tests/verify_guest_journey.py
 python tests/verify_remaining_flows.py
 ```

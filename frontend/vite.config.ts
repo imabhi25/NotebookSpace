@@ -20,6 +20,22 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   return {
     plugins: [react(), preconnectApi(process.env.VITE_API_BASE_URL || env.VITE_API_BASE_URL)],
+    // A production build uses same-origin /api routes. Mirror the hosted
+    // rewrite in local preview so it talks to the developer's FastAPI server.
+    preview: {
+      // A bundle built with a remote API override must never send walkthrough
+      // traffic to that API. Keep ordinary previews configurable.
+      headers: process.env.NOTEBOOKSPACE_BROWSER_CHECKS === '1'
+        ? { 'Content-Security-Policy': "connect-src 'self'" }
+        : undefined,
+      proxy: {
+        '^/api(?:/|$)': {
+          target: 'http://127.0.0.1:8000',
+          changeOrigin: true,
+          rewrite: (path) => path.replace(/^\/api/, ''),
+        },
+      },
+    },
     test: {
       globals: true,
       environment: 'jsdom',
