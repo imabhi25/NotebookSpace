@@ -616,6 +616,37 @@ def test_sample_reset_rolls_back_and_preserves_the_previous_notebook(auth_header
     assert len(client.get("/subjects", headers=auth_headers).json()) == 10
 
 
+def test_reset_preserves_edits_before_confirmation_and_during_sample_creation(auth_headers, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import api.main as main
+
+    sample = client.post("/subjects/sample", headers=auth_headers).json()
+    sid = sample["id"]
+    path = f"/subjects/{sid}"
+    revision = client.get(path, headers=auth_headers).json()["updated_at"]
+    params = {"replace_subject_id": sid, "expected_updated_at": revision}
+    note = client.post(path + "/notes", headers=auth_headers, json={"title": "Plan", "content": "Before"}).json()
+    assert client.post("/subjects/sample", params=params, headers=auth_headers).status_code == 409
+
+    build = main._build_sample
+
+    def update_while_building(user):
+        replacement = build(user)
+        # A separate connection commits the edit outside the reset transaction.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            edit = pool.submit(
+                client.put, path + "/notes/" + note["id"], headers=auth_headers, json={"content": "During"},
+            ).result(timeout=10)
+        assert edit.status_code == 200
+        return replacement
+
+    params["expected_updated_at"] = client.get(path, headers=auth_headers).json()["updated_at"]
+    monkeypatch.setattr(main, "_build_sample", update_while_building)
+    assert client.post("/subjects/sample", params=params, headers=auth_headers).status_code == 409
+    assert [n["id"] for n in client.get("/subjects", headers=auth_headers).json()] == [sid]
+    assert client.get(path + "/notes", headers=auth_headers).json()[0]["content"] == "During"
+
+
 def test_cannot_reset_another_users_sample(auth_headers, other_user_headers):
     sample = client.post("/subjects/sample", headers=auth_headers).json()
     response = client.post("/subjects/sample", params={"replace_subject_id": sample["id"]}, headers=other_user_headers)

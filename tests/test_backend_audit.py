@@ -134,6 +134,22 @@ def test_recent_notebooks_follow_real_edits_but_not_a_replayed_save(nb):
     check_write("DELETE", conversation)
 
 
+def test_delete_confirmation_only_removes_the_notebook_revision_that_was_reviewed(nb):
+    h = nb["h"]
+    path = f"/subjects/{nb['sid']}"
+    original = client.get(path, headers=h).json()
+    note = client.post(path + "/notes", headers=h, json={"title": "Other tab", "content": "New work"}).json()
+    stale = {"expected_updated_at": original["updated_at"]}
+    assert client.delete(path, headers=h, params=stale).status_code == 409
+    assert client.delete(path, headers=h, params={"expected_updated_at": "invalid"}).status_code == 422
+    assert note in client.get(path + "/notes", headers=h).json()
+    updated = client.get(path, headers=h).json()
+    revision = {"expected_updated_at": updated["updated_at"]}
+    assert client.delete(path, headers=h, params=revision).status_code == 200
+    assert client.delete(path, headers=h, params=revision).status_code == 404
+    assert client.get(f"/subjects/{nb['other_sid']}", headers=h).status_code == 200
+
+
 def test_note_create_is_idempotent_per_notebook_even_after_edits(nb):
     url = f"/subjects/{nb['sid']}/notes"
     data = {"request_id": str(uuid.uuid4()), "title": "Same title", "content": "First"}

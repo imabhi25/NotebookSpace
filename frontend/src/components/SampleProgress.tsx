@@ -7,6 +7,7 @@ export interface SampleProgressState {
   /** 1-based step now running; 0 before the first starts. */
   step: number;
   error: string | null;
+  retryable?: boolean;
   startedAt: number;
   /** When each step finished, in order (ms since epoch). */
   doneAt: number[];
@@ -75,7 +76,7 @@ export const SampleProgress: React.FC<SampleProgressProps> = ({ state, onDismiss
           <div className="sample-progress-error" role="alert">
             <p>{state.error}</p>
             <div className="sample-progress-actions">
-              <button type="button" className="btn btn-primary" onClick={onRetry}>Try again</button>
+              {state.retryable !== false && <button type="button" className="btn btn-primary" onClick={onRetry}>Try again</button>}
               <button type="button" className="btn btn-secondary" onClick={onDismiss}>Close</button>
             </div>
           </div>

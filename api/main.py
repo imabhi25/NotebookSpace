@@ -1,5 +1,6 @@
 import asyncio
 from collections import defaultdict
+from datetime import datetime
 import hashlib
 import io
 import logging
@@ -998,10 +999,15 @@ def update_subject_endpoint(
 @app.delete("/subjects/{subject_id}")
 def delete_subject_endpoint(
     subject_id: str,
+    expected_updated_at: AwareDatetime | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
-    deleted = delete_subject(user_id=current_user["id"], subject_id=subject_id)
+    deleted = delete_subject(
+        user_id=current_user["id"], subject_id=subject_id, expected_updated_at=expected_updated_at,
+    )
     if not deleted:
+        if expected_updated_at and get_subject_by_id(user_id=current_user["id"], subject_id=subject_id):
+            raise HTTPException(status_code=409, detail="This notebook changed. Review it before deleting it.")
         raise HTTPException(status_code=404, detail="Subject not found.")
     invalidate_retrieval_map_cache(subject_id)
     return {"message": "Subject successfully deleted."}
@@ -1103,6 +1109,7 @@ _SAMPLE_ANNOUNCEMENT = (
 @app.post("/subjects/sample")
 def create_sample_subject_endpoint(
     replace_subject_id: UUID | None = None,
+    expected_updated_at: AwareDatetime | None = None,
     current_user: dict[str, Any] = Depends(get_current_user_or_404),
 ):
     """Create both sample sources and the cited conversation in one transaction."""
@@ -1114,12 +1121,19 @@ def create_sample_subject_endpoint(
                 previous = get_subject_by_id(user_id=user_id, subject_id=replace_subject_id)
                 if not previous or previous["name"] != _SAMPLE_NAME or previous["course_code"] != "CS 401":
                     raise HTTPException(status_code=404, detail="Sample notebook not found.")
+                revision = datetime.fromisoformat(previous["updated_at"])
+                if expected_updated_at and expected_updated_at != revision:
+                    raise HTTPException(status_code=409, detail="This sample changed. Review it before resetting it.")
             _check_subject_limit(count - int(replace_subject_id is not None))
             result = _build_sample(current_user)
             if not result or result["source_count"] != 2:
                 raise RuntimeError("Sample sources incomplete")
-            if replace_subject_id and not delete_subject(user_id=user_id, subject_id=replace_subject_id):
-                raise HTTPException(status_code=409, detail="The sample changed. Refresh the notebook list.")
+            # Building the replacement can take seconds. Roll back the entire
+            # replacement if the original changed while we prepared it.
+            if replace_subject_id and not delete_subject(
+                user_id=user_id, subject_id=replace_subject_id, expected_updated_at=revision,
+            ):
+                raise HTTPException(status_code=409, detail="This sample changed. Review it before resetting it.")
     except HTTPException:
         raise
     except Exception as exc:

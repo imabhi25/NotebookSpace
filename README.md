@@ -24,6 +24,7 @@ On two 30-question sets from an OpenStax textbook, the hybrid retriever found th
 - **Retrieval inspector.** A 2D PCA plot of the query against chunk embeddings, ranked passages with raw vs. boosted scores, and a slider to tune the hybrid (semantic + keyword) weighting.
 - **Note studio.** Write rich-text notes or save an answer with its citations. If another tab changes a note, choose **Save as copy** to keep both versions or **Use saved version** to review the newer one. A stale tab cannot delete that newer version. Markdown export includes both versions during a conflict.
 - **Draft recovery.** When browser storage is available, the tab keeps an unsaved note in session storage for that guest and notebook. Reload the same tab to recover it. Saving or discarding the draft clears the local copy. If storage is blocked, keep the tab open and use **Export notes** to download a Markdown backup.
+- **Notebook deletion and sample reset.** If another tab saves changes after you open the notebook list, review the notebook and confirm the action again. Reset also preserves changes made while the new sample is being prepared.
 - **Workspace recovery.** If chat history fails to load, retry that conversation while keeping the editor open. If another tab resets the guest workspace, download the open unsaved note and question as Markdown before continuing. This download stays local.
 - **Chat history.** Open the clock icon and choose the menu beside a session to rename or delete it. Deleting a session removes its messages and unsent question from this tab. Notes, sources and other sessions stay intact. Deleting the last session opens a fresh one.
 - **Automatic titles.** Removing the first question moves the automatic title to the next question. Clearing history resets that title to “New Conversation”. NotebookSpace identifies automatic titles by matching the first 40 characters of the question and any trailing ellipsis.
@@ -119,8 +120,8 @@ Use `FRONTEND_URL` to target another local build, `CHROMIUM_EXECUTABLE_PATH` to 
 
 | Check | Result |
 | --- | --- |
-| Frontend tests (Vitest) | 406 passing |
-| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 360 passing |
+| Frontend tests (Vitest) | 411 passing |
+| Backend tests (Pytest, PostgreSQL 16 with pgvector) | 362 passing |
 | Lighthouse (Performance / Accessibility / Best Practices / SEO) | 100 / 100 / 100 / 100 |
 | PageSpeed Insights (Mobile) | 99 / 100 / 100 / 100 |
 | MDN HTTP Observatory | A+ |

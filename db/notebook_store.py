@@ -130,7 +130,11 @@ def subject_creation(user_id: str | UUID) -> Iterator[int]:
 
 def _touch_subject(cur, subject_id: str | UUID) -> None:
     """Keep the library's Recent order in the same transaction as the actual edit."""
-    cur.execute("UPDATE subjects SET updated_at = clock_timestamp() WHERE id = %s", (str(subject_id),))
+    cur.execute(
+        """UPDATE subjects SET updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+           WHERE id = %s""",
+        (str(subject_id),),
+    )
 
 
 def create_subject(
@@ -317,7 +321,7 @@ def update_subject(
                         description = %s,
                         is_archived = %s,
                         settings = %s::jsonb,
-                        updated_at = CURRENT_TIMESTAMP
+                        updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
                     WHERE id = %s AND user_id = %s;
                     """,
                     (
@@ -369,13 +373,16 @@ def delete_subject(
     user_id: str | UUID,
     subject_id: str | UUID,
     db_url: str | None = None,
+    *,
+    expected_updated_at: datetime | None = None,
 ) -> bool:
     with get_connection(db_url) as conn:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM subjects WHERE id = %s AND user_id = %s;",
-                    (str(subject_id), str(user_id)),
+                    """DELETE FROM subjects WHERE id = %s AND user_id = %s
+                       AND (%s::timestamptz IS NULL OR updated_at = %s)""",
+                    (str(subject_id), str(user_id), expected_updated_at, expected_updated_at),
                 )
                 return cur.rowcount > 0
 

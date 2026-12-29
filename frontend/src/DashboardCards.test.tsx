@@ -1,6 +1,9 @@
 import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { DashboardView } from './components/DashboardView';
+import { api, ApiError } from './api';
+import App from './App';
+import { noteDraftKey } from './noteDraft';
 
 const noop = async () => {};
 const subject = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
@@ -19,6 +22,78 @@ const props = {
 };
 
 describe('Notebook launcher grid', () => {
+  it('keeps the confirmation in place while the delete request is pending', async () => {
+    let finish!: () => void;
+    const onDeleteSubject = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    render(<DashboardView {...props} onDeleteSubject={onDeleteSubject} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Algorithms' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }));
+    fireEvent.click(screen.getByTestId('confirm-delete-subject-btn'));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByRole('dialog')).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByTestId('confirm-delete-subject-btn')).toBeDisabled();
+    finish();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('checks a missing delete response before dropping local recovery data', async () => {
+    const key = noteDraftKey('guest', 'a')!;
+    sessionStorage.setItem(key, 'local draft');
+    vi.spyOn(api, 'ensureSession').mockResolvedValue({ id: 'guest', email: 'Guest Workspace' });
+    const list = vi.spyOn(api, 'getSubjects').mockResolvedValue(subjects);
+    vi.spyOn(api, 'deleteSubject').mockRejectedValue(new ApiError(404, 'Not found'));
+    try {
+      render(<App />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Options for Algorithms' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }));
+      fireEvent.click(screen.getByTestId('confirm-delete-subject-btn'));
+      expect(await screen.findByRole('alert')).toHaveTextContent('Could not delete');
+      expect(sessionStorage.getItem(key)).toBe('local draft');
+      list.mockResolvedValue(subjects.slice(1));
+      fireEvent.click(screen.getByTestId('confirm-delete-subject-btn'));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(sessionStorage.getItem(key)).toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+      sessionStorage.removeItem(key);
+    }
+  });
+
+  it('pins delete to the reviewed revision and offers a fresh look after a conflict', async () => {
+    const onDeleteSubject = vi.fn().mockRejectedValue(new ApiError(409, 'Notebook changed'));
+    const onOpenSubject = vi.fn();
+    render(<DashboardView {...props} onOpenSubject={onOpenSubject} onDeleteSubject={onDeleteSubject} />);
+    const show = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Options for Algorithms' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }));
+    };
+    show();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onDeleteSubject).not.toHaveBeenCalled();
+    show();
+    fireEvent.click(screen.getByTestId('confirm-delete-subject-btn'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Nothing was deleted');
+    expect(onDeleteSubject).toHaveBeenCalledExactlyOnceWith('a', subjects[0].updated_at);
+    expect(screen.queryByTestId('confirm-delete-subject-btn')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Review notebook' }));
+    expect(onOpenSubject).toHaveBeenCalledWith('a');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('keeps a failed deletion open and allows retry only for the same version', async () => {
+    const onDeleteSubject = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(undefined);
+    const { rerender } = render(<DashboardView {...props} onDeleteSubject={onDeleteSubject} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Options for Algorithms' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }));
+    fireEvent.click(screen.getByTestId('confirm-delete-subject-btn'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Check your connection');
+    rerender(<DashboardView {...props} subjects={[{ ...subjects[0], updated_at: '2026-11-01T00:00:00Z' }]}
+      onDeleteSubject={onDeleteSubject} />);
+    fireEvent.click(screen.getByTestId('confirm-delete-subject-btn'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onDeleteSubject.mock.calls).toEqual([['a', subjects[0].updated_at], ['a', subjects[0].updated_at]]);
+  });
+
   it('ignores surrounding whitespace in a pasted search term', () => {
     render(<DashboardView {...props} />);
     fireEvent.change(screen.getByPlaceholderText('Search notebooks…'), { target: { value: '  EECS 3101  ' } });
@@ -131,7 +206,7 @@ describe('Notebook launcher grid', () => {
       expect(replace).not.toHaveBeenCalled();
       fireEvent.click(upgrade);
       await waitFor(() => expect(upgrade).toBeEnabled());
-      expect(replace).toHaveBeenCalledWith('demo');
+      expect(replace).toHaveBeenCalledWith({ id: 'demo', updated_at: sample.updated_at });
       expect(remove).not.toHaveBeenCalled();
     } finally {
       confirm.mockRestore();

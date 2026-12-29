@@ -27,6 +27,16 @@ describe('SampleProgress', () => {
     expect(screen.getByTestId('sample-progress')).toHaveTextContent(`Step 2 of ${SAMPLE_STEPS.length}: ${SAMPLE_STEPS[1]}`);
   });
 
+  it('requires a fresh confirmation instead of retrying a reset after the sample changes', () => {
+    const onDismiss = vi.fn();
+    render(<SampleProgress state={{ ...base, step: 2, error: 'This sample changed.', retryable: false }}
+      onDismiss={onDismiss} onRetry={vi.fn()} />);
+    expect(screen.getByRole('alert')).toHaveTextContent('This sample changed.');
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
   it('shows what failed on the stage that failed, with Try again and Close', () => {
     const onRetry = vi.fn();
     const onDismiss = vi.fn();

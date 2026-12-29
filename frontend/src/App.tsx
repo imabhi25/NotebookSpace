@@ -953,7 +953,7 @@ function NotebookApp({
   // The sample notebook is three real stages; each is shown as it runs so a cold start reads as progress.
   const [sampleProgress, setSampleProgress] = useState<SampleProgressState | null>(null);
   const sampleRunRef = useRef<AbortController | null>(null);
-  const sampleReplaceId = useRef<string>();
+  const sampleTarget = useRef<Pick<Subject, 'id' | 'updated_at'>>();
   const dismissSampleProgress = () => {
     sampleRunRef.current?.abort();
     sampleRunRef.current = null;
@@ -966,17 +966,18 @@ function NotebookApp({
       sampleRunRef.current = null;
     };
   }, [route]);
-  const handleCreateSampleSubject = async (replaceId?: string) => {
+  const handleCreateSampleSubject = async (replace?: Pick<Subject, 'id' | 'updated_at'>) => {
     if (sampleRunRef.current) return;
-    sampleReplaceId.current = replaceId;
+    sampleTarget.current = replace;
+    const replaceId = replace?.id;
     const run = new AbortController();
     sampleRunRef.current = run;
     const live = () => sampleRunRef.current === run && stillHere();
     const startedAt = Date.now();
     const doneAt: number[] = [];
     let step = 1;
-    const show = (error: string | null = null) => {
-      if (live()) setSampleProgress({ step, error, startedAt, doneAt: [...doneAt] });
+    const show = (error: string | null = null, retryable = true) => {
+      if (live()) setSampleProgress({ step, error, retryable, startedAt, doneAt: [...doneAt] });
     };
     try {
       show();
@@ -985,7 +986,7 @@ function NotebookApp({
       doneAt.push(Date.now());
       step = 2;
       show();
-      const subj = await api.createSampleSubject(replaceId);
+      const subj = await api.createSampleSubject(replaceId, replace?.updated_at);
       if (replaceId) {
         invalidateNotebook(replaceId);
         clearNotebookDrafts(currentUser?.id, replaceId);
@@ -1005,7 +1006,14 @@ function NotebookApp({
       setSampleProgress(null);
       navigateTo('workspace', subj.id);
     } catch (err: any) {
-      show(err?.message || 'The sample notebook could not be created.');
+      if (live() && replaceId && err instanceof ApiError && [404, 409].includes(err.status)) {
+        invalidateNotebook(replaceId);
+        retryLoad();
+        show(err.status === 409 ? 'This sample changed. Review it before resetting it.'
+          : 'This sample is no longer available. Check the refreshed notebook list.', false);
+      } else {
+        show(err?.message || 'The sample notebook could not be created.');
+      }
     } finally {
       if (sampleRunRef.current === run) sampleRunRef.current = null;
     }
@@ -1026,8 +1034,20 @@ function NotebookApp({
     applySubjectUpdate(await api.restoreSubject(subjId), { is_archived: false });
   };
 
-  const handleDeleteSubject = async (subjId: string) => {
-    await api.deleteSubject(subjId);
+  const handleDeleteSubject = async (subjId: string, expectedUpdatedAt: string) => {
+    try {
+      await api.deleteSubject(subjId, expectedUpdatedAt);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        invalidateNotebook(subjId);
+        if (stillHere() && route.view === 'notebooks') retryLoad();
+      }
+      // A retry after a lost response may find the notebook already gone.
+      // Confirm it through the list before forgetting this tab's drafts.
+      if (!(error instanceof ApiError && error.status === 404)) throw error;
+      const notebooks = await api.getSubjects(true);
+      if (notebooks.some((n) => n.id === subjId)) throw error;
+    }
     clearNotebookDrafts(currentUser?.id, subjId);
     clearPrefetchCache();
     setSubjects((prev) => prev.filter((s) => s.id !== subjId));
@@ -1567,7 +1587,7 @@ function NotebookApp({
       )}
       {sampleProgress && (
         <SampleProgress state={sampleProgress} onDismiss={dismissSampleProgress}
-          onRetry={() => { void handleCreateSampleSubject(sampleReplaceId.current); }} />
+          onRetry={() => { void handleCreateSampleSubject(sampleTarget.current); }} />
       )}
     </div>
   );

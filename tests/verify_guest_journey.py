@@ -76,6 +76,16 @@ def check_recovery(page: Page, sample_id: str) -> None:
     expect(page.get_by_test_id("answer-view")).to_be_visible()
     assert token == page.evaluate("localStorage.getItem('notebook_auth_token')")
 
+    # Leave a deletion confirmation and a sample menu open in other tabs.
+    delete_tab = page.context.new_page()
+    reset_tab = page.context.new_page()
+    errors = []
+    for tab in (delete_tab, reset_tab):
+        tab.on("pageerror", lambda error: errors.append(str(error)))
+        tab.goto(FRONTEND_URL)
+        tab.get_by_role("button", name=re.compile("^Options for ")).first.click()
+    delete_tab.get_by_role("menuitem", name="Delete…").click()
+
     # Lose a response *after* the real server has committed the note.
     committed = []
 
@@ -102,6 +112,24 @@ def check_recovery(page: Page, sample_id: str) -> None:
     page.reload()
     expect(page.get_by_text("Retry exercise", exact=True)).to_have_count(1)
 
+    # Neither stale tab may delete the newly committed work.
+    with expect_write(delete_tab, f"/subjects/{sample_id}", "DELETE") as stale_delete:
+        delete_tab.get_by_test_id("confirm-delete-subject-btn").click()
+    assert stale_delete.value.status == 409
+    expect(delete_tab.get_by_role("alert")).to_contain_text("Nothing was deleted")
+    button(delete_tab, "Review notebook").click()
+    expect(delete_tab.get_by_text("Retry exercise", exact=True)).to_be_visible()
+    delete_tab.close()
+    reset_tab.once("dialog", lambda dialog: dialog.accept())
+    with expect_write(reset_tab, "/subjects/sample") as stale_reset:
+        reset_tab.get_by_test_id(f"reset-sample-{sample_id}").click()
+    assert stale_reset.value.status == 409
+    expect(reset_tab.get_by_role("alert")).to_contain_text("sample changed")
+    expect(button(reset_tab, "Try again")).to_have_count(0)
+    reset_tab.close()
+    assert not errors, errors
+    print("Stale delete and reset preserved the newer note.")
+
     # Replace the seeded notebook without a destructive client-side delete.
     button(page, "Back to notebooks").click()
     page.get_by_role("button", name=re.compile("^Options for ")).first.click()
@@ -109,6 +137,7 @@ def check_recovery(page: Page, sample_id: str) -> None:
     with expect_write(page, "/subjects/sample") as reset:
         page.get_by_test_id(f"reset-sample-{sample_id}").click()
     assert parse_qs(urlsplit(reset.value.url).query)["replace_subject_id"] == [sample_id]
+    assert "expected_updated_at" in parse_qs(urlsplit(reset.value.url).query)
     assert reset.value.ok and reset.value.json()["id"] != sample_id
     expect(page.get_by_test_id("conflict-view")).to_contain_text("5 percent per day")
     expect(page.get_by_text("Retry exercise", exact=True)).to_have_count(0)

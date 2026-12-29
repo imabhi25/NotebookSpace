@@ -194,6 +194,7 @@ async function rawApiFetch<T>(endpoint: string, options: RequestInit = {}): Prom
     // Allow for an idle API host to start. Session dialogs need a retry path
     // without interrupting long document uploads or generated answers.
     const bounded = !options.method || options.method === 'GET' || !needsSession
+      || (options.method === 'DELETE' && /^\/subjects\/[^/?]+(?:\?.*)?$/.test(endpoint))
       || endpoint.startsWith('/subjects/sample') || /\/(?:conversations|notes)(?:\/[^/?]+)?(?:\?.*)?$/.test(endpoint);
     const signal = options.signal ?? (bounded ? AbortSignal.timeout?.(90_000) : undefined);
     return fetch(url, { ...options, headers, signal });
@@ -408,8 +409,11 @@ export const api = {
     }
   },
 
-  async createSampleSubject(replaceId?: string): Promise<Subject> {
-    const query = replaceId ? `?replace_subject_id=${encodeURIComponent(replaceId)}` : '';
+  async createSampleSubject(replaceId?: string, expectedUpdatedAt?: string): Promise<Subject> {
+    const params = new URLSearchParams();
+    if (replaceId) params.set('replace_subject_id', replaceId);
+    if (replaceId && expectedUpdatedAt) params.set('expected_updated_at', expectedUpdatedAt);
+    const query = params.size ? '?' + params : '';
     return apiFetch<Subject>(`/subjects/sample${query}`, {
       method: 'POST',
     });
@@ -435,8 +439,9 @@ export const api = {
     });
   },
 
-  async deleteSubject(id: string): Promise<void> {
-    await apiFetch(`/subjects/${id}`, { method: 'DELETE' });
+  async deleteSubject(id: string, expectedUpdatedAt?: string): Promise<void> {
+    const query = expectedUpdatedAt ? '?expected_updated_at=' + encodeURIComponent(expectedUpdatedAt) : '';
+    await apiFetch(`/subjects/${id}${query}`, { method: 'DELETE' });
   },
 
   async archiveSubject(id: string): Promise<Subject> {
