@@ -105,10 +105,30 @@ def check_stop(page: Page) -> None:
 
 
 def check_replacement(page: Page, source: dict) -> None:
+    # An unreadable file must not retire the only copy of the lecture.
+    notices = []
+
+    def accept(dialog):
+        notices.append(dialog.message)
+        dialog.accept()
+
+    page.once("dialog", accept)
+    button(page, f"Options for {source['title']}").click()
+    with page.expect_file_chooser() as invalid:
+        page.get_by_role("menuitem", name="Replace", exact=True).click()
+    with expect_write(page, "/replace", "PUT") as refused:
+        invalid.value.set_files({"name": "blank.txt", "mimeType": "text/plain", "buffer": b"  \n"})
+    assert refused.value.status == 400
+    expect(button(page, f"Options for {source['title']}")).to_be_enabled()
+    assert len(notices) == 1 and "original source is unchanged" in notices[0]
+    page.reload()
+    expect(page.get_by_test_id("select-all-sources")).to_be_checked()
+    print("A blank replacement left the original source ready and selected after reload.")
+
     button(page, f"Options for {source['title']}").click()
     with page.expect_file_chooser() as picker:
         page.get_by_role("menuitem", name="Replace", exact=True).click()
-    with expect_write(page, "/replace") as replaced:
+    with expect_write(page, "/replace", "PUT") as replaced:
         picker.value.set_files({
             "name": "pointers-v2.txt", "mimeType": "text/plain",
             "buffer": b"Pointers hold memory addresses. Dereferencing a pointer accesses the value.",

@@ -54,6 +54,26 @@ describe('In-flight request deduplication', () => {
     expect(JSON.parse(String(options?.body))).toEqual({ expected_message_ids: ['one', 'two'] });
   });
 
+  it('sends the reviewed source revision on every mutation and uses the safe file endpoint', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => jsonResponse(200, {}));
+    const stamp = '2026-10-01T00:00:00.123456+00:00';
+    const file = new File(['New text'], 'week2.txt', { type: 'text/plain' });
+    await api.renameSource('subject', 'item', 'Week 2', stamp);
+    await api.retrySource('subject', 'item', stamp);
+    await api.deleteSource('subject', 'item', stamp);
+    await api.replaceSource('subject', 'item', file, stamp);
+    const [rename, retry, remove, replace] = fetch.mock.calls;
+    expect(JSON.parse(String(rename[1]?.body))).toEqual({ title: 'Week 2', expected_updated_at: stamp });
+    for (const [url] of [retry, remove]) {
+      expect(new URL(String(url)).searchParams.get('expected_updated_at')).toBe(stamp);
+    }
+    expect(String(replace[0])).toMatch(/\/sources\/item\/replace$/);
+    expect(replace[1]?.method).toBe('PUT');
+    const body = replace[1]?.body as FormData;
+    expect(body.get('expected_updated_at')).toBe(stamp);
+    expect(body.get('file')).toBe(file);
+  });
+
   it('sends full-precision note revisions and bounds every autosave and delete', async () => {
     const stamp = '2026-10-01T00:00:00.123456+00:00';
     const current = { id: 'note', subject_id: 'subject', updated_at: stamp };

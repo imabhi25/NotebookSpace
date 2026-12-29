@@ -7,6 +7,7 @@ interface SourceRowProps {
   /** Title shown in the list (auto-cleaned when enabled); the stored title is untouched. */
   displayTitle?: string;
   isSelected: boolean;
+  replacing?: boolean;
   onToggle: () => void;
   onView: () => void;
   /** Opens the source in the study panel's reader, on its first page. */
@@ -53,6 +54,7 @@ export const SourceRow: React.FC<SourceRowProps> = ({
   source: s,
   displayTitle,
   isSelected,
+  replacing,
   onToggle,
   onView,
   onRead,
@@ -175,8 +177,9 @@ export const SourceRow: React.FC<SourceRowProps> = ({
         <span className="sr-only">
           {info.label}{isReady ? `, ${s.page_count} ${s.page_count === 1 ? 'page' : 'pages'}, ready` : s.status === 'failed' ? `, failed: ${s.error_message || 'failed'}` : ''}
         </span>
-        {s.status === 'processing' && <span className="source-row-status status-processing">Processing...</span>}
-        {s.status === 'failed' && (
+        {replacing && <span className="source-row-status status-processing" role="status">Replacing…</span>}
+        {!replacing && s.status === 'processing' && <span className="source-row-status status-processing">Processing...</span>}
+        {!replacing && s.status === 'failed' && (
           <span className="source-row-status status-failed" title={s.error_message || 'Failed'}>
             Failed
           </span>
@@ -187,6 +190,7 @@ export const SourceRow: React.FC<SourceRowProps> = ({
         type="button"
         ref={buttonRef}
         className="source-row-more"
+        disabled={replacing}
         aria-haspopup="menu"
         aria-expanded={isMenuOpen}
         aria-label={`Options for ${s.title}`}
@@ -227,9 +231,13 @@ export const SourceRow: React.FC<SourceRowProps> = ({
                 Remove
               </button>
             </>
+          ) : !isReady ? (
+            <button type="button" className="notebook-menu-item menu-item-danger" role="menuitem" onClick={run(onRemove)}>
+              Remove
+            </button>
           ) : (
             <>
-              {onRead && isReady && (
+              {onRead && (
                 <button type="button" className="notebook-menu-item" role="menuitem" onClick={run(onRead)} data-testid={`source-read-${s.id}`}>
                   Read
                 </button>

@@ -586,12 +586,10 @@ function NotebookApp({
 
   // A 200 response can carry a failed source. Keep the row for Retry, leave it
   // out of the selection and surface the error without discarding pasted text.
-  const receiveSource = (source: Source, added = true) => {
+  const receiveSource = (source: Source) => {
     if (!stillHere()) return;
     const autoSelect = initialSelection(source.subject_id, [source]).length > 0;
-    setSources((prev) => added
-      ? [source, ...prev.filter((s) => s.id !== source.id)]
-      : prev.map((s) => s.id === source.id ? source : s));
+    setSources((prev) => [source, ...prev.filter((s) => s.id !== source.id)]);
     setSelectedSourceIds((prev) => {
       if (source.status !== 'ready') return prev.filter((id) => id !== source.id);
       if (prev.includes(source.id) || !autoSelect) return prev;
@@ -614,30 +612,47 @@ function NotebookApp({
     if (activeSubject) receiveSource(await api.urlSource(activeSubject.id, url, title));
   };
 
-  const handleRenameSource = async (sourceId: string, title: string) => {
-    if (!activeSubject) return;
-    const updated = await api.renameSource(activeSubject.id, sourceId, title);
-    if (!stillHere()) return;
-    setSources((prev) => prev.map((s) => (s.id === sourceId ? { ...s, title: updated.title } : s)));
-    void refreshStarters(activeSubject.id);
+  const changeSource = async (reviewed: Source, submit: () => Promise<Source | void>) => {
+    if (activeSubject?.id !== reviewed.subject_id || !stillHere()) return;
+    const { id, subject_id } = reviewed;
+    const apply = (latest?: Source) => {
+      if (!stillHere()) return;
+      // A delayed response must not undo a subsequent replacement or rename.
+      setSources(prev => prev.flatMap(s => {
+        if (s.id !== id || s.updated_at !== reviewed.updated_at) return [s];
+        return latest ? [{ ...s, ...latest }] : [];
+      }));
+      if (latest?.status !== 'ready') {
+        setSelectedSourceIds(prev => prev.filter(key => key !== id));
+      } else if (reviewed.status !== 'ready' && initialSelection(subject_id, [latest]).length) {
+        setSelectedSourceIds(prev => prev.includes(id) ? prev : [...prev, id]);
+      }
+      void refreshStarters(subject_id);
+    };
+    let updated: Source | void;
+    try {
+      updated = await submit();
+    } catch (err) {
+      // Only drop a missing source after the list confirms it is gone. Also
+      // reconcile a lost response without retrying a write on the user's behalf.
+      if (stillHere() && (!(err instanceof ApiError) || err.status === 404 || err.status === 409)) {
+        const list = await api.getSources(subject_id).catch(() => null);
+        if (list) apply(list.find(s => s.id === id));
+      }
+      throw err;
+    }
+    apply(updated || undefined);
+    if (updated?.status === 'failed') throw new Error(updated.error_message || 'Could not process this source.');
   };
 
-  const handleDeleteSource = async (sourceId: string) => {
-    if (!activeSubject) return;
-    await api.deleteSource(activeSubject.id, sourceId);
-    if (!stillHere()) return;
-    setSources((prev) => prev.filter((s) => s.id !== sourceId));
-    setSelectedSourceIds((prev) => prev.filter((id) => id !== sourceId));
-    void refreshStarters(activeSubject.id);
-  };
-
-  const handleRetrySource = async (sourceId: string) => {
-    if (activeSubject) receiveSource(await api.retrySource(activeSubject.id, sourceId), false);
-  };
-
-  const handleReplaceSource = async (sourceId: string, file: File) => {
-    if (activeSubject) receiveSource(await api.replaceSource(activeSubject.id, sourceId, file), false);
-  };
+  const handleRenameSource = (s: Source, title: string) =>
+    changeSource(s, () => api.renameSource(s.subject_id, s.id, title, s.updated_at));
+  const handleDeleteSource = (s: Source) =>
+    changeSource(s, () => api.deleteSource(s.subject_id, s.id, s.updated_at));
+  const handleRetrySource = (s: Source) =>
+    changeSource(s, () => api.retrySource(s.subject_id, s.id, s.updated_at));
+  const handleReplaceSource = (s: Source, file: File) =>
+    changeSource(s, () => api.replaceSource(s.subject_id, s.id, file, s.updated_at));
 
   // Send grounded chat message
   const handleSendMessage = async (
