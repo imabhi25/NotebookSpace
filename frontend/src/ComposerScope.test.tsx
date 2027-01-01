@@ -225,11 +225,11 @@ describe('Session drafts (mocked)', () => {
   });
 });
 
-describe('Answer actions and citation access without the chip row (mocked)', () => {
-  it('shows no inline markers in the answer, plus every action', () => {
+describe('Answer actions and inline citations (mocked)', () => {
+  it('shows each cited page inline, plus every action', () => {
     render(<Harness />);
-    expect(screen.queryByTestId('citation-chip-0')).toBeNull();
-    expect(screen.queryByTestId('inline-citation')).toBeNull();
+    expect(screen.getAllByTestId('inline-citation').map((c) => c.getAttribute('aria-label')))
+      .toEqual(['Citation: a.pdf page 1', 'Citation: b.pdf page 2']);
     for (const name of ['Copy', 'Save to note', 'Sources', 'More actions']) {
       expect(screen.getByRole('button', { name: new RegExp(name.replace('Copy', '^Copy')) })).toBeInTheDocument();
     }

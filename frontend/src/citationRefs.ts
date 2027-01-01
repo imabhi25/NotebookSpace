@@ -52,3 +52,9 @@ export function stripCitationMarkers(text: string): string {
     return before || after ? '' : ' ';
   });
 }
+
+/**
+ * Also removes looser page tags the strict pattern cannot parse, such as "[a.pdf p.1; b.pdf p.2]".
+ */
+export const stripCitationTags = (text: string): string =>
+  text.replace(/[ \t]*\[[^\]\n]*?\bp\.\s*\d+[^\]\n]*\]/gi, '').replace(/[ \t]+([.,;:!?])/g, '$1');

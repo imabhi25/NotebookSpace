@@ -10,7 +10,7 @@ import { api, getToken, setToken } from './api';
 afterEach(() => vi.restoreAllMocks());
 
 describe('MarkdownRenderer component', () => {
-  it('renders markdown text with no inline citation markers', () => {
+  it('drops a marker that matches no validated citation', () => {
     const onSelect = vi.fn();
     const markdown = 'Algorithms have runtime bounds [eecs3101.pdf p.4].';
 
@@ -435,7 +435,7 @@ describe('SubjectWorkspaceView component', () => {
     );
 
     expect(screen.getByText(/What is the grading policy\?/i)).toBeInTheDocument();
-    expect(screen.queryByTestId('inline-citation')).toBeNull();
+    expect(screen.getAllByTestId('inline-citation').length).toBeGreaterThan(0);
 
     // Test Save as Note
     const saveNoteBtn = screen.getByRole('button', { name: /^save to note$/i });

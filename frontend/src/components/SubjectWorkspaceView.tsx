@@ -18,6 +18,7 @@ import {
   normalizeFileName,
 } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { stripCitationTags } from '../citationRefs';
 import { lazyView, preloadWhenIdle } from '../lazyView';
 import { SourceRow, SourceTypeIcon, TYPE_INFO } from './SourceRow';
 import { autoCleanTitle } from '../sourceTitles';
@@ -74,8 +75,6 @@ function NoteDeleteButton({ variant, label, onConfirm, skipConfirm }: { variant:
   );
 }
 
-// Source tags like [syllabus.pdf p.2] stay out of the reading view; sources are one click away on the Sources icon.
-const stripCitationTags = (text: string) => text.replace(/[ \t]*\[[^\]\n]*?\bp\.\s*\d+[^\]\n]*\]/gi, '').replace(/[ \t]+([.,;:!?])/g, '$1');
 const SAMPLE_TAG = /^\*\*\[Sample Answer\]\*\*\s*/;
 
 const NAV_PREF_KEY = 'notebookspace_nav_open';
@@ -1511,6 +1510,12 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
     return typeof c.source_version === 'number' && src.version !== c.source_version ? 'replaced' : undefined;
   };
 
+  // An answer may name a source by its file name while the saved citation holds its title.
+  const citationAliasesOf = (c: Citation): string[] => {
+    const src = sourceForCitation(c);
+    return src ? [src.file_name, src.title].filter(Boolean) : [];
+  };
+
   const handleSeeRetrieval = (messageId: string) => {
     setSelectedRetrievalMessageId(messageId);
     openContext('retrieval');
@@ -2063,12 +2068,13 @@ export const SubjectWorkspaceView: React.FC<SubjectWorkspaceViewProps> = ({
                                 {/* Grounded Answer Body */}
                                 <div className="answer-text">
                                   <MarkdownRenderer
-                                    content={stripCitationTags((msg.content || '').replace(SAMPLE_TAG, ''))}
+                                    content={(msg.content || '').replace(SAMPLE_TAG, '')}
                                     citations={msg.citations || []}
                                     isThisMessageSelected={selectedCitation?.messageId === msg.id}
                                     selectedCitation={selectedCitation}
                                     onSelectCitation={(cit) => handleSelectCitation(cit, msg.id)}
                                     citationState={citationStateOf}
+                                    citationAliases={citationAliasesOf}
                                   />
                                 </div>
 
