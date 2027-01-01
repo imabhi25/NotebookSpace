@@ -1106,6 +1106,14 @@
   background: color-mix(in srgb, var(--color-accent) 16%, transparent);
   border-color: color-mix(in srgb, var(--color-accent) 45%, transparent); color: var(--color-text-primary);
 }
+.workspace-layout .answer-text .inline-citation-btn { max-width: min(100%, 26ch); min-height: 0 !important; margin: 0; gap: var(--space-1); vertical-align: middle; position: relative; }
+.workspace-layout .answer-text .inline-citation-btn + .inline-citation-btn { margin-left: var(--space-1); }
+/* Touch area taller than the chip, without pushing the lines of text apart. */
+.workspace-layout .answer-text button.inline-citation-btn::after { content: ''; position: absolute; inset: var(--size-neg-6) 0; }
+.workspace-layout .inline-citation-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; line-height: 1.3; }
+.workspace-layout .inline-citation-page { flex: none; }
+.workspace-layout .inline-citation-btn.is-removed { cursor: default; text-decoration: line-through; color: var(--color-text-muted); }
+.workspace-layout .inline-citation-btn.is-removed:hover { background: transparent; border-color: var(--border-subtle); color: var(--color-text-muted); }
 
 /* Conflict card */
 .workspace-layout .cross-source {

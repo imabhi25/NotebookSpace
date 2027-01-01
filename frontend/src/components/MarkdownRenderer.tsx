@@ -1,8 +1,8 @@
 import React from 'react';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
-import { Citation } from '../types';
-import { stripCitationMarkers } from '../citationRefs';
+import { Citation, normalizeFileName } from '../types';
+import { createCitationRegex, parsePageList, stripCitationMarkers, stripCitationTags } from '../citationRefs';
 
 interface MarkdownRendererProps {
   content: string;
@@ -12,6 +12,8 @@ interface MarkdownRendererProps {
   onSelectCitation?: (cit: Citation) => void;
   /** Marks a citation whose source has been replaced or removed, so the marker can say so. */
   citationState?: (cit: Citation) => 'replaced' | 'removed' | undefined;
+  /** Other names an answer may use for a cited source, such as its file name when `file` is a title. */
+  citationAliases?: (cit: Citation) => string[];
 }
 
 /**
@@ -172,35 +174,99 @@ function renderMath(text: string): React.ReactNode[] {
   return parts;
 }
 
-/**
- * Render text with interactive inline citation buttons: [filename p.N] or [Title p.N].
- */
-export function renderTextWithCitations(
-  text: string,
-  _citations?: Citation[],
-  _isThisMessageSelected: boolean = false,
-  _selectedCitation?: { file: string; page: number; messageId?: string } | null,
-  _onSelectCitation?: (cit: Citation) => void,
-  _citationState?: (cit: Citation) => 'replaced' | 'removed' | undefined
-): React.ReactNode {
-  if (!text) return null;
+const withoutExtension = (name: string) => name.replace(/\.(pdf|md|txt)$/, '');
 
-  // Citations stay in the Citations panel; the visible prose carries no markers.
-  return renderMath(stripCitationMarkers(text));
+/** The validated citations a marker refers to. An exact name wins over one without its extension. */
+function resolveMarker(label: string, pageList: string, citations: Citation[], aliases?: (cit: Citation) => string[]): Citation[] {
+  const target = normalizeFileName(label);
+  const names = (c: Citation) => [c.file, c.title, ...(aliases?.(c) ?? [])].map(normalizeFileName).filter(Boolean);
+  const exact = citations.filter((c) => names(c).includes(target));
+  const named = exact.length ? exact : citations.filter((c) => names(c).some((n) => withoutExtension(n) === target));
+  return parsePageList(pageList).flatMap((page) => named.filter((c) => c.page === page));
+}
+
+function hasResolvedMarker(text: string, citations: Citation[], aliases?: (cit: Citation) => string[]): boolean {
+  return [...text.matchAll(createCitationRegex())].some((m) => resolveMarker(m[1], m[2], citations, aliases).length > 0);
+}
+
+// Each resolved citation is held by one private-use character while markdown and math are parsed,
+// so a marker inside **bold** text cannot split the formatting around it.
+const TOKEN_BASE = 0xe000;
+const TOKEN_LIMIT = 0x1900;
+
+function insertChips(nodes: React.ReactNode, chips: React.ReactNode[]): React.ReactNode {
+  return React.Children.toArray(nodes).flatMap((node): React.ReactNode[] => {
+    if (typeof node === 'string') {
+      return node.split(/([\ue000-\uf8ff])/).filter(Boolean)
+        .map((part) => (part.length === 1 && chips[part.charCodeAt(0) - TOKEN_BASE]) || part);
+    }
+    if (React.isValidElement<{ children?: React.ReactNode }>(node) && node.props.children) {
+      return [React.cloneElement(node, undefined, insertChips(node.props.children, chips))];
+    }
+    return [node];
+  });
+}
+
+type CitationOptions = Omit<MarkdownRendererProps, 'content'>;
+
+function CitationChip({ cit, options }: { cit: Citation; options: CitationOptions }) {
+  const { isThisMessageSelected, selectedCitation, onSelectCitation, citationState } = options;
+  const state = citationState?.(cit);
+  const label = (
+    <>
+      <span className="inline-citation-name">{cit.file}</span>
+      <span className="inline-citation-page">p.{cit.page}</span>
+    </>
+  );
+  if (state === 'removed') {
+    return (
+      <span className="inline-citation-btn is-removed" data-testid="inline-citation" title={`${cit.file}, page ${cit.page}: source no longer available`}>
+        {label}<span className="sr-only"> (source no longer available)</span>
+      </span>
+    );
+  }
+  const selected: Partial<Citation> | null | undefined = selectedCitation;
+  const isActive = Boolean(isThisMessageSelected && selected?.page === cit.page
+    && (selected.source_id && cit.source_id
+      ? selected.source_id === cit.source_id
+      : normalizeFileName(selected.file) === normalizeFileName(cit.file)));
+  const replaced = state === 'replaced' ? ' (source since replaced)' : '';
+  return (
+    <button type="button" className={`inline-citation-btn${isActive ? ' active' : ''}`} data-testid="inline-citation"
+      aria-label={`Citation: ${cit.file} page ${cit.page}${replaced}`} title={`${cit.file}, page ${cit.page}${replaced}`}
+      onClick={() => onSelectCitation?.(cit)}>
+      {label}
+    </button>
+  );
+}
+
+/**
+ * Render text with its [filename p.N] markers as citation buttons. Only markers that match a validated
+ * citation become buttons. Any other marker is dropped, so the answer never shows an unchecked source.
+ */
+export function renderTextWithCitations(text: string, options: CitationOptions): React.ReactNode {
+  if (!text) return null;
+  const { citations = [], onSelectCitation, citationAliases } = options;
+  const chips: React.ReactNode[] = [];
+  const marked = onSelectCitation && citations.length > 0
+    ? text.replace(createCitationRegex(), (raw: string, label: string, pages: string) => {
+        const resolved = resolveMarker(label, pages, citations, citationAliases);
+        if (!resolved.length || chips.length + resolved.length > TOKEN_LIMIT) return raw;
+        return resolved.map((cit) => {
+          chips.push(<CitationChip key={`cit-${chips.length}`} cit={cit} options={options} />);
+          return String.fromCharCode(TOKEN_BASE + chips.length - 1);
+        }).join('');
+      })
+    : text;
+  const rendered = renderMath(stripCitationTags(stripCitationMarkers(marked)));
+  return chips.length ? insertChips(rendered, chips) : rendered;
 }
 
 /**
  * Simple markdown blocks renderer supporting headings, code blocks, lists, and paragraphs
  * without dangerous raw HTML injection.
  */
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
-  content,
-  citations = [],
-  isThisMessageSelected = false,
-  selectedCitation,
-  onSelectCitation,
-  citationState,
-}) => {
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, ...options }) => {
   if (!content) return null;
 
   const lines = content.split('\n');
@@ -239,7 +305,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     if (line.startsWith('# ')) {
       blocks.push(
         <h2 key={`h1-${i}`} className="md-heading-1">
-          {renderTextWithCitations(line.slice(2), citations, isThisMessageSelected, selectedCitation, onSelectCitation, citationState)}
+          {renderTextWithCitations(line.slice(2), options)}
         </h2>
       );
       continue;
@@ -247,7 +313,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     if (line.startsWith('## ')) {
       blocks.push(
         <h3 key={`h2-${i}`} className="md-heading-2">
-          {renderTextWithCitations(line.slice(3), citations, isThisMessageSelected, selectedCitation, onSelectCitation, citationState)}
+          {renderTextWithCitations(line.slice(3), options)}
         </h3>
       );
       continue;
@@ -255,7 +321,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     if (line.startsWith('### ')) {
       blocks.push(
         <h4 key={`h3-${i}`} className="md-heading-3">
-          {renderTextWithCitations(line.slice(4), citations, isThisMessageSelected, selectedCitation, onSelectCitation, citationState)}
+          {renderTextWithCitations(line.slice(4), options)}
         </h4>
       );
       continue;
@@ -266,7 +332,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     if (bulletMatch && !/^\s*\*\*/.test(line)) {
       blocks.push(
         <li key={`li-${i}`} className="md-list-item" style={bulletMatch[1].length >= 2 ? { marginLeft: 18 + 16 * Math.floor(bulletMatch[1].length / 2) } : undefined}>
-          {renderTextWithCitations(bulletMatch[2], citations, isThisMessageSelected, selectedCitation, onSelectCitation, citationState)}
+          {renderTextWithCitations(bulletMatch[2], options)}
         </li>
       );
       continue;
@@ -279,7 +345,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         <div key={`num-${i}`} className="md-numbered-item">
           <span className="md-num-badge">{numMatch[1]}.</span>
           <span>
-            {renderTextWithCitations(numMatch[2], citations, isThisMessageSelected, selectedCitation, onSelectCitation, citationState)}
+            {renderTextWithCitations(numMatch[2], options)}
           </span>
         </div>
       );
@@ -303,7 +369,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
               <thead>
                 <tr>
                   {headerRow.map((cell, cIdx) => (
-                    <th key={cIdx}>{renderTextWithCitations(cell, citations, isThisMessageSelected, selectedCitation, onSelectCitation, citationState)}</th>
+                    <th key={cIdx}>{renderTextWithCitations(cell, options)}</th>
                   ))}
                 </tr>
               </thead>
@@ -313,7 +379,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                   return (
                     <tr key={rIdx}>
                       {cells.map((cell, cIdx) => (
-                        <td key={cIdx}>{renderTextWithCitations(cell, citations, isThisMessageSelected, selectedCitation, onSelectCitation, citationState)}</td>
+                        <td key={cIdx}>{renderTextWithCitations(cell, options)}</td>
                       ))}
                     </tr>
                   );
@@ -335,7 +401,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     // Paragraph
     blocks.push(
       <p key={`p-${i}`} className="md-paragraph">
-        {renderTextWithCitations(line, citations, isThisMessageSelected, selectedCitation, onSelectCitation, citationState)}
+        {renderTextWithCitations(line, options)}
       </p>
     );
   }
@@ -346,6 +412,16 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       <pre key="code-final" className="code-block">
         <code>{codeBuffer.join('\n')}</code>
       </pre>
+    );
+  }
+
+  // The model can list its sources without marking where each one applies. Show them after the answer.
+  const { citations = [], onSelectCitation, citationAliases } = options;
+  if (onSelectCitation && citations.length > 0 && !hasResolvedMarker(content, citations, citationAliases)) {
+    blocks.push(
+      <p key="unplaced-citations" className="md-paragraph" data-testid="unplaced-citations">
+        {citations.map((cit, idx) => <CitationChip key={idx} cit={cit} options={options} />)}
+      </p>
     );
   }
 
